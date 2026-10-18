@@ -1,0 +1,6 @@
+# build output
+mp3_player
+mp3_player2
+*.o
+# not part of the project
+.Rhistory
