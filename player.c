@@ -2,22 +2,27 @@
  * ISO/IEC 11172-3 From-Scratch MP3 Decoder & Zero-Library Graphical Player
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
- * Compile: gcc mp3_player.c -o mp3_player -lm -O2
- * Run:     ./mp3_player
+ * Compile: gcc player.c -o mp3_player -lm -O2
+ * Run:     ./mp3_player [file.mp3]
+ * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
 
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <errno.h>
+#include <signal.h>
 
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <termios.h>
 #ifdef __linux__
 #include <linux/soundcard.h>
@@ -43,16 +48,401 @@ static const int SLEN2_TAB[16] = { 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 
 static const int PRETAB[22] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0
 };
-static const int SFB_LONG[23] = {
-    0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342, 418, 576
+/* Scalefactor band boundaries, indexed by sample rate index (44.1k, 48k, 32k) */
+static const int SFB_LONG[3][23] = {
+    { 0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342, 418, 576 },
+    { 0, 4, 8, 12, 16, 20, 24, 30, 36, 42, 50, 60, 72, 88, 106, 128, 156, 190, 230, 276, 330, 384, 576 },
+    { 0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 54, 66, 82, 102, 126, 156, 194, 240, 296, 364, 448, 550, 576 }
 };
-static const int SFB_SHORT[14] = {
-    0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 136, 192
+static const int SFB_SHORT[3][14] = {
+    { 0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 136, 192 },
+    { 0, 4, 8, 12, 16, 22, 28, 38, 50, 64, 80, 100, 126, 192 },
+    { 0, 4, 8, 12, 16, 22, 30, 42, 58, 78, 104, 138, 180, 192 }
 };
 static const int HUFF_LINBITS[32] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     1, 2, 3, 4, 6, 8, 10, 13, 4, 5, 6, 7, 8, 9, 11, 13
 };
+static const float ALIAS_C[8] = {
+    -0.6f, -0.535f, -0.33f, -0.185f, -0.095f, -0.041f, -0.0142f, -0.0037f
+};
+
+/* Synthesis window prototype D[0..256] in units of 2^-16 (ISO 11172-3 Table 3-B.3) */
+static const int32_t SYNTH_WIN_BASE[257] = {
+         0,     -1,     -1,     -1,     -1,     -1,     -1,     -2,     -2,     -2,
+        -2,     -3,     -3,     -4,     -4,     -5,     -5,     -6,     -7,     -7,
+        -8,     -9,    -10,    -11,    -13,    -14,    -16,    -17,    -19,    -21,
+       -24,    -26,    -29,    -31,    -35,    -38,    -41,    -45,    -49,    -53,
+       -58,    -63,    -68,    -73,    -79,    -85,    -91,    -97,   -104,   -111,
+      -117,   -125,   -132,   -139,   -147,   -154,   -161,   -169,   -176,   -183,
+      -190,   -196,   -202,   -208,   -213,   -218,   -222,   -225,   -227,   -228,
+      -228,   -227,   -224,   -221,   -215,   -208,   -200,   -189,   -177,   -163,
+      -146,   -127,   -106,    -83,    -57,    -29,      2,     36,     72,    111,
+       153,    197,    244,    294,    347,    401,    459,    519,    581,    645,
+       711,    779,    848,    919,    991,   1064,   1137,   1210,   1283,   1356,
+      1428,   1498,   1567,   1634,   1698,   1759,   1817,   1870,   1919,   1962,
+      2001,   2032,   2057,   2075,   2085,   2087,   2080,   2063,   2037,   2000,
+      1952,   1893,   1822,   1739,   1644,   1535,   1414,   1280,   1131,    970,
+       794,    605,    402,    185,    -45,   -288,   -545,   -814,  -1095,  -1388,
+     -1692,  -2006,  -2330,  -2663,  -3004,  -3351,  -3705,  -4063,  -4425,  -4788,
+     -5153,  -5517,  -5879,  -6237,  -6589,  -6935,  -7271,  -7597,  -7910,  -8209,
+     -8491,  -8755,  -8998,  -9219,  -9416,  -9585,  -9727,  -9838,  -9916,  -9959,
+     -9966,  -9935,  -9863,  -9750,  -9592,  -9389,  -9139,  -8840,  -8492,  -8092,
+     -7640,  -7134,  -6574,  -5959,  -5288,  -4561,  -3776,  -2935,  -2037,  -1082,
+       -70,    998,   2122,   3300,   4533,   5818,   7154,   8540,   9975,  11455,
+     12980,  14548,  16155,  17799,  19478,  21189,  22929,  24694,  26482,  28289,
+     30112,  31947,  33791,  35640,  37489,  39336,  41176,  43006,  44821,  46617,
+     48390,  50137,  51853,  53534,  55178,  56778,  58333,  59838,  61289,  62684,
+     64019,  65290,  66494,  67629,  68692,  69679,  70590,  71420,  72169,  72835,
+     73415,  73908,  74313,  74630,  74856,  74992,  75038
+};
+
+/* ISO 11172-3 Annex B Huffman code tables (code word, code length). Entry index
+ * is x * dim + y for big_values tables, and v<<3|w<<2|x<<1|y for count1 tables. */
+static const uint16_t HUFF1_CODE[4] = {
+    1, 1, 1, 0,
+};
+static const uint8_t HUFF1_LEN[4] = {
+    1, 3, 2, 3,
+};
+static const uint16_t HUFF2_CODE[9] = {
+    1, 2, 1,
+    3, 1, 1,
+    3, 2, 0,
+};
+static const uint8_t HUFF2_LEN[9] = {
+    1, 3, 6,
+    3, 3, 5,
+    5, 5, 6,
+};
+static const uint16_t HUFF3_CODE[9] = {
+    3, 2, 1,
+    1, 1, 1,
+    3, 2, 0,
+};
+static const uint8_t HUFF3_LEN[9] = {
+    2, 2, 6,
+    3, 2, 5,
+    5, 5, 6,
+};
+static const uint16_t HUFF5_CODE[16] = {
+    1, 2, 6, 5,
+    3, 1, 4, 4,
+    7, 5, 7, 1,
+    6, 1, 1, 0,
+};
+static const uint8_t HUFF5_LEN[16] = {
+    1, 3, 6, 7,
+    3, 3, 6, 7,
+    6, 6, 7, 8,
+    7, 6, 7, 8,
+};
+static const uint16_t HUFF6_CODE[16] = {
+    7, 3, 5, 1,
+    6, 2, 3, 2,
+    5, 4, 4, 1,
+    3, 3, 2, 0,
+};
+static const uint8_t HUFF6_LEN[16] = {
+    3, 3, 5, 7,
+    3, 2, 4, 5,
+    4, 4, 5, 6,
+    6, 5, 6, 7,
+};
+static const uint16_t HUFF7_CODE[36] = {
+    1, 2, 10, 19, 16, 10,
+    3, 3, 7, 10, 5, 3,
+    11, 4, 13, 17, 8, 4,
+    12, 11, 18, 15, 11, 2,
+    7, 6, 9, 14, 3, 1,
+    6, 4, 5, 3, 2, 0,
+};
+static const uint8_t HUFF7_LEN[36] = {
+    1, 3, 6, 8, 8, 9,
+    3, 4, 6, 7, 7, 8,
+    6, 5, 7, 8, 8, 9,
+    7, 7, 8, 9, 9, 9,
+    7, 7, 8, 9, 9, 10,
+    8, 8, 9, 10, 10, 10,
+};
+static const uint16_t HUFF8_CODE[36] = {
+    3, 4, 6, 18, 12, 5,
+    5, 1, 2, 16, 9, 3,
+    7, 3, 5, 14, 7, 3,
+    19, 17, 15, 13, 10, 4,
+    13, 5, 8, 11, 5, 1,
+    12, 4, 4, 1, 1, 0,
+};
+static const uint8_t HUFF8_LEN[36] = {
+    2, 3, 6, 8, 8, 9,
+    3, 2, 4, 8, 8, 8,
+    6, 4, 6, 8, 8, 9,
+    8, 8, 8, 9, 9, 10,
+    8, 7, 8, 9, 10, 10,
+    9, 8, 9, 9, 11, 11,
+};
+static const uint16_t HUFF9_CODE[36] = {
+    7, 5, 9, 14, 15, 7,
+    6, 4, 5, 5, 6, 7,
+    7, 6, 8, 8, 8, 5,
+    15, 6, 9, 10, 5, 1,
+    11, 7, 9, 6, 4, 1,
+    14, 4, 6, 2, 6, 0,
+};
+static const uint8_t HUFF9_LEN[36] = {
+    3, 3, 5, 6, 8, 9,
+    3, 3, 4, 5, 6, 8,
+    4, 4, 5, 6, 7, 8,
+    6, 5, 6, 7, 7, 8,
+    7, 6, 7, 7, 8, 9,
+    8, 7, 8, 8, 9, 9,
+};
+static const uint16_t HUFF10_CODE[64] = {
+    1, 2, 10, 23, 35, 30, 12, 17,
+    3, 3, 8, 12, 18, 21, 12, 7,
+    11, 9, 15, 21, 32, 40, 19, 6,
+    14, 13, 22, 34, 46, 23, 18, 7,
+    20, 19, 33, 47, 27, 22, 9, 3,
+    31, 22, 41, 26, 21, 20, 5, 3,
+    14, 13, 10, 11, 16, 6, 5, 1,
+    9, 8, 7, 8, 4, 4, 2, 0,
+};
+static const uint8_t HUFF10_LEN[64] = {
+    1, 3, 6, 8, 9, 9, 9, 10,
+    3, 4, 6, 7, 8, 9, 8, 8,
+    6, 6, 7, 8, 9, 10, 9, 9,
+    7, 7, 8, 9, 10, 10, 9, 10,
+    8, 8, 9, 10, 10, 10, 10, 10,
+    9, 9, 10, 10, 11, 11, 10, 11,
+    8, 8, 9, 10, 10, 10, 11, 11,
+    9, 8, 9, 10, 10, 11, 11, 11,
+};
+static const uint16_t HUFF11_CODE[64] = {
+    3, 4, 10, 24, 34, 33, 21, 15,
+    5, 3, 4, 10, 32, 17, 11, 10,
+    11, 7, 13, 18, 30, 31, 20, 5,
+    25, 11, 19, 59, 27, 18, 12, 5,
+    35, 33, 31, 58, 30, 16, 7, 5,
+    28, 26, 32, 19, 17, 15, 8, 14,
+    14, 12, 9, 13, 14, 9, 4, 1,
+    11, 4, 6, 6, 6, 3, 2, 0,
+};
+static const uint8_t HUFF11_LEN[64] = {
+    2, 3, 5, 7, 8, 9, 8, 9,
+    3, 3, 4, 6, 8, 8, 7, 8,
+    5, 5, 6, 7, 8, 9, 8, 8,
+    7, 6, 7, 9, 8, 10, 8, 9,
+    8, 8, 8, 9, 9, 10, 9, 10,
+    8, 8, 9, 10, 10, 11, 10, 11,
+    8, 7, 7, 8, 9, 10, 10, 10,
+    8, 7, 8, 9, 10, 10, 10, 10,
+};
+static const uint16_t HUFF12_CODE[64] = {
+    9, 6, 16, 33, 41, 39, 38, 26,
+    7, 5, 6, 9, 23, 16, 26, 11,
+    17, 7, 11, 14, 21, 30, 10, 7,
+    17, 10, 15, 12, 18, 28, 14, 5,
+    32, 13, 22, 19, 18, 16, 9, 5,
+    40, 17, 31, 29, 17, 13, 4, 2,
+    27, 12, 11, 15, 10, 7, 4, 1,
+    27, 12, 8, 12, 6, 3, 1, 0,
+};
+static const uint8_t HUFF12_LEN[64] = {
+    4, 3, 5, 7, 8, 9, 9, 9,
+    3, 3, 4, 5, 7, 7, 8, 8,
+    5, 4, 5, 6, 7, 8, 7, 8,
+    6, 5, 6, 6, 7, 8, 8, 8,
+    7, 6, 7, 7, 8, 8, 8, 9,
+    8, 7, 8, 8, 8, 9, 8, 9,
+    8, 7, 7, 8, 8, 9, 9, 10,
+    9, 8, 8, 9, 9, 9, 9, 10,
+};
+static const uint16_t HUFF13_CODE[256] = {
+    1, 5, 14, 21, 34, 51, 46, 71, 42, 52, 68, 52, 67, 44, 43, 19,
+    3, 4, 12, 19, 31, 26, 44, 33, 31, 24, 32, 24, 31, 35, 22, 14,
+    15, 13, 23, 36, 59, 49, 77, 65, 29, 40, 30, 40, 27, 33, 42, 16,
+    22, 20, 37, 61, 56, 79, 73, 64, 43, 76, 56, 37, 26, 31, 25, 14,
+    35, 16, 60, 57, 97, 75, 114, 91, 54, 73, 55, 41, 48, 53, 23, 24,
+    58, 27, 50, 96, 76, 70, 93, 84, 77, 58, 79, 29, 74, 49, 41, 17,
+    47, 45, 78, 74, 115, 94, 90, 79, 69, 83, 71, 50, 59, 38, 36, 15,
+    72, 34, 56, 95, 92, 85, 91, 90, 86, 73, 77, 65, 51, 44, 43, 42,
+    43, 20, 30, 44, 55, 78, 72, 87, 78, 61, 46, 54, 37, 30, 20, 16,
+    53, 25, 41, 37, 44, 59, 54, 81, 66, 76, 57, 54, 37, 18, 39, 11,
+    35, 33, 31, 57, 42, 82, 72, 80, 47, 58, 55, 21, 22, 26, 38, 22,
+    53, 25, 23, 38, 70, 60, 51, 36, 55, 26, 34, 23, 27, 14, 9, 7,
+    34, 32, 28, 39, 49, 75, 30, 52, 48, 40, 52, 28, 18, 17, 9, 5,
+    45, 21, 34, 64, 56, 50, 49, 45, 31, 19, 12, 15, 10, 7, 6, 3,
+    48, 23, 20, 39, 36, 35, 53, 21, 16, 23, 13, 10, 6, 1, 4, 2,
+    16, 15, 17, 27, 25, 20, 29, 11, 17, 12, 16, 8, 1, 1, 0, 1,
+};
+static const uint8_t HUFF13_LEN[256] = {
+    1, 4, 6, 7, 8, 9, 9, 10, 9, 10, 11, 11, 12, 12, 13, 13,
+    3, 4, 6, 7, 8, 8, 9, 9, 9, 9, 10, 10, 11, 12, 12, 12,
+    6, 6, 7, 8, 9, 9, 10, 10, 9, 10, 10, 11, 11, 12, 13, 13,
+    7, 7, 8, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 13, 13,
+    8, 7, 9, 9, 10, 10, 11, 11, 10, 11, 11, 12, 12, 13, 13, 14,
+    9, 8, 9, 10, 10, 10, 11, 11, 11, 11, 12, 11, 13, 13, 14, 14,
+    9, 9, 10, 10, 11, 11, 11, 11, 11, 12, 12, 12, 13, 13, 14, 14,
+    10, 9, 10, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 14, 16, 16,
+    9, 8, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 14, 15, 15,
+    10, 9, 10, 10, 11, 11, 11, 13, 12, 13, 13, 14, 14, 14, 16, 15,
+    10, 10, 10, 11, 11, 12, 12, 13, 12, 13, 14, 13, 14, 15, 16, 17,
+    11, 10, 10, 11, 12, 12, 12, 12, 13, 13, 13, 14, 15, 15, 15, 16,
+    11, 11, 11, 12, 12, 13, 12, 13, 14, 14, 15, 15, 15, 16, 16, 16,
+    12, 11, 12, 13, 13, 13, 14, 14, 14, 14, 14, 15, 16, 15, 16, 16,
+    13, 12, 12, 13, 13, 13, 15, 14, 14, 17, 15, 15, 15, 17, 16, 16,
+    12, 12, 13, 14, 14, 14, 15, 14, 15, 15, 16, 16, 19, 18, 19, 16,
+};
+static const uint16_t HUFF15_CODE[256] = {
+    7, 12, 18, 53, 47, 76, 124, 108, 89, 123, 108, 119, 107, 81, 122, 63,
+    13, 5, 16, 27, 46, 36, 61, 51, 42, 70, 52, 83, 65, 41, 59, 36,
+    19, 17, 15, 24, 41, 34, 59, 48, 40, 64, 50, 78, 62, 80, 56, 33,
+    29, 28, 25, 43, 39, 63, 55, 93, 76, 59, 93, 72, 54, 75, 50, 29,
+    52, 22, 42, 40, 67, 57, 95, 79, 72, 57, 89, 69, 49, 66, 46, 27,
+    77, 37, 35, 66, 58, 52, 91, 74, 62, 48, 79, 63, 90, 62, 40, 38,
+    125, 32, 60, 56, 50, 92, 78, 65, 55, 87, 71, 51, 73, 51, 70, 30,
+    109, 53, 49, 94, 88, 75, 66, 122, 91, 73, 56, 42, 64, 44, 21, 25,
+    90, 43, 41, 77, 73, 63, 56, 92, 77, 66, 47, 67, 48, 53, 36, 20,
+    71, 34, 67, 60, 58, 49, 88, 76, 67, 106, 71, 54, 38, 39, 23, 15,
+    109, 53, 51, 47, 90, 82, 58, 57, 48, 72, 57, 41, 23, 27, 62, 9,
+    86, 42, 40, 37, 70, 64, 52, 43, 70, 55, 42, 25, 29, 18, 11, 11,
+    118, 68, 30, 55, 50, 46, 74, 65, 49, 39, 24, 16, 22, 13, 14, 7,
+    91, 44, 39, 38, 34, 63, 52, 45, 31, 52, 28, 19, 14, 8, 9, 3,
+    123, 60, 58, 53, 47, 43, 32, 22, 37, 24, 17, 12, 15, 10, 2, 1,
+    71, 37, 34, 30, 28, 20, 17, 26, 21, 16, 10, 6, 8, 6, 2, 0,
+};
+static const uint8_t HUFF15_LEN[256] = {
+    3, 4, 5, 7, 7, 8, 9, 9, 9, 10, 10, 11, 11, 11, 12, 13,
+    4, 3, 5, 6, 7, 7, 8, 8, 8, 9, 9, 10, 10, 10, 11, 11,
+    5, 5, 5, 6, 7, 7, 8, 8, 8, 9, 9, 10, 10, 11, 11, 11,
+    6, 6, 6, 7, 7, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 11,
+    7, 6, 7, 7, 8, 8, 9, 9, 9, 9, 10, 10, 10, 11, 11, 11,
+    8, 7, 7, 8, 8, 8, 9, 9, 9, 9, 10, 10, 11, 11, 11, 12,
+    9, 7, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 11, 11, 12, 12,
+    9, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11, 11, 12,
+    9, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 12, 12, 12,
+    9, 8, 9, 9, 9, 9, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12,
+    10, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11, 11, 11, 12, 13, 12,
+    10, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 13,
+    11, 10, 9, 10, 10, 10, 11, 11, 11, 11, 11, 11, 12, 12, 13, 13,
+    11, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 12, 13, 13,
+    12, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 12, 13,
+    12, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 13, 13, 13, 13,
+};
+static const uint16_t HUFF16_CODE[256] = {
+    1, 5, 14, 44, 74, 63, 110, 93, 172, 149, 138, 242, 225, 195, 376, 17,
+    3, 4, 12, 20, 35, 62, 53, 47, 83, 75, 68, 119, 201, 107, 207, 9,
+    15, 13, 23, 38, 67, 58, 103, 90, 161, 72, 127, 117, 110, 209, 206, 16,
+    45, 21, 39, 69, 64, 114, 99, 87, 158, 140, 252, 212, 199, 387, 365, 26,
+    75, 36, 68, 65, 115, 101, 179, 164, 155, 264, 246, 226, 395, 382, 362, 9,
+    66, 30, 59, 56, 102, 185, 173, 265, 142, 253, 232, 400, 388, 378, 445, 16,
+    111, 54, 52, 100, 184, 178, 160, 133, 257, 244, 228, 217, 385, 366, 715, 10,
+    98, 48, 91, 88, 165, 157, 148, 261, 248, 407, 397, 372, 380, 889, 884, 8,
+    85, 84, 81, 159, 156, 143, 260, 249, 427, 401, 392, 383, 727, 713, 708, 7,
+    154, 76, 73, 141, 131, 256, 245, 426, 406, 394, 384, 735, 359, 710, 352, 11,
+    139, 129, 67, 125, 247, 233, 229, 219, 393, 743, 737, 720, 885, 882, 439, 4,
+    243, 120, 118, 115, 227, 223, 396, 746, 742, 736, 721, 712, 706, 223, 436, 6,
+    202, 224, 222, 218, 216, 389, 386, 381, 364, 888, 443, 707, 440, 437, 1728, 4,
+    747, 211, 210, 208, 370, 379, 734, 723, 714, 1735, 883, 877, 876, 3459, 865, 2,
+    377, 369, 102, 187, 726, 722, 358, 711, 709, 866, 1734, 871, 3458, 870, 434, 0,
+    12, 10, 7, 11, 10, 17, 11, 9, 13, 12, 10, 7, 5, 3, 1, 3,
+};
+static const uint8_t HUFF16_LEN[256] = {
+    1, 4, 6, 8, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13, 9,
+    3, 4, 6, 7, 8, 9, 9, 9, 10, 10, 10, 11, 12, 11, 12, 8,
+    6, 6, 7, 8, 9, 9, 10, 10, 11, 10, 11, 11, 11, 12, 12, 9,
+    8, 7, 8, 9, 9, 10, 10, 10, 11, 11, 12, 12, 12, 13, 13, 10,
+    9, 8, 9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 9,
+    9, 8, 9, 9, 10, 11, 11, 12, 11, 12, 12, 13, 13, 13, 14, 10,
+    10, 9, 9, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 14, 10,
+    10, 9, 10, 10, 11, 11, 11, 12, 12, 13, 13, 13, 13, 15, 15, 10,
+    10, 10, 10, 11, 11, 11, 12, 12, 13, 13, 13, 13, 14, 14, 14, 10,
+    11, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13, 14, 13, 14, 13, 11,
+    11, 11, 10, 11, 12, 12, 12, 12, 13, 14, 14, 14, 15, 15, 14, 10,
+    12, 11, 11, 11, 12, 12, 13, 14, 14, 14, 14, 14, 14, 13, 14, 11,
+    12, 12, 12, 12, 12, 13, 13, 13, 13, 15, 14, 14, 14, 14, 16, 11,
+    14, 12, 12, 12, 13, 13, 14, 14, 14, 16, 15, 15, 15, 17, 15, 11,
+    13, 13, 11, 12, 14, 14, 13, 14, 14, 15, 16, 15, 17, 15, 14, 11,
+    9, 8, 8, 9, 9, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 8,
+};
+static const uint16_t HUFF24_CODE[256] = {
+    15, 13, 46, 80, 146, 262, 248, 434, 426, 669, 653, 649, 621, 517, 1032, 88,
+    14, 12, 21, 38, 71, 130, 122, 216, 209, 198, 327, 345, 319, 297, 279, 42,
+    47, 22, 41, 74, 68, 128, 120, 221, 207, 194, 182, 340, 315, 295, 541, 18,
+    81, 39, 75, 70, 134, 125, 116, 220, 204, 190, 178, 325, 311, 293, 271, 16,
+    147, 72, 69, 135, 127, 118, 112, 210, 200, 188, 352, 323, 306, 285, 540, 14,
+    263, 66, 129, 126, 119, 114, 214, 202, 192, 180, 341, 317, 301, 281, 262, 12,
+    249, 123, 121, 117, 113, 215, 206, 195, 185, 347, 330, 308, 291, 272, 520, 10,
+    435, 115, 111, 109, 211, 203, 196, 187, 353, 332, 313, 298, 283, 531, 381, 17,
+    427, 212, 208, 205, 201, 193, 186, 177, 169, 320, 303, 286, 268, 514, 377, 16,
+    335, 199, 197, 191, 189, 181, 174, 333, 321, 305, 289, 275, 521, 379, 371, 11,
+    668, 184, 183, 179, 175, 344, 331, 314, 304, 290, 277, 530, 383, 373, 366, 10,
+    652, 346, 171, 168, 164, 318, 309, 299, 287, 276, 263, 513, 375, 368, 362, 6,
+    648, 322, 316, 312, 307, 302, 292, 284, 269, 261, 512, 376, 370, 364, 359, 4,
+    620, 300, 296, 294, 288, 282, 273, 266, 515, 380, 374, 369, 365, 361, 357, 2,
+    1033, 280, 278, 274, 267, 264, 259, 382, 378, 372, 367, 363, 360, 358, 356, 0,
+    43, 20, 19, 17, 15, 13, 11, 9, 7, 6, 4, 7, 5, 3, 1, 3,
+};
+static const uint8_t HUFF24_LEN[256] = {
+    4, 4, 6, 7, 8, 9, 9, 10, 10, 11, 11, 11, 11, 11, 12, 9,
+    4, 4, 5, 6, 7, 8, 8, 9, 9, 9, 10, 10, 10, 10, 10, 8,
+    6, 5, 6, 7, 7, 8, 8, 9, 9, 9, 9, 10, 10, 10, 11, 7,
+    7, 6, 7, 7, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 7,
+    8, 7, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 7,
+    9, 7, 8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 10, 7,
+    9, 8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 7,
+    10, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11, 8,
+    10, 9, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 8,
+    10, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11, 11, 8,
+    11, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 8,
+    11, 10, 9, 9, 9, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 8,
+    11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 8,
+    11, 10, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 8,
+    12, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 8,
+    8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 4,
+};
+static const uint16_t HUFF32_CODE[16] = {
+    1, 5, 4, 5, 6, 5, 4, 4, 7, 3, 6, 0, 7, 2, 3, 1,
+};
+static const uint8_t HUFF32_LEN[16] = {
+    1, 4, 4, 5, 4, 6, 5, 6, 4, 5, 5, 6, 5, 6, 6, 6,
+};
+static const uint16_t HUFF33_CODE[16] = {
+    15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+};
+static const uint8_t HUFF33_LEN[16] = {
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+};
+
+typedef struct {
+    const uint16_t *code;
+    const uint8_t *len;
+    int dim;
+} HuffSource;
+
+static const HuffSource HUFF_SRC[34] = {
+    [1]  = { HUFF1_CODE,  HUFF1_LEN,  2 },
+    [2]  = { HUFF2_CODE,  HUFF2_LEN,  3 },
+    [3]  = { HUFF3_CODE,  HUFF3_LEN,  3 },
+    [5]  = { HUFF5_CODE,  HUFF5_LEN,  4 },
+    [6]  = { HUFF6_CODE,  HUFF6_LEN,  4 },
+    [7]  = { HUFF7_CODE,  HUFF7_LEN,  6 },
+    [8]  = { HUFF8_CODE,  HUFF8_LEN,  6 },
+    [9]  = { HUFF9_CODE,  HUFF9_LEN,  6 },
+    [10] = { HUFF10_CODE, HUFF10_LEN, 8 },
+    [11] = { HUFF11_CODE, HUFF11_LEN, 8 },
+    [12] = { HUFF12_CODE, HUFF12_LEN, 8 },
+    [13] = { HUFF13_CODE, HUFF13_LEN, 16 },
+    [15] = { HUFF15_CODE, HUFF15_LEN, 16 },
+    [16] = { HUFF16_CODE, HUFF16_LEN, 16 },
+    [24] = { HUFF24_CODE, HUFF24_LEN, 16 },
+    [32] = { HUFF32_CODE, HUFF32_LEN, 0 },
+    [33] = { HUFF33_CODE, HUFF33_LEN, 0 },
+};
+
+/* Decoding trees built from HUFF_SRC: child > 0 is a node index, child < 0 is a
+ * leaf holding -(value + 1), child == 0 means no such code. */
+static int16_t g_huff_tree[34][512][2];
 
 static float g_pow43[8208];
 static float g_imdct_win[4][36];
@@ -60,6 +450,8 @@ static float g_imdct_cos36[36][18];
 static float g_imdct_cos12[12][6];
 static float g_synth_cos[64][32];
 static float g_synth_win[512];
+static float g_alias_cs[8], g_alias_ca[8];
+static float g_is_ratio[7][2];
 
 typedef struct {
     const uint8_t *buf;
@@ -73,6 +465,7 @@ typedef struct {
     int crc_protected;
     int bitrate;
     int sample_rate;
+    int sr_index;
     int padding;
     int channel_mode;
     int mode_ext;
@@ -120,7 +513,7 @@ typedef struct {
 static uint32_t read_bits(BitReader *br, int n) {
     uint32_t val = 0;
     for (int i = 0; i < n; i++) {
-        if (br->bit_pos >= br->max_bits) return val;
+        if (br->bit_pos >= br->max_bits) return val << (n - i);
         int byte_idx = br->bit_pos >> 3;
         int bit_idx  = 7 - (br->bit_pos & 7);
         val = (val << 1) | ((br->buf[byte_idx] >> bit_idx) & 1);
@@ -129,14 +522,45 @@ static uint32_t read_bits(BitReader *br, int n) {
     return val;
 }
 
+static void build_huff_tree(int t) {
+    const HuffSource *src = &HUFF_SRC[t];
+    int count = src->dim ? src->dim * src->dim : 16;
+    int16_t (*tree)[2] = g_huff_tree[t];
+    int nodes = 1;
+    for (int e = 0; e < count; e++) {
+        int value = src->dim ? (((e / src->dim) << 4) | (e % src->dim)) : e;
+        int node = 0;
+        for (int b = src->len[e] - 1; b >= 0; b--) {
+            int bit = (src->code[e] >> b) & 1;
+            if (b == 0) { tree[node][bit] = (int16_t)(-value - 1); break; }
+            if (tree[node][bit] == 0) tree[node][bit] = (int16_t)nodes++;
+            node = tree[node][bit];
+        }
+    }
+}
+
+static int huff_decode(BitReader *br, int t) {
+    const int16_t (*tree)[2] = g_huff_tree[t];
+    int node = 0;
+    for (int depth = 0; depth < 20; depth++) {
+        int next = tree[node][read_bits(br, 1)];
+        if (next < 0) return -next - 1;
+        if (next == 0) return 0;
+        node = next;
+    }
+    return 0;
+}
+
 static void init_dsp_tables(void) {
+    for (int t = 0; t < 34; t++) if (HUFF_SRC[t].code) build_huff_tree(t);
+
     for (int i = 0; i < 8208; i++) g_pow43[i] = (float)pow((double)i, 4.0 / 3.0);
     for (int n = 0; n < 36; n++)
         for (int k = 0; k < 18; k++)
-            g_imdct_cos36[n][k] = cosf((float)(M_PI / 36.0) * (n + 0.5f + 9.0f) * (k + 0.5f));
+            g_imdct_cos36[n][k] = (float)cos((M_PI / 18.0) * (n + 0.5 + 9.0) * (k + 0.5));
     for (int n = 0; n < 12; n++)
         for (int k = 0; k < 6; k++)
-            g_imdct_cos12[n][k] = cosf((float)(M_PI / 12.0) * (n + 0.5f + 3.0f) * (k + 0.5f));
+            g_imdct_cos12[n][k] = (float)cos((M_PI / 6.0) * (n + 0.5 + 3.0) * (k + 0.5));
 
     for (int n = 0; n < 36; n++) g_imdct_win[0][n] = sinf((float)(M_PI / 36.0) * (n + 0.5f));
     for (int n = 0; n < 18; n++) g_imdct_win[1][n] = g_imdct_win[0][n];
@@ -149,15 +573,25 @@ static void init_dsp_tables(void) {
     for (int n = 12; n < 18; n++) g_imdct_win[3][n] = 1.0f;
     for (int n = 18; n < 36; n++) g_imdct_win[3][n] = g_imdct_win[0][n];
 
+    for (int i = 0; i < 8; i++) {
+        float sq = sqrtf(1.0f + ALIAS_C[i] * ALIAS_C[i]);
+        g_alias_cs[i] = 1.0f / sq;
+        g_alias_ca[i] = ALIAS_C[i] / sq;
+    }
+    for (int p = 0; p < 7; p++) {
+        double s = sin(p * M_PI / 12.0), c = cos(p * M_PI / 12.0);
+        g_is_ratio[p][0] = (float)(s / (s + c));
+        g_is_ratio[p][1] = (float)(c / (s + c));
+    }
+
     for (int i = 0; i < 64; i++)
         for (int k = 0; k < 32; k++)
-            g_synth_cos[i][k] = cosf((float)(M_PI / 64.0) * (16 + i) * (2 * k + 1));
+            g_synth_cos[i][k] = (float)cos((M_PI / 64.0) * (16 + i) * (2 * k + 1));
+    /* The window is symmetric around 256 and flips sign every 64 taps */
     for (int i = 0; i < 512; i++) {
-        double x = (double)(i - 256) / 16.0;
-        double sinc = (fabs(x) < 1e-7) ? 1.0 : sin(M_PI * x) / (M_PI * x);
-        double hamming = 0.54 - 0.46 * cos((2.0 * M_PI * i) / 511.0);
-        double sign = ((i / 64) & 1) ? -1.0 : 1.0;
-        g_synth_win[i] = (float)(sinc * hamming * sign * 1.15);
+        int32_t base = (i <= 256) ? SYNTH_WIN_BASE[i] : SYNTH_WIN_BASE[512 - i];
+        float sign = ((i / 64) & 1) ? -1.0f : 1.0f;
+        g_synth_win[i] = sign * (float)base / 65536.0f;
     }
 }
 
@@ -165,29 +599,49 @@ static void init_dsp_tables(void) {
  * STAGES 1 - 5: MP3 BITSTREAM PARSER & DSP ENGINE
  * ============================================================================ */
 
+static uint32_t id3_size(const uint8_t *p, int syncsafe) {
+    if (syncsafe)
+        return ((uint32_t)(p[0] & 0x7F) << 21) | ((uint32_t)(p[1] & 0x7F) << 14) |
+               ((uint32_t)(p[2] & 0x7F) << 7)  |  (uint32_t)(p[3] & 0x7F);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Copy the printable ASCII of an ID3 text frame (any encoding) into out */
+static void id3_text(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    size_t n = 0;
+    for (size_t i = 1; i < len && n + 1 < out_max; i++) {
+        uint8_t c = p[i];
+        if (c >= 32 && c <= 126) out[n++] = (char)c;
+    }
+    while (n > 0 && out[n - 1] == ' ') n--;
+    out[n] = '\0';
+}
+
 static size_t parse_id3v2(const uint8_t *data, size_t size, char *title, size_t title_max) {
     if (size < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
-    size_t tag_size = ((size_t)(data[6] & 0x7F) << 21) |
-                      ((size_t)(data[7] & 0x7F) << 14) |
-                      ((size_t)(data[8] & 0x7F) << 7)  |
-                      ((size_t)(data[9] & 0x7F));
+    int ver = data[3];
+    size_t tag_end = 10 + id3_size(&data[6], 1) + ((data[5] & 0x10) ? 10 : 0);
+    if (tag_end > size) tag_end = size;
+
     size_t pos = 10;
-    while (pos + 10 < tag_size + 10 && pos + 10 < size) {
-        uint32_t fsize = ((uint32_t)data[pos + 4] << 24) | ((uint32_t)data[pos + 5] << 16) |
-                         ((uint32_t)data[pos + 6] << 8)  | ((uint32_t)data[pos + 7]);
-        if (fsize == 0 || pos + 10 + fsize > size) break;
-        if (memcmp(&data[pos], "TIT2", 4) == 0 && fsize > 1) {
-            size_t copy_len = 0;
-            for (size_t i = 1; i < fsize && copy_len + 1 < title_max; i++) {
-                uint8_t c = data[pos + 10 + i];
-                if (c >= 32 && c <= 126) title[copy_len++] = (char)c;
-            }
-            title[copy_len] = '\0';
-            break;
-        }
-        pos += 10 + fsize;
+    if ((data[5] & 0x40) && ver >= 3 && pos + 4 <= tag_end)
+        pos += (ver == 4) ? id3_size(&data[pos], 1) : 4 + id3_size(&data[pos], 0);
+
+    char tit[64] = "", art[64] = "";
+    int id_len = (ver == 2) ? 3 : 4, hdr_len = (ver == 2) ? 6 : 10;
+    while (pos + hdr_len <= tag_end && data[pos] != 0) {
+        size_t fsize;
+        if (ver == 2) fsize = ((size_t)data[pos + 3] << 16) | ((size_t)data[pos + 4] << 8) | data[pos + 5];
+        else          fsize = id3_size(&data[pos + 4], ver == 4);
+        if (fsize == 0 || pos + hdr_len + fsize > tag_end) break;
+        const uint8_t *body = &data[pos + hdr_len];
+        if (!memcmp(&data[pos], ver == 2 ? "TT2" : "TIT2", id_len)) id3_text(body, fsize, tit, sizeof(tit));
+        if (!memcmp(&data[pos], ver == 2 ? "TP1" : "TPE1", id_len)) id3_text(body, fsize, art, sizeof(art));
+        pos += hdr_len + fsize;
     }
-    return tag_size + 10;
+    if (tit[0] && art[0]) snprintf(title, title_max, "%s - %s", art, tit);
+    else if (tit[0])      snprintf(title, title_max, "%s", tit);
+    return tag_end;
 }
 
 static int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out) {
@@ -205,6 +659,7 @@ static int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out) {
     out->mode_ext     = (hdr[3] >> 4) & 0x03;
     out->bitrate      = BITRATE_TAB[br_idx] * 1000;
     out->sample_rate  = SAMPLERATE_TAB[sr_idx];
+    out->sr_index     = sr_idx;
     out->channels     = (out->channel_mode == 3) ? 1 : 2;
     if (out->bitrate == 0 || out->sample_rate == 0) return 0;
 
@@ -239,8 +694,9 @@ static void unpack_side_info(const uint8_t *buf, const Mp3FrameHeader *hdr, Side
                 g->subblock_gain[0] = (int)read_bits(&br, 3);
                 g->subblock_gain[1] = (int)read_bits(&br, 3);
                 g->subblock_gain[2] = (int)read_bits(&br, 3);
+                /* Implicit region boundaries: region1 starts at line 36, no region2 */
                 g->region0_count    = (g->block_type == 2 && !g->mixed_block) ? 8 : 7;
-                g->region1_count    = 36;
+                g->region1_count    = 20 - g->region0_count;
             } else {
                 g->block_type      = 0;
                 g->table_select[0] = (int)read_bits(&br, 5);
@@ -256,72 +712,174 @@ static void unpack_side_info(const uint8_t *buf, const Mp3FrameHeader *hdr, Side
     }
 }
 
-static void decode_granule_bits(BitReader *br, const GranuleInfo *g, int scf_l[22], int scf_s[13][3], int is[576]) {
-    int start_bit = br->bit_pos;
-    int end_bit   = start_bit + g->part2_3_length;
-    if (end_bit > br->max_bits) end_bit = br->max_bits;
-    memset(scf_l, 0, sizeof(int) * 22);
-    memset(scf_s, 0, sizeof(int) * 13 * 3);
-    memset(is, 0, sizeof(int) * 576);
-
-    int slen1 = SLEN1_TAB[g->scalefac_compress & 0x0F];
-    int slen2 = SLEN2_TAB[g->scalefac_compress & 0x0F];
-    if (g->window_switching && g->block_type == 2) {
-        for (int sfb = 0; sfb < 6; sfb++)
-            for (int win = 0; win < 3; win++) scf_s[sfb][win] = (int)read_bits(br, slen1);
-        for (int sfb = 6; sfb < 12; sfb++)
-            for (int win = 0; win < 3; win++) scf_s[sfb][win] = (int)read_bits(br, slen2);
-    } else {
-        for (int sfb = 0; sfb < 11; sfb++) scf_l[sfb] = (int)read_bits(br, slen1);
-        for (int sfb = 11; sfb < 21; sfb++) scf_l[sfb] = (int)read_bits(br, slen2);
-    }
-
-    int bv_limit = g->big_values * 2;
-    if (bv_limit > 576) bv_limit = 576;
-    int r1_start = SFB_LONG[(g->region0_count + 1 < 22) ? g->region0_count + 1 : 21];
-    int r2_start = SFB_LONG[(g->region0_count + g->region1_count + 2 < 22) ? g->region0_count + g->region1_count + 2 : 21];
-
-    int idx = 0;
-    while (idx < bv_limit && br->bit_pos + 2 <= end_bit) {
-        int reg = (idx < r1_start) ? 0 : ((idx < r2_start) ? 1 : 2);
-        int tab = g->table_select[reg] & 31;
-        if (tab == 0) { is[idx++] = 0; is[idx++] = 0; continue; }
-        int linbits = HUFF_LINBITS[tab];
-        int x = 0, y = 0;
-        int lead = (int)read_bits(br, 1);
-        if (lead == 0) { x = (int)read_bits(br, 2); y = (int)read_bits(br, 2); }
-        else           { x = (int)read_bits(br, 1); y = (int)read_bits(br, 1); }
-        if (x == 3 && linbits > 0 && br->bit_pos + linbits <= end_bit) x += (int)read_bits(br, linbits);
-        if (x > 0 && br->bit_pos < end_bit && read_bits(br, 1)) x = -x;
-        if (y == 3 && linbits > 0 && br->bit_pos + linbits <= end_bit) y += (int)read_bits(br, linbits);
-        if (y > 0 && br->bit_pos < end_bit && read_bits(br, 1)) y = -y;
-        is[idx++] = x;
-        if (idx < 576) is[idx++] = y;
-    }
-    br->bit_pos = end_bit;
+static int is_short_block(const GranuleInfo *g) {
+    return g->window_switching && g->block_type == 2;
 }
 
-static void requantize_granule(const GranuleInfo *g, const int scf_l[22], const int scf_s[13][3],
-                               const int is[576], float xr[576]) {
-    float scalefac_mult = g->scalefac_scale ? 1.0f : 0.5f;
-    float base_gain     = powf(2.0f, 0.25f * (g->global_gain - 210.0f));
-    for (int sfb = 0; sfb < 22; sfb++) {
-        int start = SFB_LONG[sfb], end = SFB_LONG[sfb + 1];
+/* Stage 2: part2 (scalefactors). With scfsi set, granule 1 keeps granule 0's values. */
+static void read_scalefactors(BitReader *br, const GranuleInfo *g, int gr, const int scfsi[4],
+                              int scf_l[22], int scf_s[13][3]) {
+    int slen1 = SLEN1_TAB[g->scalefac_compress & 0x0F];
+    int slen2 = SLEN2_TAB[g->scalefac_compress & 0x0F];
+    if (is_short_block(g)) {
+        memset(scf_l, 0, sizeof(int) * 22);
+        memset(scf_s, 0, sizeof(int) * 13 * 3);
+        int sfb = 0;
+        if (g->mixed_block) {
+            for (int l = 0; l < 8; l++) scf_l[l] = (int)read_bits(br, slen1);
+            sfb = 3;
+        }
+        for (; sfb < 6; sfb++)
+            for (int win = 0; win < 3; win++) scf_s[sfb][win] = (int)read_bits(br, slen1);
+        for (sfb = 6; sfb < 12; sfb++)
+            for (int win = 0; win < 3; win++) scf_s[sfb][win] = (int)read_bits(br, slen2);
+    } else {
+        static const int BAND_START[5] = { 0, 6, 11, 16, 21 };
+        for (int band = 0; band < 4; band++) {
+            if (gr == 1 && scfsi[band]) continue;
+            int slen = (band < 2) ? slen1 : slen2;
+            for (int sfb = BAND_START[band]; sfb < BAND_START[band + 1]; sfb++)
+                scf_l[sfb] = (int)read_bits(br, slen);
+        }
+        scf_l[21] = 0;
+    }
+}
+
+/* Stage 2: part3 (Huffman coded spectrum). Returns the count of decoded lines. */
+static int decode_huffman(BitReader *br, const GranuleInfo *g, const int *sfb_l, int end_bit, int is[576]) {
+    memset(is, 0, sizeof(int) * 576);
+    int bv_limit = g->big_values * 2;
+    if (bv_limit > 576) bv_limit = 576;
+
+    int r1_start, r2_start;
+    if (g->window_switching) {
+        r1_start = 36;
+        r2_start = 576;
+    } else {
+        int r1 = g->region0_count + 1, r2 = g->region0_count + g->region1_count + 2;
+        r1_start = sfb_l[r1 > 22 ? 22 : r1];
+        r2_start = sfb_l[r2 > 22 ? 22 : r2];
+    }
+
+    int idx = 0;
+    for (; idx < bv_limit; idx += 2) {
+        int reg = (idx < r1_start) ? 0 : ((idx < r2_start) ? 1 : 2);
+        int tab = g->table_select[reg];
+        if (tab == 0 || tab == 4 || tab == 14) continue;
+        int linbits = HUFF_LINBITS[tab];
+        int src = (tab >= 24) ? 24 : ((tab >= 16) ? 16 : tab);
+        int v = huff_decode(br, src);
+        int x = v >> 4, y = v & 15;
+        if (x == 15 && linbits) x += (int)read_bits(br, linbits);
+        if (x && read_bits(br, 1)) x = -x;
+        if (y == 15 && linbits) y += (int)read_bits(br, linbits);
+        if (y && read_bits(br, 1)) y = -y;
+        is[idx] = x;
+        is[idx + 1] = y;
+    }
+
+    int count1_tab = 32 + g->count1table_select;
+    while (idx + 4 <= 576 && br->bit_pos < end_bit) {
+        int v = huff_decode(br, count1_tab);
+        int q[4] = { (v >> 3) & 1, (v >> 2) & 1, (v >> 1) & 1, v & 1 };
+        for (int j = 0; j < 4; j++)
+            if (q[j] && read_bits(br, 1)) q[j] = -q[j];
+        if (br->bit_pos > end_bit) break; /* quad overran part3: discard it */
+        for (int j = 0; j < 4; j++) is[idx + j] = q[j];
+        idx += 4;
+    }
+    br->bit_pos = end_bit;
+    return idx;
+}
+
+/* Stage 3: requantize to xr[] in decoded order (short blocks: window-major per band) */
+static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int *sfb_s,
+                               const int scf_l[22], const int scf_s[13][3],
+                               const int is[576], int nonzero, float xr[576]) {
+    float mult     = g->scalefac_scale ? 1.0f : 0.5f;
+    float base_exp = 0.25f * (g->global_gain - 210.0f);
+    memset(xr, 0, sizeof(float) * 576);
+
+    int long_end = is_short_block(g) ? (g->mixed_block ? sfb_l[8] : 0) : 576;
+    for (int sfb = 0; sfb < 22 && sfb_l[sfb] < long_end && sfb_l[sfb] < nonzero; sfb++) {
         int scf = scf_l[sfb] + (g->preflag ? PRETAB[sfb] : 0);
-        float gain = base_gain * powf(2.0f, -scalefac_mult * (float)scf);
-        for (int i = start; i < end; i++) {
+        float gain = powf(2.0f, base_exp - mult * (float)scf);
+        for (int i = sfb_l[sfb]; i < sfb_l[sfb + 1] && i < nonzero; i++) {
             int v = is[i], mag = (v < 0) ? -v : v;
             if (mag > 8207) mag = 8207;
             xr[i] = ((v < 0) ? -g_pow43[mag] : g_pow43[mag]) * gain;
         }
     }
-    (void)scf_s;
+    if (!is_short_block(g)) return;
+
+    for (int sfb = g->mixed_block ? 3 : 0; sfb < 13; sfb++) {
+        int width = sfb_s[sfb + 1] - sfb_s[sfb];
+        for (int win = 0; win < 3; win++) {
+            float gain = powf(2.0f, base_exp - 2.0f * g->subblock_gain[win] - mult * (float)scf_s[sfb][win]);
+            int base = 3 * sfb_s[sfb] + win * width;
+            for (int i = base; i < base + width && i < nonzero; i++) {
+                int v = is[i], mag = (v < 0) ? -v : v;
+                if (mag > 8207) mag = 8207;
+                xr[i] = ((v < 0) ? -g_pow43[mag] : g_pow43[mag]) * gain;
+            }
+        }
+    }
 }
 
-static void process_stereo(const Mp3FrameHeader *hdr, float xr[2][576]) {
-    if (hdr->channels == 2 && hdr->channel_mode == 1 && (hdr->mode_ext & 0x02)) {
+static void apply_intensity(float xr[2][576], int start, int len, int is_pos, uint8_t done[576]) {
+    if (is_pos >= 7) return; /* illegal position: band stays MS/LR coded */
+    float kl = g_is_ratio[is_pos][0], kr = g_is_ratio[is_pos][1];
+    for (int i = start; i < start + len; i++) {
+        float m = xr[0][i];
+        xr[0][i] = m * kl;
+        xr[1][i] = m * kr;
+        done[i] = 1;
+    }
+}
+
+/* Intensity stereo over long bands [0, sfb_end): bands above the right channel's
+ * last non-zero band take their position from the right channel's scalefactors. */
+static void intensity_long(float xr[2][576], const int *sfb_l, int sfb_end,
+                           const int scf_l[22], uint8_t done[576]) {
+    int max_sfb = -1;
+    for (int sfb = 0; sfb < sfb_end; sfb++)
+        for (int i = sfb_l[sfb]; i < sfb_l[sfb + 1]; i++)
+            if (xr[1][i] != 0.0f) { max_sfb = sfb; break; }
+    for (int sfb = max_sfb + 1; sfb < sfb_end; sfb++)
+        apply_intensity(xr, sfb_l[sfb], sfb_l[sfb + 1] - sfb_l[sfb], scf_l[sfb < 21 ? sfb : 20], done);
+}
+
+static void process_stereo(const Mp3FrameHeader *hdr, const GranuleInfo *g_right, const int *sfb_l,
+                           const int *sfb_s, const int scf_l[22], const int scf_s[13][3], float xr[2][576]) {
+    if (hdr->channels != 2 || hdr->channel_mode != 1) return;
+    uint8_t done[576];
+    memset(done, 0, sizeof(done));
+
+    if (hdr->mode_ext & 0x01) {
+        if (is_short_block(g_right)) {
+            int sfb_start = g_right->mixed_block ? 3 : 0, any_short = 0;
+            for (int win = 0; win < 3; win++) {
+                int max_sfb = sfb_start - 1;
+                for (int sfb = sfb_start; sfb < 13; sfb++) {
+                    int width = sfb_s[sfb + 1] - sfb_s[sfb], base = 3 * sfb_s[sfb] + win * width;
+                    for (int i = base; i < base + width; i++)
+                        if (xr[1][i] != 0.0f) { max_sfb = sfb; break; }
+                }
+                if (max_sfb >= sfb_start) any_short = 1;
+                for (int sfb = max_sfb + 1; sfb < 13; sfb++) {
+                    int width = sfb_s[sfb + 1] - sfb_s[sfb];
+                    apply_intensity(xr, 3 * sfb_s[sfb] + win * width, width, scf_s[sfb < 12 ? sfb : 11][win], done);
+                }
+            }
+            if (g_right->mixed_block && !any_short) intensity_long(xr, sfb_l, 8, scf_l, done);
+        } else {
+            intensity_long(xr, sfb_l, 22, scf_l, done);
+        }
+    }
+    if (hdr->mode_ext & 0x02) {
         const float inv_sqrt2 = 0.70710678f;
         for (int i = 0; i < 576; i++) {
+            if (done[i]) continue;
             float m = xr[0][i], s = xr[1][i];
             xr[0][i] = (m + s) * inv_sqrt2;
             xr[1][i] = (m - s) * inv_sqrt2;
@@ -329,22 +887,55 @@ static void process_stereo(const Mp3FrameHeader *hdr, float xr[2][576]) {
     }
 }
 
+/* Short bands are coded window-by-window; the IMDCT wants them interleaved (3*k + win) */
+static void reorder_short(const GranuleInfo *g, const int *sfb_s, float xr[576]) {
+    if (!is_short_block(g)) return;
+    float tmp[576];
+    int sfb_first = g->mixed_block ? 3 : 0;
+    for (int sfb = sfb_first; sfb < 13; sfb++) {
+        int start = sfb_s[sfb], width = sfb_s[sfb + 1] - start;
+        for (int win = 0; win < 3; win++)
+            for (int i = 0; i < width; i++)
+                tmp[3 * (start + i) + win] = xr[3 * start + win * width + i];
+    }
+    int first = 3 * sfb_s[sfb_first];
+    memcpy(&xr[first], &tmp[first], sizeof(float) * (576 - first));
+}
+
+static void antialias(const GranuleInfo *g, float xr[576]) {
+    int sb_limit = 32;
+    if (is_short_block(g)) {
+        if (!g->mixed_block) return;
+        sb_limit = 2;
+    }
+    for (int sb = 1; sb < sb_limit; sb++) {
+        for (int i = 0; i < 8; i++) {
+            float lo = xr[18 * sb - 1 - i], hi = xr[18 * sb + i];
+            xr[18 * sb - 1 - i] = lo * g_alias_cs[i] - hi * g_alias_ca[i];
+            xr[18 * sb + i]     = hi * g_alias_cs[i] + lo * g_alias_ca[i];
+        }
+    }
+}
+
 static void imdct_granule(Mp3Decoder *dec, int ch, const GranuleInfo *g, const float xr[576], float sb_samples[18][32]) {
-    int win_type = (g->window_switching) ? g->block_type : 0;
     for (int sb = 0; sb < 32; sb++) {
         const float *X = &xr[sb * 18];
+        int win_type = g->window_switching ? g->block_type : 0;
+        if (win_type == 2 && g->mixed_block && sb < 2) win_type = 0;
+
         float raw_out[36];
-        if (win_type == 2) {
-            memset(raw_out, 0, sizeof(raw_out));
+        memset(raw_out, 0, sizeof(raw_out));
+        int silent = 1;
+        for (int k = 0; k < 18; k++) if (X[k] != 0.0f) { silent = 0; break; }
+        if (!silent && win_type == 2) {
             for (int w = 0; w < 3; w++) {
-                const float *Xw = &X[w * 6];
                 for (int n = 0; n < 12; n++) {
                     float sum = 0.0f;
-                    for (int k = 0; k < 6; k++) sum += Xw[k] * g_imdct_cos12[n][k];
+                    for (int k = 0; k < 6; k++) sum += X[3 * k + w] * g_imdct_cos12[n][k];
                     raw_out[6 + w * 6 + n] += sum * g_imdct_win[2][n];
                 }
             }
-        } else {
+        } else if (!silent) {
             for (int n = 0; n < 36; n++) {
                 float sum = 0.0f;
                 for (int k = 0; k < 18; k++) sum += X[k] * g_imdct_cos36[n][k];
@@ -380,7 +971,8 @@ static void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
                 pcm_f += V[u0] * g_synth_win[m * 64 + j];
                 pcm_f += V[u1] * g_synth_win[m * 64 + 32 + j];
             }
-            int32_t val = (int32_t)(pcm_f * 16384.0f);
+            float scaled = pcm_f * 32768.0f;
+            int32_t val = (int32_t)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
             if (val > 32767)  val = 32767;
             if (val < -32768) val = -32768;
             pcm_base[(s * 32 + j) * channels + ch] = (int16_t)val;
@@ -389,7 +981,9 @@ static void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
     dec->synth_offset[ch] = offset;
 }
 
-static void decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr) {
+/* Decodes one frame into dec->pcm_out. Returns 0 (and outputs silence) when the bit
+ * reservoir does not yet hold the bytes this frame references, e.g. right after a seek. */
+static int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr) {
     int hdr_len = 4 + (hdr->crc_protected ? 2 : 0);
     const uint8_t *side_ptr = frame_bytes + hdr_len;
     const uint8_t *main_ptr = side_ptr + hdr->side_info_size;
@@ -403,8 +997,8 @@ static void decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const 
     dec->last_block_type      = si.gr[0][0].block_type;
 
     uint8_t work_buf[4096];
-    int back_bytes = si.main_data_begin;
-    if (back_bytes > dec->res_len) back_bytes = dec->res_len;
+    int have_data = si.main_data_begin <= dec->res_len;
+    int back_bytes = have_data ? si.main_data_begin : dec->res_len;
     memcpy(work_buf, dec->reservoir + (dec->res_len - back_bytes), back_bytes);
     if (back_bytes + main_len > (int)sizeof(work_buf)) main_len = (int)sizeof(work_buf) - back_bytes;
     memcpy(work_buf + back_bytes, main_ptr, main_len);
@@ -418,20 +1012,41 @@ static void decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const 
         dec->res_len = 2048;
     }
 
+    if (!have_data) {
+        memset(dec->pcm_out, 0, sizeof(dec->pcm_out));
+        return 0;
+    }
+
+    const int *sfb_l = SFB_LONG[hdr->sr_index];
+    const int *sfb_s = SFB_SHORT[hdr->sr_index];
+    int scf_l[2][22], scf_s[2][13][3];
+    memset(scf_l, 0, sizeof(scf_l));
+    memset(scf_s, 0, sizeof(scf_s));
+
     BitReader br = { work_buf, 0, total_bytes * 8 };
     for (int gr = 0; gr < 2; gr++) {
         float xr[2][576];
-        memset(xr, 0, sizeof(xr));
         for (int ch = 0; ch < hdr->channels; ch++) {
-            int scf_l[22], scf_s[13][3], is[576];
-            decode_granule_bits(&br, &si.gr[gr][ch], scf_l, scf_s, is);
-            requantize_granule(&si.gr[gr][ch], scf_l, scf_s, is, xr[ch]);
+            const GranuleInfo *g = &si.gr[gr][ch];
+            int end_bit = br.bit_pos + g->part2_3_length;
+            if (end_bit > br.max_bits) end_bit = br.max_bits;
+            int is[576];
+            read_scalefactors(&br, g, gr, si.scfsi[ch], scf_l[ch], scf_s[ch]);
+            int nonzero = decode_huffman(&br, g, sfb_l, end_bit, is);
+            requantize_granule(g, sfb_l, sfb_s, scf_l[ch], scf_s[ch], is, nonzero, xr[ch]);
         }
-        process_stereo(hdr, xr);
+        process_stereo(hdr, &si.gr[gr][1], sfb_l, sfb_s, scf_l[1], scf_s[1], xr);
+
+        for (int ch = 0; ch < hdr->channels; ch++) {
+            reorder_short(&si.gr[gr][ch], sfb_s, xr[ch]);
+            antialias(&si.gr[gr][ch], xr[ch]);
+        }
         for (int sb = 0; sb < 32; sb++) {
             float e = 0.0f;
             for (int k = 0; k < 18; k++) e += fabsf(xr[0][sb * 18 + k]);
-            float norm = log10f(1.0f + e * 18.0f) * 0.42f;
+            /* -80 dB .. -10 dB of subband magnitude mapped onto the bar height */
+            float norm = (20.0f * log10f(e + 1e-6f) + 80.0f) / 70.0f;
+            if (norm < 0.0f) norm = 0.0f;
             if (norm > 1.0f) norm = 1.0f;
             dec->subband_energy[sb] = dec->subband_energy[sb] * 0.65f + norm * 0.35f;
         }
@@ -442,6 +1057,7 @@ static void decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const 
                                 &dec->pcm_out[gr * 576 * hdr->channels]);
         }
     }
+    return 1;
 }
 
 /* Built-in Stage 4/5 IMDCT + Polyphase Synthesizer Demo when no MP3 file is loaded yet */
@@ -464,10 +1080,10 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
         float xr[2][576];
         memset(xr, 0, sizeof(xr));
         int active_sb = (frame_idx / 8) % 12 + 1;
-        xr[0][active_sb * 18 + 2] = 0.35f * sinf(t * 6.0f);
-        xr[1][active_sb * 18 + 2] = 0.35f * cosf(t * 6.0f);
-        xr[0][2 * 18 + 4] = 0.25f;
-        xr[1][2 * 18 + 4] = 0.25f;
+        xr[0][active_sb * 18 + 2] = 0.035f * sinf(t * 6.0f);
+        xr[1][active_sb * 18 + 2] = 0.035f * cosf(t * 6.0f);
+        xr[0][2 * 18 + 4] = 0.025f;
+        xr[1][2 * 18 + 4] = 0.025f;
 
         for (int sb = 0; sb < 32; sb++) {
             float wave = 0.45f * sinf(t * 4.0f + sb * 0.3f) + 0.45f;
@@ -488,44 +1104,64 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
 typedef struct {
     int oss_fd;
     FILE *pipe_fp;
+    int sample_rate;
+    int channels;
+    int broken;
 } RawAudioOut;
 
 static void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
     memset(ao, 0, sizeof(*ao));
     ao->oss_fd = -1;
+    ao->sample_rate = sample_rate;
+    ao->channels = channels;
 #ifdef __linux__
     ao->oss_fd = open("/dev/dsp", O_WRONLY);
     if (ao->oss_fd >= 0) {
-        int fmt = AFMT_S16_LE;
-        ioctl(ao->oss_fd, SNDCTL_DSP_SETFMT, &fmt);
-        ioctl(ao->oss_fd, SNDCTL_DSP_CHANNELS, &channels);
-        ioctl(ao->oss_fd, SNDCTL_DSP_SPEED, &sample_rate);
-        return;
+        int fmt = AFMT_S16_LE, chs = channels, rate = sample_rate;
+        if (ioctl(ao->oss_fd, SNDCTL_DSP_SETFMT, &fmt) < 0 || fmt != AFMT_S16_LE ||
+            ioctl(ao->oss_fd, SNDCTL_DSP_CHANNELS, &chs) < 0 || chs != channels ||
+            ioctl(ao->oss_fd, SNDCTL_DSP_SPEED, &rate) < 0) {
+            close(ao->oss_fd);
+            ao->oss_fd = -1;
+        } else {
+            return;
+        }
     }
 #endif
     char cmd[320];
     snprintf(cmd, sizeof(cmd),
-             "pw-cat -p --format=s16 --channels=%d --rate=%d - 2>/dev/null || "
+             "pw-cat -p --raw --format=s16 --channels=%d --rate=%d - 2>/dev/null || "
              "pacat --format=s16le --channels=%d --rate=%d 2>/dev/null || "
              "aplay -q -f S16_LE -c %d -r %d - 2>/dev/null",
              channels, sample_rate, channels, sample_rate, channels, sample_rate);
     ao->pipe_fp = popen(cmd, "w");
+    if (ao->pipe_fp) {
+        /* A small pipe keeps the GUI and the speakers within ~100 ms of each other */
+        fcntl(fileno(ao->pipe_fp), F_SETPIPE_SZ, 16384);
+    }
 }
 
-static void audio_write(RawAudioOut *ao, const int16_t *pcm, int samples, int channels) {
-    size_t bytes = (size_t)(samples * channels * sizeof(int16_t));
-    if (ao->oss_fd >= 0) {
-        ssize_t r = write(ao->oss_fd, pcm, bytes);
-        (void)r;
-    } else if (ao->pipe_fp) {
-        fwrite(pcm, 1, bytes, ao->pipe_fp);
-        fflush(ao->pipe_fp);
+/* Returns 0 when there is no working sink, so the caller must pace playback itself */
+static int audio_write(RawAudioOut *ao, const int16_t *pcm, int samples, int channels) {
+    int fd = (ao->oss_fd >= 0) ? ao->oss_fd : (ao->pipe_fp ? fileno(ao->pipe_fp) : -1);
+    if (fd < 0 || ao->broken) return 0;
+    const uint8_t *p = (const uint8_t *)pcm;
+    size_t left = (size_t)samples * channels * sizeof(int16_t);
+    while (left > 0) {
+        ssize_t r = write(fd, p, left);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { ao->broken = 1; return 0; }
+        p += r;
+        left -= (size_t)r;
     }
+    return 1;
 }
 
 static void audio_close(RawAudioOut *ao) {
     if (ao->oss_fd >= 0) close(ao->oss_fd);
     if (ao->pipe_fp) pclose(ao->pipe_fp);
+    ao->oss_fd = -1;
+    ao->pipe_fp = NULL;
 }
 
 /* ============================================================================
@@ -548,7 +1184,7 @@ static const uint64_t FONT_8X8[64] = {
     0xC6C6C6FEC6C6C600ULL, 0x3C18181818183C00ULL, 0x1E0C0C0CCCCC7800ULL, 0xE6666C786C66E600ULL,
     0xF06060606266FE00ULL, 0xC6EEFEFED6C6C600ULL, 0xC6E6F6DECEC6C600ULL, 0x7CC6C6C6C6C67C00ULL,
     0xFC66667C6060F000ULL, 0x7CC6C6C6D6DE7C06ULL, 0xFC66667C6C66E600ULL, 0x7CC660380EC67C00ULL,
-    0x7E7E981818183C00ULL, 0xC6C6C6C6C6C67C00ULL, 0xC6C6C6C6C66C3800ULL, 0xC6C6D6FEFE6C4400ULL,
+    0x7E5A181818183C00ULL, 0xC6C6C6C6C6C67C00ULL, 0xC6C6C6C6C66C3800ULL, 0xC6C6D6FEFE6C4400ULL,
     0xC6C66C386CC6C600ULL, 0x6666663C18183C00ULL, 0xFE860C183062FE00ULL, 0x3C30303030303C00ULL,
     0xC06030180C060200ULL, 0x3C0C0C0C0C0C3C00ULL, 0x10386CC600000000ULL, 0x00000000000000FFULL
 };
@@ -574,8 +1210,8 @@ static void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
     while (*str) {
         char c = *str++;
         if (c >= 'a' && c <= 'z') c -= 32;
-        if (c < 32 || c > 95) c = '?';
-        uint64_t glyph = FONT_8X8[c - 32];
+        if (c < 32 || c > 95) c = (c == '|') ? 1 : '?';
+        uint64_t glyph = (c == 1) ? 0x1818181818181818ULL : FONT_8X8[c - 32];
         for (int r = 0; r < 8; r++) {
             uint8_t row = (uint8_t)((glyph >> ((7 - r) * 8)) & 0xFF);
             for (int col_i = 0; col_i < 8; col_i++) {
@@ -602,15 +1238,24 @@ static void gui_line(int x0, int y0, int x1, int y1, uint32_t col) {
 }
 
 static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
-                             const char *title, int cur_frame, int total_frames, int paused) {
+                             const char *title, int cur_frame, int total_frames, int paused, int picking) {
     gui_rect(0, 0, GUI_W, GUI_H, 0x0F141C);
     gui_box(12, 12, GUI_W - 24, 54, 0x18212E, 0x2B3B52);
-    gui_text(24, 22, title, 0x00E5FF, 2);
+
+    /* Scale-2 glyphs are 18 px wide: clip long titles to the header box */
+    char shown[40];
+    size_t max_chars = (GUI_W - 48) / 18;
+    if (strlen(title) > max_chars) snprintf(shown, sizeof(shown), "%.*s...", (int)max_chars - 3, title);
+    else                           snprintf(shown, sizeof(shown), "%s", title);
+    gui_text(24, 22, shown, 0x00E5FF, 2);
 
     char info[128];
-    snprintf(info, sizeof(info), "ISO 11172-3 LAYER III | %d KBPS | %d HZ | %s | CLICK [OPEN] TO LOAD MP3",
-             hdr->bitrate / 1000, hdr->sample_rate,
-             hdr->channel_mode == 1 ? "JOINT STEREO" : (hdr->channels == 2 ? "STEREO" : "MONO"));
+    const char *mode = (hdr->channels == 1) ? "MONO" : (hdr->channel_mode == 2 ? "DUAL CHANNEL" : "STEREO");
+    if (hdr->channel_mode == 1)
+        mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
+               (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
+    snprintf(info, sizeof(info), "MPEG-1 LAYER III | %d KBPS | %d HZ | %s",
+             hdr->bitrate / 1000, hdr->sample_rate, mode);
     gui_text(24, 46, info, 0x8BA2C0, 1);
 
     /* Left Panel: 32-Band Polyphase Spectrum */
@@ -647,7 +1292,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
     /* Telemetry Box */
     gui_box(324, 218, 304, 68, 0x131A24, 0x26354A);
     char tele1[64], tele2[64], tele3[64];
-    snprintf(tele1, sizeof(tele1), "FRAME: %d / %d  (SIZE: %d B)", cur_frame, total_frames, hdr->frame_size);
+    snprintf(tele1, sizeof(tele1), "FRAME: %d / %d (%d B)", cur_frame, total_frames, hdr->frame_size);
     snprintf(tele2, sizeof(tele2), "BIT RESERVOIR PTR: -%d BYTES", dec->last_main_data_begin);
     snprintf(tele3, sizeof(tele3), "GLOBAL GAIN: %d | BLOCK TYPE: %d", dec->last_global_gain, dec->last_block_type);
     gui_text(334, 228, tele1, 0xDCE6F2, 1);
@@ -678,7 +1323,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
     gui_text(295, 354, "+5S >>", 0xFFFFFF, 1);
 
     gui_box(376, 334, 168, 48, 0x8E24AA, 0xE040FB);
-    gui_text(394, 354, "OPEN MP3 [O]", 0xFFFFFF, 1);
+    gui_text(394, 354, picking ? "CHOOSING FILE..." : "OPEN MP3 [O]", 0xFFFFFF, 1);
 
     gui_box(552, 334, 76, 48, 0x6B1D2F, 0xFF4757);
     gui_text(572, 354, "QUIT", 0xFFFFFF, 1);
@@ -693,13 +1338,20 @@ typedef struct {
     int x11_fd;
     uint32_t wid;
     uint32_t gcid;
+    uint32_t atom_delete;
     uint8_t depth;
+    uint8_t inbuf[4096];
+    int inlen;
     struct termios orig_term;
+    int orig_stdin_flags;
 } GuiWindow;
 
 static int g_gui_action = 0; /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, >=1000=Seek */
 
-static void handle_mouse_click(int mx, int my) {
+static void handle_mouse_click(int button, int mx, int my) {
+    if (button == 4) { g_gui_action = 4; return; } /* wheel up */
+    if (button == 5) { g_gui_action = 3; return; } /* wheel down */
+    if (button != 1) return;
     if (my >= 298 && my <= 322 && mx >= 12 && mx <= GUI_W - 12) {
         int pct = ((mx - 12) * 1000) / (GUI_W - 24);
         g_gui_action = 1000 + pct;
@@ -753,6 +1405,68 @@ static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int
     return 0;
 }
 
+static int x11_send(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = send(fd, p, len, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        p += r;
+        len -= (size_t)r;
+    }
+    return 1;
+}
+
+static int x11_recv_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = read(fd, p, len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        p += r;
+        len -= (size_t)r;
+    }
+    return 1;
+}
+
+/* InternAtom (opcode 16) with a blocking wait for its reply; returns 0 on failure */
+static uint32_t x11_intern_atom(int fd, const char *name) {
+    uint8_t req[64];
+    uint16_t n = (uint16_t)strlen(name);
+    uint16_t words = (uint16_t)(2 + (n + 3) / 4);
+    memset(req, 0, sizeof(req));
+    req[0] = 16;
+    *(uint16_t *)&req[2] = words;
+    *(uint16_t *)&req[4] = n;
+    memcpy(&req[8], name, n);
+    if (!x11_send(fd, req, (size_t)words * 4)) return 0;
+    for (;;) {
+        uint8_t rep[32];
+        if (!x11_recv_all(fd, rep, 32)) return 0;
+        if (rep[0] == 0) return 0;                  /* error */
+        if (rep[0] == 1) return *(uint32_t *)&rep[8]; /* reply */
+    }
+}
+
+/* ChangeProperty (opcode 18), mode Replace */
+static void x11_set_property(GuiWindow *win, uint32_t prop, uint32_t type, int format,
+                             const void *data, uint32_t n_items) {
+    uint8_t req[128];
+    uint32_t data_bytes = n_items * (uint32_t)(format / 8);
+    uint16_t words = (uint16_t)(6 + (data_bytes + 3) / 4);
+    if ((size_t)words * 4 > sizeof(req)) return;
+    memset(req, 0, sizeof(req));
+    req[0] = 18;
+    *(uint16_t *)&req[2]  = words;
+    *(uint32_t *)&req[4]  = win->wid;
+    *(uint32_t *)&req[8]  = prop;
+    *(uint32_t *)&req[12] = type;
+    req[16] = (uint8_t)format;
+    *(uint32_t *)&req[20] = n_items;
+    memcpy(&req[24], data, data_bytes);
+    x11_send(win->x11_fd, req, (size_t)words * 4);
+}
+
 static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return 0;
@@ -766,7 +1480,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     char auth_name[64];
     uint8_t auth_data[64];
     int nlen = 0, dlen = 0;
-    if (use_cookie) read_xauthority(auth_name, &nlen, auth_data, &dlen);
+    if (use_cookie && !read_xauthority(auth_name, &nlen, auth_data, &dlen)) { close(fd); return 0; }
 
     uint8_t req[256];
     memset(req, 0, sizeof(req));
@@ -778,29 +1492,24 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     int pos = 12;
     if (nlen > 0) { memcpy(&req[pos], auth_name, nlen); pos += (nlen + 3) & ~3; }
     if (dlen > 0) { memcpy(&req[pos], auth_data, dlen); pos += (dlen + 3) & ~3; }
-    if (write(fd, req, pos) != pos) { close(fd); return 0; }
+    if (!x11_send(fd, req, pos)) { close(fd); return 0; }
 
     uint8_t reply_hdr[8];
-    if (read(fd, reply_hdr, 8) != 8 || reply_hdr[0] != 1) { close(fd); return 0; }
+    if (!x11_recv_all(fd, reply_hdr, 8) || reply_hdr[0] != 1) { close(fd); return 0; }
 
     uint16_t add_words = *(uint16_t *)&reply_hdr[6];
     size_t body_bytes = (size_t)add_words * 4;
     uint8_t *setup = (uint8_t *)malloc(body_bytes);
     if (!setup) { close(fd); return 0; }
-
-    size_t got = 0;
-    while (got < body_bytes) {
-        ssize_t r = read(fd, setup + got, body_bytes - got);
-        if (r <= 0) { free(setup); close(fd); return 0; }
-        got += (size_t)r;
-    }
+    if (!x11_recv_all(fd, setup, body_bytes)) { free(setup); close(fd); return 0; }
 
     uint32_t res_base   = *(uint32_t *)&setup[4];
     uint16_t vendor_len = *(uint16_t *)&setup[16];
     uint8_t num_formats = setup[21];
     size_t screen_off   = 32 + ((vendor_len + 3) & ~3) + (size_t)num_formats * 8;
+    if (screen_off + 40 > body_bytes) { free(setup); close(fd); return 0; }
     uint32_t root_win    = *(uint32_t *)&setup[screen_off + 0];
-    uint32_t black_pixel = *(uint32_t *)&setup[screen_off + 8];
+    uint32_t black_pixel = *(uint32_t *)&setup[screen_off + 12];
     uint32_t root_visual = *(uint32_t *)&setup[screen_off + 32];
     win->depth           = setup[screen_off + 38];
     free(setup);
@@ -809,7 +1518,8 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->wid    = res_base | 1;
     win->gcid   = res_base | 2;
 
-    uint32_t pkt[16];
+    /* CreateWindow + CreateGC */
+    uint32_t pkt[14];
     pkt[0] = 1 | (win->depth << 8) | (10 << 16);
     pkt[1] = win->wid;
     pkt[2] = root_win;
@@ -817,18 +1527,32 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     pkt[4] = GUI_W | (GUI_H << 16);
     pkt[5] = (0) | (1 << 16);
     pkt[6] = root_visual;
-    pkt[7] = 0x00000802;
+    pkt[7] = 0x00000802;   /* BackPixel | EventMask */
     pkt[8] = black_pixel;
-    pkt[9] = 0x00008005;
+    pkt[9] = 0x00008005;   /* KeyPress | ButtonPress | Exposure */
     pkt[10] = 55 | (4 << 16);
     pkt[11] = win->gcid;
     pkt[12] = win->wid;
     pkt[13] = 0;
-    pkt[14] = 8 | (2 << 16);
-    pkt[15] = win->wid;
-    if (write(fd, pkt, sizeof(pkt)) < 0) { close(fd); return 0; }
+    if (!x11_send(fd, pkt, sizeof(pkt))) { close(fd); return 0; }
 
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    /* Window title, fixed size hints and the WM close-button protocol */
+    const char *title = "MP3 Player";
+    x11_set_property(win, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
+    uint32_t hints[18];
+    memset(hints, 0, sizeof(hints));
+    hints[0] = (1 << 4) | (1 << 5); /* PMinSize | PMaxSize */
+    hints[5] = hints[7] = GUI_W;
+    hints[6] = hints[8] = GUI_H;
+    x11_set_property(win, 40 /* WM_NORMAL_HINTS */, 41 /* WM_SIZE_HINTS */, 32, hints, 18);
+    uint32_t atom_protocols = x11_intern_atom(fd, "WM_PROTOCOLS");
+    win->atom_delete = x11_intern_atom(fd, "WM_DELETE_WINDOW");
+    if (atom_protocols && win->atom_delete)
+        x11_set_property(win, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
+
+    uint32_t map[2] = { 8 | (2 << 16), win->wid };
+    if (!x11_send(fd, map, sizeof(map))) { close(fd); return 0; }
+
     win->mode = 1;
     return 1;
 }
@@ -850,14 +1574,34 @@ static int x11_raw_connect(GuiWindow *win) {
 
 static void gui_init(GuiWindow *win) {
     memset(win, 0, sizeof(*win));
+    win->x11_fd = -1;
     if (!x11_raw_connect(win)) {
         tcgetattr(STDIN_FILENO, &win->orig_term);
         struct termios raw = win->orig_term;
         raw.c_lflag &= ~(ICANON | ECHO);
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-        fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL, 0) | O_NONBLOCK);
+        win->orig_stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+        fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags | O_NONBLOCK);
         printf("\033[2J\033[?25l");
         win->mode = 3;
+    }
+}
+
+static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
+    uint8_t code = ev[0] & 0x7F;
+    if (code == 4) {
+        int16_t mx = *(const int16_t *)&ev[24];
+        int16_t my = *(const int16_t *)&ev[26];
+        handle_mouse_click(ev[1], mx, my);
+    } else if (code == 2) {
+        uint8_t keycode = ev[1];
+        if (keycode == 65) g_gui_action = 1;      /* Space */
+        else if (keycode == 32) g_gui_action = 6; /* O = Open File */
+        else if (keycode == 113) g_gui_action = 3;/* Left */
+        else if (keycode == 114) g_gui_action = 4;/* Right */
+        else if (keycode == 24 || keycode == 9) g_gui_action = 5; /* Q / Esc */
+    } else if (code == 33) {
+        if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
     }
 }
 
@@ -867,7 +1611,7 @@ static void gui_present_and_poll(GuiWindow *win) {
         uint8_t hdr[24];
         for (int y = 0; y < GUI_H; y += strip_h) {
             uint16_t words = (uint16_t)(6 + (GUI_W * strip_h));
-            hdr[0] = 72; hdr[1] = 2;
+            hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
             *(uint16_t *)&hdr[2]  = words;
             *(uint32_t *)&hdr[4]  = win->wid;
             *(uint32_t *)&hdr[8]  = win->gcid;
@@ -876,28 +1620,23 @@ static void gui_present_and_poll(GuiWindow *win) {
             *(int16_t  *)&hdr[16] = 0;
             *(int16_t  *)&hdr[18] = (int16_t)y;
             hdr[20] = 0; hdr[21] = win->depth; hdr[22] = 0; hdr[23] = 0;
-
-            fcntl(win->x11_fd, F_SETFL, fcntl(win->x11_fd, F_GETFL, 0) & ~O_NONBLOCK);
-            if (write(win->x11_fd, hdr, 24) < 0) break;
-            if (write(win->x11_fd, &g_fb[y * GUI_W], GUI_W * strip_h * 4) < 0) break;
-            fcntl(win->x11_fd, F_SETFL, fcntl(win->x11_fd, F_GETFL, 0) | O_NONBLOCK);
+            if (!x11_send(win->x11_fd, hdr, 24) ||
+                !x11_send(win->x11_fd, &g_fb[y * GUI_W], GUI_W * strip_h * 4)) {
+                g_gui_action = 5; /* lost the X server */
+                return;
+            }
         }
 
-        uint8_t ev[32];
-        while (read(win->x11_fd, ev, 32) == 32) {
-            uint8_t code = ev[0] & 0x7F;
-            if (code == 4) {
-                int16_t mx = *(int16_t *)&ev[24];
-                int16_t my = *(int16_t *)&ev[26];
-                handle_mouse_click(mx, my);
-            } else if (code == 2) {
-                uint8_t keycode = ev[1];
-                if (keycode == 65) g_gui_action = 1;      /* Space */
-                else if (keycode == 32) g_gui_action = 6; /* O = Open File */
-                else if (keycode == 113) g_gui_action = 3;/* Left */
-                else if (keycode == 114) g_gui_action = 4;/* Right */
-                else if (keycode == 24 || keycode == 9) g_gui_action = 5;
-            }
+        for (;;) {
+            ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen,
+                             sizeof(win->inbuf) - win->inlen, MSG_DONTWAIT);
+            if (r == 0) { g_gui_action = 5; break; }
+            if (r < 0) break;
+            win->inlen += (int)r;
+            int off = 0;
+            for (; off + 32 <= win->inlen; off += 32) x11_handle_event(win, win->inbuf + off);
+            memmove(win->inbuf, win->inbuf + off, win->inlen - off);
+            win->inlen -= off;
         }
     } else if (win->mode == 3) {
         printf("\033[H");
@@ -909,8 +1648,9 @@ static void gui_present_and_poll(GuiWindow *win) {
             printf("\033[0m\n");
         }
         printf(" [SPACE] Play/Pause  [O] Open MP3  [A/D] Seek  [Q] Quit\n");
+        fflush(stdout);
         char ch;
-        if (read(STDIN_FILENO, &ch, 1) == 1) {
+        while (read(STDIN_FILENO, &ch, 1) == 1) {
             if (ch == ' ') g_gui_action = 1;
             else if (ch == 'o' || ch == 'O') g_gui_action = 6;
             else if (ch == 'a' || ch == 'A') g_gui_action = 3;
@@ -924,136 +1664,309 @@ static void gui_close(GuiWindow *win) {
     if (win->mode == 1 && win->x11_fd >= 0) close(win->x11_fd);
     if (win->mode == 3) {
         printf("\033[0m\033[?25h\n");
+        fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
         tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
     }
 }
 
+/* ============================================================================
+ * TRACK LOADING, SEEKING & MAIN LOOP
+ * ============================================================================ */
+
+typedef struct {
+    uint8_t *buf;
+    size_t *offsets;
+    int total_frames;
+    Mp3FrameHeader first_hdr;
+    char title[96];
+} Mp3Track;
+
+/* A Xing/Info/VBRI frame carries encoder metadata, not audio */
+static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr) {
+    if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
+    /* Encoders disagree on whether the tag sits after the CRC word, so try both */
+    for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
+        const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
+        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) return 1;
+    }
+    return !memcmp(frame + 36, "VBRI", 4);
+}
+
 /* Load an MP3 file into memory and index all MPEG-1 Layer III frames */
-static int load_mp3_file(const char *path, uint8_t **file_buf_out, size_t **offsets_out,
-                         int *total_frames_out, Mp3FrameHeader *first_hdr_out,
-                         char *song_title, size_t title_max) {
+static int load_mp3_file(const char *path, Mp3Track *trk) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     fseek(f, 0, SEEK_END);
-    size_t file_size = (size_t)ftell(f);
+    long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (file_size < 128) { fclose(f); return 0; }
+    if (fsize < 128) { fclose(f); return 0; }
+    size_t file_size = (size_t)fsize;
 
-    uint8_t *buf = (uint8_t *)malloc(file_size);
+    uint8_t *buf = (uint8_t *)malloc(file_size + 8);
     if (!buf || fread(buf, 1, file_size, f) != file_size) {
         free(buf); fclose(f); return 0;
     }
     fclose(f);
+    memset(buf + file_size, 0, 8);
 
+    char title[96];
     const char *slash = strrchr(path, '/');
-    snprintf(song_title, title_max, "%s", slash ? slash + 1 : path);
-    size_t offset = parse_id3v2(buf, file_size, song_title, title_max);
+    snprintf(title, sizeof(title), "%s", slash ? slash + 1 : path);
+    size_t offset = parse_id3v2(buf, file_size, title, sizeof(title));
 
-    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 64 + 1));
-    int count = 0;
-    while (offset + 4 < file_size) {
-        Mp3FrameHeader hdr;
-        if (parse_frame_header(&buf[offset], &hdr) && offset + hdr.frame_size <= file_size) {
-            if (count == 0) *first_hdr_out = hdr;
-            offs[count++] = offset;
-            offset += (size_t)hdr.frame_size;
-        } else {
+    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
+    if (!offs) { free(buf); return 0; }
+    int count = 0, in_sync = 0;
+    Mp3FrameHeader first = { 0 };
+    while (offset + 4 <= file_size) {
+        Mp3FrameHeader hdr, next;
+        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size) {
             offset++;
+            in_sync = 0;
+            continue;
         }
+        /* While searching for sync, demand that the following frame lines up too */
+        size_t next_off = offset + (size_t)hdr.frame_size;
+        if (!in_sync && next_off + 4 <= file_size &&
+            (!parse_frame_header(&buf[next_off], &next) || next.sample_rate != hdr.sample_rate)) {
+            offset++;
+            continue;
+        }
+        in_sync = 1;
+        if (count == 0 && is_info_frame(&buf[offset], &hdr)) {
+            offset = next_off;
+            continue;
+        }
+        if (count == 0) first = hdr;
+        offs[count++] = offset;
+        offset = next_off;
     }
     if (count == 0) { free(offs); free(buf); return 0; }
 
-    free(*file_buf_out);
-    free(*offsets_out);
-    *file_buf_out     = buf;
-    *offsets_out      = offs;
-    *total_frames_out = count;
+    free(trk->buf);
+    free(trk->offsets);
+    trk->buf          = buf;
+    trk->offsets      = offs;
+    trk->total_frames = count;
+    trk->first_hdr    = first;
+    snprintf(trk->title, sizeof(trk->title), "%s", title);
     return 1;
+}
+
+static int decode_track_frame(Mp3Decoder *dec, const Mp3Track *trk, int idx, Mp3FrameHeader *hdr) {
+    const uint8_t *frame = &trk->buf[trk->offsets[idx]];
+    if (!parse_frame_header(frame, hdr)) return 0;
+    return decode_mp3_frame(dec, frame, hdr);
+}
+
+/* Jump to a frame, pre-decoding the frames before it so the bit reservoir is primed */
+static int seek_track(Mp3Decoder *dec, const Mp3Track *trk, int target) {
+    if (target < 0) target = 0;
+    if (target >= trk->total_frames) target = trk->total_frames - 1;
+    dec->res_len = 0;
+    for (int f = (target > 2) ? target - 2 : 0; f < target; f++) {
+        Mp3FrameHeader hdr;
+        decode_track_frame(dec, trk, f, &hdr);
+    }
+    return target;
+}
+
+static int decode_to_file(const char *in_path, const char *out_path) {
+    Mp3Track trk;
+    memset(&trk, 0, sizeof(trk));
+    if (!load_mp3_file(in_path, &trk)) { fprintf(stderr, "cannot load %s\n", in_path); return 1; }
+    FILE *out = fopen(out_path, "wb");
+    if (!out) { fprintf(stderr, "cannot write %s\n", out_path); return 1; }
+    Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    for (int i = 0; i < trk.total_frames; i++) {
+        Mp3FrameHeader hdr;
+        decode_track_frame(dec, &trk, i, &hdr);
+        fwrite(dec->pcm_out, sizeof(int16_t), (size_t)1152 * hdr.channels, out);
+    }
+    fprintf(stderr, "%s: %d frames, %d Hz, %d ch\n", trk.title, trk.total_frames,
+            trk.first_hdr.sample_rate, trk.first_hdr.channels);
+    fclose(out);
+    free(dec);
+    free(trk.offsets);
+    free(trk.buf);
+    return 0;
+}
+
+/* Native desktop file dialog run as a child process and polled without blocking,
+ * so playback and the window keep running while the dialog is open */
+typedef struct {
+    pid_t pid;
+    int fd;
+    char path[1024];
+    int len;
+} FilePicker;
+
+static void picker_open(FilePicker *pk) {
+    if (pk->pid > 0) return;
+    int fds[2];
+    if (pipe(fds) < 0) return;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return; }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        /* exec replaces the shell, so killing pid closes the dialog itself */
+        execl("/bin/sh", "sh", "-c",
+              "exec 2>/dev/null; "
+              "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" '*.mp3 *.MP3'; "
+              "elif command -v zenity >/dev/null; then exec zenity --file-selection --file-filter='*.mp3 *.MP3'; fi",
+              (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+    pk->pid = pid;
+    pk->fd = fds[0];
+    pk->len = 0;
+}
+
+static void picker_finish(FilePicker *pk) {
+    close(pk->fd);
+    waitpid(pk->pid, NULL, 0);
+    pk->pid = 0;
+    pk->fd = -1;
+}
+
+/* Returns 1 with pk->path set once the dialog has closed with a file chosen */
+static int picker_poll(FilePicker *pk) {
+    if (pk->pid <= 0) return 0;
+    for (;;) {
+        ssize_t r = read(pk->fd, pk->path + pk->len, sizeof(pk->path) - 1 - pk->len);
+        if (r > 0 && pk->len + r < (int)sizeof(pk->path) - 1) { pk->len += (int)r; continue; }
+        if (r < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+        if (r > 0) pk->len += (int)r;
+        break; /* EOF: the dialog closed */
+    }
+    picker_finish(pk);
+    pk->path[pk->len] = '\0';
+    pk->path[strcspn(pk->path, "\r\n")] = '\0';
+    return pk->path[0] != '\0';
+}
+
+static void picker_cancel(FilePicker *pk) {
+    if (pk->pid <= 0) return;
+    kill(pk->pid, SIGTERM);
+    picker_finish(pk);
+}
+
+static volatile sig_atomic_t g_quit = 0;
+
+static void on_signal(int sig) {
+    (void)sig;
+    g_quit = 1;
+}
+
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 int main(int argc, char *argv[]) {
     init_dsp_tables();
+    signal(SIGPIPE, SIG_IGN);
 
-    uint8_t *file_buf = NULL;
-    size_t *frame_offsets = NULL;
-    int total_frames = 0;
-    Mp3FrameHeader first_hdr = { 1, 3, 0, 128000, 44100, 0, 1, 2, 2, 417, 32 };
-    char song_title[64] = "SYNTH DEMO MODE (CLICK OPEN MP3)";
+    if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
 
-    if (argc >= 2) {
-        load_mp3_file(argv[1], &file_buf, &frame_offsets, &total_frames,
-                      &first_hdr, song_title, sizeof(song_title));
-    }
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+
+    Mp3Track trk;
+    memset(&trk, 0, sizeof(trk));
+    Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
+    trk.first_hdr = demo_hdr;
+    snprintf(trk.title, sizeof(trk.title), "SYNTH DEMO MODE (CLICK OPEN MP3)");
+
+    if (argc >= 2 && !load_mp3_file(argv[1], &trk))
+        fprintf(stderr, "Could not load '%s' as an MPEG-1 Layer III file\n", argv[1]);
 
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
     RawAudioOut ao;
     GuiWindow gui;
 
-    audio_init(&ao, first_hdr.sample_rate, first_hdr.channels);
+    audio_init(&ao, trk.first_hdr.sample_rate, trk.first_hdr.channels);
     gui_init(&gui);
 
     int cur_frame = 0;
     int paused = 0;
     int demo_frames = 2000;
+    double next_deadline = now_seconds();
+    FilePicker picker = { 0, -1, "", 0 };
 
-    for (;;) {
-        Mp3FrameHeader hdr = first_hdr;
-        int active_total = (total_frames > 0) ? total_frames : demo_frames;
+    while (!g_quit) {
+        Mp3FrameHeader hdr = trk.first_hdr;
+        int active_total = (trk.total_frames > 0) ? trk.total_frames : demo_frames;
 
         if (!paused) {
-            if (total_frames > 0 && file_buf) {
-                size_t f_off = frame_offsets[cur_frame];
-                parse_frame_header(&file_buf[f_off], &hdr);
-                decode_mp3_frame(dec, &file_buf[f_off], &hdr);
-            } else {
-                run_demo_dsp_frame(dec, &hdr, cur_frame);
+            if (trk.total_frames > 0) decode_track_frame(dec, &trk, cur_frame, &hdr);
+            else                      run_demo_dsp_frame(dec, &hdr, cur_frame);
+
+            if (!audio_write(&ao, dec->pcm_out, 1152, hdr.channels)) {
+                /* No audio sink to block on: keep real time with the clock instead */
+                next_deadline += 1152.0 / hdr.sample_rate;
+                double wait = next_deadline - now_seconds();
+                if (wait > 0) usleep((useconds_t)(wait * 1e6));
+                else next_deadline = now_seconds();
             }
-            audio_write(&ao, dec->pcm_out, 1152, hdr.channels);
-            cur_frame = (cur_frame + 1) % active_total;
+            if (++cur_frame >= active_total) {
+                cur_frame = 0;
+                dec->res_len = 0;
+            }
         } else {
-            usleep(16000);
+            usleep(33000);
+            next_deadline = now_seconds();
         }
 
         if (paused || (cur_frame & 1) == 0) {
-            render_gui_frame(dec, &hdr, song_title, cur_frame, active_total, paused);
+            render_gui_frame(dec, &hdr, trk.title, cur_frame, active_total, paused, picker.pid > 0);
             gui_present_and_poll(&gui);
         }
 
         if (g_gui_action != 0) {
             int act = g_gui_action;
             g_gui_action = 0;
+            int skip = (int)(5.0 * hdr.sample_rate / 1152.0 + 0.5);
+            int target = 0, do_seek = 0;
             if (act == 1) paused = !paused;
-            else if (act == 3) { cur_frame -= 190; if (cur_frame < 0) cur_frame = 0; }
-            else if (act == 4) { cur_frame += 190; if (cur_frame >= active_total) cur_frame = active_total - 1; }
+            else if (act == 3) { target = cur_frame - skip; do_seek = 1; }
+            else if (act == 4) { target = cur_frame + skip; do_seek = 1; }
             else if (act == 5) break;
-            else if (act == 6) {
-                /* Open native desktop file picker via kdialog or zenity */
-                FILE *pf = popen("kdialog --getopenfilename . '*.mp3' 2>/dev/null || "
-                                 "zenity --file-selection --file-filter='*.mp3' 2>/dev/null", "r");
-                if (pf) {
-                    char picked[512];
-                    if (fgets(picked, sizeof(picked), pf)) {
-                        picked[strcspn(picked, "\r\n")] = '\0';
-                        if (load_mp3_file(picked, &file_buf, &frame_offsets, &total_frames,
-                                          &first_hdr, song_title, sizeof(song_title))) {
-                            cur_frame = 0;
-                            memset(dec, 0, sizeof(*dec));
-                        }
-                    }
-                    pclose(pf);
-                }
-            } else if (act >= 1000) {
-                int pct = act - 1000;
-                cur_frame = (active_total * pct) / 1000;
-                if (cur_frame >= active_total) cur_frame = active_total - 1;
+            else if (act == 6) picker_open(&picker);
+            else if (act >= 1000) {
+                target = (int)(((long)active_total * (act - 1000)) / 1000);
+                do_seek = 1;
+            }
+            if (do_seek) {
+                if (target < 0) target = 0;
+                if (target >= active_total) target = active_total - 1;
+                cur_frame = (trk.total_frames > 0) ? seek_track(dec, &trk, target) : target;
             }
         }
+
+        if (picker_poll(&picker) && load_mp3_file(picker.path, &trk)) {
+            cur_frame = 0;
+            memset(dec, 0, sizeof(*dec));
+            if (ao.sample_rate != trk.first_hdr.sample_rate ||
+                ao.channels != trk.first_hdr.channels || ao.broken) {
+                audio_close(&ao);
+                audio_init(&ao, trk.first_hdr.sample_rate, trk.first_hdr.channels);
+            }
+            next_deadline = now_seconds();
+        }
     }
+
+    picker_cancel(&picker);
 
     gui_close(&gui);
     audio_close(&ao);
     free(dec);
-    free(frame_offsets);
-    free(file_buf);
+    free(trk.offsets);
+    free(trk.buf);
     return 0;
 }
