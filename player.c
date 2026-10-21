@@ -3,6 +3,7 @@
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
  * Compile: gcc player.c -o mp3_player -lm -O2
+ * Art:     python3 make_art.py wallpaper.jpg pixel_art.h   (regenerates the sprites)
  * Run:     ./mp3_player [file.mp3]
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
@@ -32,8 +33,17 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define GUI_W 640
-#define GUI_H 400
+/* The X window is a canvas larger than the player panel: the pixel art pokes out
+ * past the panel edges into the margin, and the SHAPE extension cuts away every
+ * margin pixel that was not drawn. */
+#define PANEL_X 32
+#define PANEL_Y 72
+#define PANEL_W 720
+#define PANEL_H 448
+#define GUI_W (PANEL_X + PANEL_W + 32)
+#define GUI_H (PANEL_Y + PANEL_H + 40)
+
+#include "pixel_art.h"
 
 /* ============================================================================
  * ISO/IEC 11172-3 LOOKUP TABLES & DSP CONSTANTS
@@ -1169,6 +1179,47 @@ static void audio_close(RawAudioOut *ao) {
  * ============================================================================ */
 
 static uint32_t g_fb[GUI_W * GUI_H];
+/* Set for every pixel ever drawn; becomes the window's shape */
+static uint8_t g_cover[GUI_W * GUI_H];
+
+/* Palette lifted from the wallpaper: night-blue space, ice-white helmet glass,
+ * and the yellow / pink / lime accents */
+#define C_VOID      0x05070F
+#define C_SHADOW    0x020308
+#define C_OUTLINE   0x060918
+#define C_SKY       0x14245C
+#define C_TITLEBAR  0x0B1638
+#define C_PANEL     0x0A1230
+#define C_PANEL_HI  0x2B4A8A
+#define C_PANEL_LO  0x060C24
+#define C_SEG_OFF   0x121E44
+#define C_RIM       0xA9C6F0
+#define C_RIM_LO    0x4A63A8
+#define C_WHITE     0xF2F8FF
+#define C_ICE       0xDDF3FF
+#define C_DIM       0x8FB3E8
+#define C_CYAN      0x68D1FA
+#define C_BLUE      0x2B6BE8
+#define C_YELLOW    0xF3E600
+#define C_PINK      0xFF6FA8
+#define C_LIME      0xC6F45B
+
+typedef struct { int x, y, w, h; } GuiRect;
+
+/* Clickable layout in panel coordinates, shared by drawing and hit-testing */
+#define PANEL_RECT(x, y, w, h) { PANEL_X + (x), PANEL_Y + (y), (w), (h) }
+static const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
+static const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
+static const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 696, 26);
+static const GuiRect R_BACK  = PANEL_RECT( 12, 356, 100, 48);
+static const GuiRect R_PLAY  = PANEL_RECT(120, 356, 170, 48);
+static const GuiRect R_FWD   = PANEL_RECT(298, 356, 100, 48);
+static const GuiRect R_OPEN  = PANEL_RECT(406, 356, 190, 48);
+static const GuiRect R_QUIT  = PANEL_RECT(604, 356, 104, 48);
+
+static int in_rect(const GuiRect *r, int x, int y) {
+    return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
+}
 
 static const uint64_t FONT_8X8[64] = {
     0x0000000000000000ULL, 0x183C3C1818001800ULL, 0x6C6C240000000000ULL, 0x6C6CFE6C6CFE6C00ULL,
@@ -1193,17 +1244,47 @@ static void gui_rect(int x, int y, int w, int h, uint32_t col) {
     for (int py = y; py < y + h; py++) {
         if (py < 0 || py >= GUI_H) continue;
         for (int px = x; px < x + w; px++) {
-            if (px >= 0 && px < GUI_W) g_fb[py * GUI_W + px] = col;
+            if (px >= 0 && px < GUI_W) {
+                g_fb[py * GUI_W + px] = col;
+                g_cover[py * GUI_W + px] = 1;
+            }
         }
     }
 }
 
-static void gui_box(int x, int y, int w, int h, uint32_t fill, uint32_t border) {
-    gui_rect(x, y, w, h, fill);
-    gui_rect(x, y, w, 1, border);
-    gui_rect(x, y + h - 1, w, 1, border);
-    gui_rect(x, y, 1, h, border);
-    gui_rect(x + w - 1, y, 1, h, border);
+/* Cyberpunk panel: 2px border, top-left and bottom-right corners cut on a 2px staircase */
+static void gui_panel(int x, int y, int w, int h, uint32_t fill, uint32_t border, int cut) {
+    for (int i = 0; i < h; i++) {
+        int l = cut - (i & ~1), r = cut - ((h - 1 - i) & ~1);
+        if (l < 0) l = 0;
+        if (r < 0) r = 0;
+        if (i < 2 || i >= h - 2) { gui_rect(x + l, y + i, w - l - r, 1, border); continue; }
+        gui_rect(x + l, y + i, 2, 1, border);
+        gui_rect(x + l + 2, y + i, w - l - r - 4, 1, fill);
+        gui_rect(x + w - r - 2, y + i, 2, 1, border);
+    }
+}
+
+/* Draw a palette-indexed sprite from pixel_art.h, each art pixel scale x scale */
+static void gui_sprite(const Sprite *s, int x, int y, int scale) {
+    for (int r = 0; r < s->h; r++) {
+        for (int c = 0; c < s->w; c++) {
+            char ch = s->rows[r][c];
+            if (ch == '.') continue;
+            int idx = (ch <= '9') ? ch - '0' : (ch <= 'Z') ? ch - 'A' + 10 : ch - 'a' + 36;
+            gui_rect(x + c * scale, y + r * scale, scale, scale, s->pal[idx]);
+        }
+    }
+}
+
+/* Vertical gradient in 2x2 art pixels, ordered-dithered between two colors */
+static void gui_dither_vgrad(int x, int y, int w, int h, uint32_t top, uint32_t bottom) {
+    static const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    for (int py = 0; py < h; py += 2) {
+        int level = py * 17 / h;
+        for (int px = 0; px < w; px += 2)
+            gui_rect(x + px, y + py, 2, 2, BAYER4[(py >> 1) & 3][(px >> 1) & 3] < level ? bottom : top);
+    }
 }
 
 static void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
@@ -1224,12 +1305,13 @@ static void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
     }
 }
 
-static void gui_line(int x0, int y0, int x1, int y1, uint32_t col) {
+/* Bresenham line drawn with a size x size square brush */
+static void gui_line(int x0, int y0, int x1, int y1, uint32_t col, int size) {
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     for (;;) {
-        if (x0 >= 0 && x0 < GUI_W && y0 >= 0 && y0 < GUI_H) g_fb[y0 * GUI_W + x0] = col;
+        gui_rect(x0, y0, size, size, col);
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
@@ -1237,96 +1319,198 @@ static void gui_line(int x0, int y0, int x1, int y1, uint32_t col) {
     }
 }
 
+/* Title text with the cyan / pink chromatic split from the wallpaper */
+static void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale) {
+    gui_text(x - scale, y, str, C_CYAN, scale);
+    gui_text(x + scale, y, str, C_PINK, scale);
+    gui_text(x, y, str, col, scale);
+}
+
+/* Pixel button: dark outline with notched corners, light top-left bevel, dark bottom-right */
+static void gui_button(const GuiRect *r, uint32_t face, uint32_t light, uint32_t dark,
+                       const char *label, uint32_t text_col) {
+    int x = r->x, y = r->y, w = r->w, h = r->h;
+    gui_rect(x + 2, y, w - 4, h, C_OUTLINE);
+    gui_rect(x, y + 2, w, h - 4, C_OUTLINE);
+    gui_rect(x + 2, y + 2, w - 4, h - 4, face);
+    gui_rect(x + 2, y + 2, w - 4, 2, light);
+    gui_rect(x + 2, y + 2, 2, h - 4, light);
+    gui_rect(x + 2, y + h - 4, w - 4, 2, dark);
+    gui_rect(x + w - 4, y + 4, 2, h - 6, dark);
+    int tw = (int)strlen(label) * 9 - 1;
+    gui_text(x + (w - tw) / 2, y + (h - 8) / 2, label, text_col, 1);
+}
+
+static void gui_panel_label(int x, int y, const char *label) {
+    gui_rect(x, y, 6, 6, C_YELLOW);
+    gui_text(x + 10, y - 1, label, C_CYAN, 1);
+}
+
+/* Four-point twinkle, 2px arms on the art grid */
+static void gui_sparkle(int x, int y, int arm, uint32_t col, uint32_t core) {
+    gui_rect(x - 1, y - 1 - arm, 2, arm * 2 + 2, col);
+    gui_rect(x - 1 - arm, y - 1, arm * 2 + 2, 2, col);
+    gui_rect(x - 1, y - 1, 2, 2, core);
+}
+
+typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
+
 static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
                              const char *title, int cur_frame, int total_frames, int paused, int picking) {
-    gui_rect(0, 0, GUI_W, GUI_H, 0x0F141C);
-    gui_box(12, 12, GUI_W - 24, 54, 0x18212E, 0x2B3B52);
+    static GuiStar stars[110];
+    static float peak[32];
+    static unsigned tick;
+    if (tick++ == 0) {
+        uint32_t seed = 0x2077u;
+        for (int i = 0; i < 110; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            stars[i].x = (int16_t)(PANEL_X + 6 + ((seed >> 8) % (PANEL_W - 12)) / 2 * 2);
+            seed = seed * 1664525u + 1013904223u;
+            stars[i].y = (int16_t)(PANEL_Y + 34 + ((seed >> 8) % (PANEL_H - 70)) / 2 * 2);
+            stars[i].phase = (uint8_t)(seed >> 24);
+            stars[i].big = (seed & 0x700) == 0;
+        }
+    }
+    const int ox = PANEL_X, oy = PANEL_Y;
+    memset(g_fb, 0, sizeof(g_fb));
 
+    /* Hard pixel drop shadow, helmet-metal frame, night sky over the moon */
+    gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
+    gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
+    gui_rect(ox + 2, oy + 2, PANEL_W - 4, PANEL_H - 4, C_RIM_LO);
+    gui_rect(ox + 2, oy + 2, PANEL_W - 6, PANEL_H - 6, C_RIM);
+    gui_dither_vgrad(ox + 4, oy + 4, PANEL_W - 8, PANEL_H - 8, C_VOID, C_SKY);
+    for (int i = 0; i < 110; i++) {
+        int t = (int)((tick + stars[i].phase) & 63);
+        gui_rect(stars[i].x, stars[i].y, 2, 2, (t < 6) ? C_WHITE : (stars[i].phase & 1) ? C_DIM : C_PANEL_HI);
+        if (stars[i].big && t < 6) gui_sparkle(stars[i].x + 1, stars[i].y + 1, 2, C_CYAN, C_WHITE);
+    }
+    gui_sprite(&SPR_GROUND, ox + 4, oy + PANEL_H - 4 - SPR_GROUND.h * 2, 2);
+
+    /* Title bar; clicking anywhere that is not a control drags the window */
+    gui_rect(ox + 4, oy + 4, PANEL_W - 8, 26, C_TITLEBAR);
+    gui_rect(ox + 4, oy + 30, PANEL_W - 8, 2, C_YELLOW);
+    gui_text(ox + 48, oy + 13, "MP3 PLAYER", C_WHITE, 1);
+    gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
+    gui_button(&R_MIN, C_PANEL, C_PANEL_HI, C_PANEL_LO, "_", C_ICE);
+    gui_button(&R_CLOSE, 0xD02A64, C_PINK, 0x7A0F38, "X", C_WHITE);
+
+    /* Header: track title, stream format, transport state */
+    gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
     /* Scale-2 glyphs are 18 px wide: clip long titles to the header box */
     char shown[40];
-    size_t max_chars = (GUI_W - 48) / 18;
+    size_t max_chars = (462 - 32) / 18;
     if (strlen(title) > max_chars) snprintf(shown, sizeof(shown), "%.*s...", (int)max_chars - 3, title);
     else                           snprintf(shown, sizeof(shown), "%s", title);
-    gui_text(24, 22, shown, 0x00E5FF, 2);
+    gui_text_glitch(ox + 26, oy + 50, shown, C_WHITE, 2);
 
     char info[128];
     const char *mode = (hdr->channels == 1) ? "MONO" : (hdr->channel_mode == 2 ? "DUAL CHANNEL" : "STEREO");
     if (hdr->channel_mode == 1)
         mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
                (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
-    snprintf(info, sizeof(info), "MPEG-1 LAYER III | %d KBPS | %d HZ | %s",
-             hdr->bitrate / 1000, hdr->sample_rate, mode);
-    gui_text(24, 46, info, 0x8BA2C0, 1);
+    snprintf(info, sizeof(info), "MPEG-1 LAYER III | %d KBPS | %d HZ", hdr->bitrate / 1000, hdr->sample_rate);
+    gui_text(ox + 26, oy + 76, info, C_DIM, 1);
+    gui_text(ox + 26, oy + 90, mode, C_PINK, 1);
+    const char *state = picking ? "> CHOOSING FILE" : paused ? "|| PAUSED" : "> NOW PLAYING";
+    gui_text(ox + 26, oy + 104, state, C_YELLOW, 1);
+    if ((tick >> 3) & 1) gui_rect(ox + 28 + (int)strlen(state) * 9, oy + 104, 8, 8, C_YELLOW);
 
-    /* Left Panel: 32-Band Polyphase Spectrum */
-    gui_box(12, 76, 304, 210, 0x131A24, 0x26354A);
-    gui_text(22, 86, "STAGE 3-5: 32 POLYPHASE SUBBANDS", 0x67D8EF, 1);
+    /* Left Panel: 32-Band Polyphase Spectrum as LED columns with peak hold */
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_panel_label(ox + 24, oy + 143, "STAGE 3-5: 32 POLYPHASE SUBBANDS");
+    const int segs = 23, base = oy + 300;
     for (int sb = 0; sb < 32; sb++) {
-        int bx = 22 + sb * 9, max_h = 165;
-        int bh = (int)(dec->subband_energy[sb] * max_h);
-        if (bh > max_h) bh = max_h;
-        gui_rect(bx, 272 - max_h, 7, max_h, 0x1A2330);
-        for (int y = 0; y < bh; y++) {
-            uint32_t bar_col = (y > 125) ? 0xFF4757 : ((y > 75) ? 0xFFA502 : 0x2ED573);
-            gui_rect(bx, 272 - y, 7, 1, bar_col);
+        int bx = ox + 24 + sb * 10;
+        int lit = (int)(dec->subband_energy[sb] * segs + 0.5f);
+        if (lit > segs) lit = segs;
+        peak[sb] = (lit >= peak[sb]) ? (float)lit : peak[sb] - 0.2f;
+        for (int k = 0; k < segs; k++) {
+            uint32_t col = C_SEG_OFF;
+            if (k < lit) col = (k >= 20) ? C_PINK : (k >= 15) ? C_ICE : (k >= 8) ? C_CYAN : C_BLUE;
+            else if (k == (int)peak[sb] - 1) col = C_YELLOW;
+            gui_rect(bx, base - k * 6 - 4, 8, 4, col);
         }
     }
 
-    /* Right Panel: IMDCT Oscilloscope */
-    gui_box(324, 76, 304, 134, 0x131A24, 0x26354A);
-    gui_text(334, 86, "STAGE 4: IMDCT PCM OSCILLOSCOPE", 0x67D8EF, 1);
-    gui_line(332, 148, 618, 148, 0x253347);
-    int prev_x = 332, prev_y = 148;
-    for (int i = 0; i < 286; i++) {
-        int sample_idx = (i * 4) * hdr->channels;
-        int16_t s = dec->pcm_out[sample_idx];
-        int py = 148 - (s / 750);
-        if (py < 102) py = 102;
-        if (py > 198) py = 198;
-        int px = 332 + i;
-        if (i > 0) gui_line(prev_x, prev_y, px, py, 0x00FF9D);
-        prev_x = px;
-        prev_y = py;
+    /* Right Panel: IMDCT Oscilloscope, a 2px trace over a dotted graticule */
+    gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
+    gui_panel_label(ox + 376, oy + 143, "STAGE 4: IMDCT PCM OSCILLOSCOPE");
+    const int cy = oy + 192;
+    for (int gx = ox + 376; gx < ox + 698; gx += 8) {
+        gui_rect(gx, cy, 2, 2, C_PANEL_HI);
+        if ((gx & 15) == 0) {
+            gui_rect(gx, cy - 24, 2, 2, C_SEG_OFF);
+            gui_rect(gx, cy + 24, 2, 2, C_SEG_OFF);
+        }
     }
+    int wave_y[160];
+    for (int i = 0; i < 160; i++) {
+        int16_t s = dec->pcm_out[(i * 7) * hdr->channels];
+        int py = cy - (s / 800);
+        if (py < cy - 32) py = cy - 32;
+        if (py > cy + 30) py = cy + 30;
+        wave_y[i] = py & ~1;
+    }
+    for (int i = 1; i < 160; i++)
+        gui_line(ox + 375 + i * 2 - 2, wave_y[i - 1] - 1, ox + 375 + i * 2, wave_y[i] - 1, C_BLUE, 4);
+    for (int i = 1; i < 160; i++)
+        gui_line(ox + 376 + i * 2 - 2, wave_y[i - 1], ox + 376 + i * 2, wave_y[i], C_ICE, 2);
 
     /* Telemetry Box */
-    gui_box(324, 218, 304, 68, 0x131A24, 0x26354A);
+    gui_panel(ox + 364, oy + 240, 344, 70, C_PANEL, C_PANEL_HI, 8);
     char tele1[64], tele2[64], tele3[64];
     snprintf(tele1, sizeof(tele1), "FRAME: %d / %d (%d B)", cur_frame, total_frames, hdr->frame_size);
     snprintf(tele2, sizeof(tele2), "BIT RESERVOIR PTR: -%d BYTES", dec->last_main_data_begin);
     snprintf(tele3, sizeof(tele3), "GLOBAL GAIN: %d | BLOCK TYPE: %d", dec->last_global_gain, dec->last_block_type);
-    gui_text(334, 228, tele1, 0xDCE6F2, 1);
-    gui_text(334, 246, tele2, 0xFFA502, 1);
-    gui_text(334, 264, tele3, 0x70A1FF, 1);
+    gui_text(ox + 380, oy + 254, tele1, C_WHITE, 1);
+    gui_text(ox + 380, oy + 272, tele2, C_YELLOW, 1);
+    gui_text(ox + 380, oy + 290, tele3, C_LIME, 1);
 
-    /* Seek Bar */
-    gui_box(12, 298, GUI_W - 24, 24, 0x131A24, 0x2B3B52);
+    /* Seek Bar: notched track, lit fill, yellow playhead */
+    const GuiRect *sk = &R_SEEK;
+    gui_rect(sk->x + 2, sk->y, sk->w - 4, sk->h, C_OUTLINE);
+    gui_rect(sk->x, sk->y + 2, sk->w, sk->h - 4, C_OUTLINE);
+    gui_rect(sk->x + 2, sk->y + 2, sk->w - 4, sk->h - 4, C_PANEL_LO);
+    for (int tx = sk->x + 8; tx < sk->x + sk->w - 4; tx += 8) gui_rect(tx, sk->y + sk->h / 2 - 1, 2, 2, C_SEG_OFF);
     float progress = (total_frames > 0) ? ((float)cur_frame / (float)total_frames) : 0.0f;
-    int fill_w = (int)((GUI_W - 28) * progress);
-    gui_rect(14, 300, fill_w, 20, 0x1E90FF);
+    int fill_w = (int)((sk->w - 4) * progress) & ~1;
+    gui_rect(sk->x + 2, sk->y + 2, fill_w, sk->h - 4, C_BLUE);
+    gui_rect(sk->x + 2, sk->y + 2, fill_w, 2, C_CYAN);
+    gui_rect(sk->x + 2, sk->y + sk->h - 4, fill_w, 2, 0x1A3F9A);
+    int kx = sk->x + 2 + fill_w;
+    gui_rect(kx - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
+    gui_rect(kx - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);
 
     int cur_sec = (int)((cur_frame * 1152.0f) / (hdr->sample_rate ? hdr->sample_rate : 44100));
     int tot_sec = (int)((total_frames * 1152.0f) / (hdr->sample_rate ? hdr->sample_rate : 44100));
     char time_str[64];
     snprintf(time_str, sizeof(time_str), "%02d:%02d / %02d:%02d",
              cur_sec / 60, cur_sec % 60, tot_sec / 60, tot_sec % 60);
-    gui_text(272, 306, time_str, 0xFFFFFF, 1);
+    int time_x = sk->x + (sk->w - ((int)strlen(time_str) * 9 - 1)) / 2;
+    gui_text(time_x + 1, sk->y + 10, time_str, C_OUTLINE, 1);
+    gui_text(time_x, sk->y + 9, time_str, C_WHITE, 1);
 
     /* Bottom Transport Bar + [OPEN MP3] Button */
-    gui_box(12,  334, 95, 48, 0x1C2736, 0x3D5675);
-    gui_text(24, 354, "<< -5S", 0xFFFFFF, 1);
+    gui_button(&R_BACK, C_PANEL, C_PANEL_HI, C_PANEL_LO, "<< -5S", C_ICE);
+    gui_button(&R_PLAY, C_YELLOW, 0xFFF7A0, 0x9C8F00, paused ? "PLAY [SPACE]" : "PAUSE [SPACE]", C_OUTLINE);
+    gui_button(&R_FWD, C_PANEL, C_PANEL_HI, C_PANEL_LO, "+5S >>", C_ICE);
+    gui_button(&R_OPEN, 0x1E8FD8, 0x9FE3FF, 0x0B4C8C, picking ? "CHOOSING FILE..." : "OPEN MP3 [O]", C_WHITE);
+    gui_button(&R_QUIT, 0xD02A64, C_PINK, 0x7A0F38, "QUIT [Q]", C_WHITE);
 
-    gui_box(115, 334, 150, 48, paused ? 0x2E7D32 : 0x1565C0, 0x64B5F6);
-    gui_text(136, 354, paused ? "PLAY [SPACE]" : "PAUSE [SPC]", 0xFFFFFF, 1);
-
-    gui_box(273, 334, 95, 48, 0x1C2736, 0x3D5675);
-    gui_text(295, 354, "+5S >>", 0xFFFFFF, 1);
-
-    gui_box(376, 334, 168, 48, 0x8E24AA, 0xE040FB);
-    gui_text(394, 354, picking ? "CHOOSING FILE..." : "OPEN MP3 [O]", 0xFFFFFF, 1);
-
-    gui_box(552, 334, 76, 48, 0x6B1D2F, 0xFF4757);
-    gui_text(572, 354, "QUIT", 0xFFFFFF, 1);
+    /* The art breaks out of the frame: helmet over the top-right edge, Earth on the
+     * top-left corner, a moon boulder over the bottom-right, sparkles in the margin.
+     * Sparkles only change color, so the window shape taken from frame one holds. */
+    gui_sprite(&SPR_HERO, ox + 480, oy + 132 - SPR_HERO.h * 2, 2);
+    gui_sprite(&SPR_EARTH, ox - 20, oy - 24, 2);
+    gui_sprite(&SPR_ROCK, ox + 626, oy + 412, 2);
+    static const int16_t SPARKLES[5][2] = {
+        { 64, -30 }, { 330, -40 }, { -18, 214 }, { PANEL_W + 16, 262 }, { 210, PANEL_H + 24 }
+    };
+    for (int i = 0; i < 5; i++) {
+        int t = (int)((tick / 4 + i * 5) % 12);
+        gui_sparkle(ox + SPARKLES[i][0], oy + SPARKLES[i][1], 4, t < 6 ? C_WHITE : C_CYAN, t < 3 ? C_PINK : C_WHITE);
+    }
 }
 
 /* ============================================================================
@@ -1338,32 +1522,38 @@ typedef struct {
     int x11_fd;
     uint32_t wid;
     uint32_t gcid;
+    uint32_t root;
     uint32_t atom_delete;
+    uint32_t atom_moveresize;
+    uint32_t atom_change_state;
+    uint8_t shape_opcode;      /* SHAPE extension major opcode, 0 if absent */
     uint8_t depth;
+    int mapped;
     uint8_t inbuf[4096];
     int inlen;
     struct termios orig_term;
     int orig_stdin_flags;
 } GuiWindow;
 
-static int g_gui_action = 0; /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, >=1000=Seek */
+static int g_gui_action = 0; /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Minimize, >=1000=Seek */
 
-static void handle_mouse_click(int button, int mx, int my) {
-    if (button == 4) { g_gui_action = 4; return; } /* wheel up */
-    if (button == 5) { g_gui_action = 3; return; } /* wheel down */
-    if (button != 1) return;
-    if (my >= 298 && my <= 322 && mx >= 12 && mx <= GUI_W - 12) {
-        int pct = ((mx - 12) * 1000) / (GUI_W - 24);
+/* Returns 0 when a left click hit no control, so the caller can drag the window instead */
+static int handle_mouse_click(int button, int mx, int my) {
+    if (button == 4) { g_gui_action = 4; return 1; } /* wheel up */
+    if (button == 5) { g_gui_action = 3; return 1; } /* wheel down */
+    if (button != 1) return 1;
+    if (in_rect(&R_SEEK, mx, my)) {
+        int pct = ((mx - R_SEEK.x) * 1000) / R_SEEK.w;
         g_gui_action = 1000 + pct;
-        return;
+        return 1;
     }
-    if (my >= 334 && my <= 382) {
-        if (mx >= 12  && mx <= 107) g_gui_action = 3;
-        if (mx >= 115 && mx <= 265) g_gui_action = 1;
-        if (mx >= 273 && mx <= 368) g_gui_action = 4;
-        if (mx >= 376 && mx <= 544) g_gui_action = 6;
-        if (mx >= 552 && mx <= 628) g_gui_action = 5;
-    }
+    if (in_rect(&R_BACK, mx, my))  { g_gui_action = 3; return 1; }
+    if (in_rect(&R_PLAY, mx, my))  { g_gui_action = 1; return 1; }
+    if (in_rect(&R_FWD, mx, my))   { g_gui_action = 4; return 1; }
+    if (in_rect(&R_OPEN, mx, my))  { g_gui_action = 6; return 1; }
+    if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
+    if (in_rect(&R_MIN, mx, my))   { g_gui_action = 7; return 1; }
+    return 0;
 }
 
 static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
@@ -1429,23 +1619,35 @@ static int x11_recv_all(int fd, void *buf, size_t len) {
     return 1;
 }
 
-/* InternAtom (opcode 16) with a blocking wait for its reply; returns 0 on failure */
-static uint32_t x11_intern_atom(int fd, const char *name) {
+/* A request carrying just a name (InternAtom, QueryExtension), with a blocking
+ * wait for its 32-byte reply; returns 0 on failure */
+static int x11_named_request(int fd, uint8_t opcode, const char *name, uint8_t rep[32]) {
     uint8_t req[64];
     uint16_t n = (uint16_t)strlen(name);
     uint16_t words = (uint16_t)(2 + (n + 3) / 4);
     memset(req, 0, sizeof(req));
-    req[0] = 16;
+    req[0] = opcode;
     *(uint16_t *)&req[2] = words;
     *(uint16_t *)&req[4] = n;
     memcpy(&req[8], name, n);
     if (!x11_send(fd, req, (size_t)words * 4)) return 0;
     for (;;) {
-        uint8_t rep[32];
         if (!x11_recv_all(fd, rep, 32)) return 0;
-        if (rep[0] == 0) return 0;                  /* error */
-        if (rep[0] == 1) return *(uint32_t *)&rep[8]; /* reply */
+        if (rep[0] == 0) return 0; /* error */
+        if (rep[0] == 1) return 1; /* reply */
     }
+}
+
+/* InternAtom (opcode 16) */
+static uint32_t x11_intern_atom(int fd, const char *name) {
+    uint8_t rep[32];
+    return x11_named_request(fd, 16, name, rep) ? *(uint32_t *)&rep[8] : 0;
+}
+
+/* QueryExtension (opcode 98): the extension's major opcode, 0 if absent */
+static uint8_t x11_query_extension(int fd, const char *name) {
+    uint8_t rep[32];
+    return (x11_named_request(fd, 98, name, rep) && rep[8]) ? rep[9] : 0;
 }
 
 /* ChangeProperty (opcode 18), mode Replace */
@@ -1465,6 +1667,84 @@ static void x11_set_property(GuiWindow *win, uint32_t prop, uint32_t type, int f
     *(uint32_t *)&req[20] = n_items;
     memcpy(&req[24], data, data_bytes);
     x11_send(win->x11_fd, req, (size_t)words * 4);
+}
+
+/* SendEvent (opcode 25) of a format-32 ClientMessage about our window to the
+ * root window, where the window manager listens for EWMH / ICCCM requests */
+static void x11_send_wm_message(GuiWindow *win, uint32_t type, const uint32_t data[5]) {
+    uint32_t pkt[11];
+    pkt[0] = 25 | (11 << 16);
+    pkt[1] = win->root;
+    pkt[2] = (1 << 19) | (1 << 20); /* SubstructureNotify | SubstructureRedirect */
+    pkt[3] = 33 | (32 << 8);        /* ClientMessage, format 32 */
+    pkt[4] = win->wid;
+    pkt[5] = type;
+    memcpy(&pkt[6], data, 5 * sizeof(uint32_t));
+    x11_send(win->x11_fd, pkt, sizeof(pkt));
+}
+
+/* The window has no WM frame, so dragging is handed to the WM with _NET_WM_MOVERESIZE */
+static void x11_begin_move(GuiWindow *win, int root_x, int root_y) {
+    if (!win->atom_moveresize) return;
+    uint32_t ungrab[2] = { 27 | (2 << 16), 0 }; /* UngrabPointer(CurrentTime) */
+    x11_send(win->x11_fd, ungrab, sizeof(ungrab));
+    uint32_t data[5] = { (uint32_t)root_x, (uint32_t)root_y, 8 /* MOVE */, 1 /* button */, 1 /* app */ };
+    x11_send_wm_message(win, win->atom_moveresize, data);
+}
+
+static void gui_minimize(GuiWindow *win) {
+    if (win->mode != 1 || !win->atom_change_state) return;
+    uint32_t data[5] = { 3 /* IconicState */, 0, 0, 0, 0 };
+    x11_send_wm_message(win, win->atom_change_state, data);
+}
+
+/* ShapeRectangles (SHAPE minor 1): set the window's bounding shape to the drawn
+ * pixels in g_cover, one rectangle per horizontal run, stretched down while
+ * consecutive rows have identical runs. The bounding shape also clips input,
+ * so clicks on the cut-away margin fall through to whatever is underneath. */
+static void x11_apply_shape(GuiWindow *win) {
+    enum { MAX_RECTS = 32000 }; /* keeps the request under 65535 words */
+    if (!win->shape_opcode) return;
+    uint8_t *req = (uint8_t *)malloc(16 + (size_t)MAX_RECTS * 8);
+    if (!req) return;
+    uint16_t *rc = (uint16_t *)(req + 16); /* x, y, width, height */
+    int n = 0, band = 0, band_n = 0;       /* band: the previous row's rectangles */
+    for (int y = 0; y < GUI_H; y++) {
+        const uint8_t *row = &g_cover[y * GUI_W];
+        int start = n;
+        for (int x = 0; x < GUI_W; ) {
+            if (!row[x]) { x++; continue; }
+            int x0 = x;
+            while (x < GUI_W && row[x]) x++;
+            if (n == MAX_RECTS) { free(req); return; }
+            rc[n * 4 + 0] = (uint16_t)x0;
+            rc[n * 4 + 1] = (uint16_t)y;
+            rc[n * 4 + 2] = (uint16_t)(x - x0);
+            rc[n * 4 + 3] = 1;
+            n++;
+        }
+        int same = (band_n > 0 && n - start == band_n);
+        for (int i = 0; same && i < band_n; i++)
+            same = rc[(band + i) * 4] == rc[(start + i) * 4] && rc[(band + i) * 4 + 2] == rc[(start + i) * 4 + 2];
+        if (same) {
+            for (int i = 0; i < band_n; i++) rc[(band + i) * 4 + 3]++;
+            n = start;
+        } else {
+            band = start;
+            band_n = n - start;
+        }
+    }
+    req[0] = win->shape_opcode;
+    req[1] = 1;
+    *(uint16_t *)&req[2] = (uint16_t)(4 + 2 * n);
+    req[4] = 0;                    /* ShapeSet */
+    req[5] = 0;                    /* ShapeBounding */
+    req[6] = 0;                    /* UnSorted */
+    req[7] = 0;
+    *(uint32_t *)&req[8] = win->wid;
+    *(uint32_t *)&req[12] = 0;     /* x, y offset */
+    x11_send(win->x11_fd, req, 16 + (size_t)n * 8);
+    free(req);
 }
 
 static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
@@ -1517,6 +1797,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->x11_fd = fd;
     win->wid    = res_base | 1;
     win->gcid   = res_base | 2;
+    win->root   = root_win;
 
     /* CreateWindow + CreateGC */
     uint32_t pkt[14];
@@ -1550,9 +1831,16 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     if (atom_protocols && win->atom_delete)
         x11_set_property(win, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
 
-    uint32_t map[2] = { 8 | (2 << 16), win->wid };
-    if (!x11_send(fd, map, sizeof(map))) { close(fd); return 0; }
+    /* No WM title bar or border: the player draws its own frame and the art
+     * pokes out of it, so the window is shaped instead (see x11_apply_shape) */
+    uint32_t atom_motif = x11_intern_atom(fd, "_MOTIF_WM_HINTS");
+    uint32_t motif[5] = { 2 /* MWM_HINTS_DECORATIONS */, 0, 0 /* none */, 0, 0 };
+    if (atom_motif) x11_set_property(win, atom_motif, atom_motif, 32, motif, 5);
+    win->atom_moveresize   = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
+    win->atom_change_state = x11_intern_atom(fd, "WM_CHANGE_STATE");
+    win->shape_opcode      = x11_query_extension(fd, "SHAPE");
 
+    /* MapWindow waits for the first frame, so the shape is in place before it shows */
     win->mode = 1;
     return 1;
 }
@@ -1592,7 +1880,8 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     if (code == 4) {
         int16_t mx = *(const int16_t *)&ev[24];
         int16_t my = *(const int16_t *)&ev[26];
-        handle_mouse_click(ev[1], mx, my);
+        if (!handle_mouse_click(ev[1], mx, my))
+            x11_begin_move(win, *(const int16_t *)&ev[20], *(const int16_t *)&ev[22]);
     } else if (code == 2) {
         uint8_t keycode = ev[1];
         if (keycode == 65) g_gui_action = 1;      /* Space */
@@ -1607,9 +1896,15 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
 
 static void gui_present_and_poll(GuiWindow *win) {
     if (win->mode == 1) {
-        const int strip_h = 50;
+        if (!win->mapped) {
+            x11_apply_shape(win);
+            uint32_t map[2] = { 8 | (2 << 16), win->wid };
+            x11_send(win->x11_fd, map, sizeof(map));
+            win->mapped = 1;
+        }
         uint8_t hdr[24];
-        for (int y = 0; y < GUI_H; y += strip_h) {
+        for (int y = 0; y < GUI_H; y += 50) {
+            int strip_h = (GUI_H - y < 50) ? GUI_H - y : 50;
             uint16_t words = (uint16_t)(6 + (GUI_W * strip_h));
             hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
             *(uint16_t *)&hdr[2]  = words;
@@ -1642,7 +1937,7 @@ static void gui_present_and_poll(GuiWindow *win) {
         printf("\033[H");
         for (int ty = 0; ty < 20; ty++) {
             for (int tx = 0; tx < 80; tx++) {
-                uint32_t c = g_fb[(ty * 20) * GUI_W + (tx * 8)];
+                uint32_t c = g_fb[(PANEL_Y + ty * PANEL_H / 20) * GUI_W + PANEL_X + tx * PANEL_W / 80];
                 printf("\033[48;2;%d;%d;%dm ", (c >> 16) & 255, (c >> 8) & 255, c & 255);
             }
             printf("\033[0m\n");
@@ -1881,7 +2176,7 @@ int main(int argc, char *argv[]) {
     memset(&trk, 0, sizeof(trk));
     Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
     trk.first_hdr = demo_hdr;
-    snprintf(trk.title, sizeof(trk.title), "SYNTH DEMO MODE (CLICK OPEN MP3)");
+    snprintf(trk.title, sizeof(trk.title), "SYNTH DEMO (OPEN MP3)");
 
     if (argc >= 2 && !load_mp3_file(argv[1], &trk))
         fprintf(stderr, "Could not load '%s' as an MPEG-1 Layer III file\n", argv[1]);
@@ -1938,6 +2233,7 @@ int main(int argc, char *argv[]) {
             else if (act == 4) { target = cur_frame + skip; do_seek = 1; }
             else if (act == 5) break;
             else if (act == 6) picker_open(&picker);
+            else if (act == 7) gui_minimize(&gui);
             else if (act >= 1000) {
                 target = (int)(((long)active_total * (act - 1000)) / 1000);
                 do_seek = 1;
