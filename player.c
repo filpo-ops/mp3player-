@@ -2973,26 +2973,85 @@ static int convert_file(const char *in_path, const char *out_path, int format, i
     return ok;
 }
 
-/* The GUI runs conversions in a child process and follows its progress over a pipe */
+/* The GUI converts in a child process, one file after another, and follows it over
+ * a pipe: "F <i> <out path>" starts file i, "P <per mille>" is progress within it,
+ * "O <bytes>" or "X <message>" ends it, and "D" ends the batch */
 enum { CONV_IDLE, CONV_RUNNING, CONV_DONE, CONV_FAILED };
 static const int CONV_KBPS[7] = { 64, 96, 128, 160, 192, 256, 320 };
 
 typedef struct {
     int open, format, kbps_i, state, progress, fd, line_len;
+    int use_files, picking;      /* source: the playing track, or files chosen in a dialog */
+    int n_chosen, n_files, cur, n_ok, n_failed;
     pid_t pid;
-    char line[128];
-    char src_name[168], out_path[1024], msg[96];
+    char *chosen;                /* the chosen files, one path per line */
+    long chosen_bytes;
+    char line[1100];
+    char src_name[168], out_path[1024], first_out[1024], msg[128];
     long out_bytes, src_bytes;
     double started, seconds;
 } Converter;
 
-static Converter g_conv = { 0, FMT_MP3, 2, CONV_IDLE, 0, -1, 0, 0, "", "", "", "", 0, 0, 0.0, 0.0 };
+static Converter g_conv = { .format = FMT_MP3, .kbps_i = 2, .fd = -1 };
+
+/* Keep the files picked in the dialog (one path per line), skipping anything
+ * that is not a regular file */
+static void conv_choose(Converter *cv, const char *list) {
+    char *keep = (char *)malloc(strlen(list) + 2);
+    if (!keep) return;
+    size_t n = 0;
+    int count = 0;
+    long bytes = 0;
+    while (*list) {
+        size_t len = strcspn(list, "\r\n");
+        char path[1024];
+        snprintf(path, sizeof(path), "%.*s", (int)len, list);
+        struct stat st;
+        if (len && len < sizeof(path) && stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            memcpy(keep + n, list, len);
+            n += len;
+            keep[n++] = '\n';
+            count++;
+            bytes += (long)st.st_size;
+        }
+        list += len;
+        while (*list == '\r' || *list == '\n') list++;
+    }
+    keep[n] = '\0';
+    if (count == 0) { free(keep); return; }
+    free(cv->chosen);
+    cv->chosen = keep;
+    cv->n_chosen = count;
+    cv->chosen_bytes = bytes;
+    cv->use_files = 1;
+    cv->state = CONV_IDLE;
+}
+
+/* Overall progress in per mille */
+static int conv_overall(const Converter *cv) {
+    return cv->n_files ? (cv->cur * 1000 + cv->progress) / cv->n_files : 0;
+}
 
 static void conv_start(Converter *cv, const Track *t) {
-    if (cv->state == CONV_RUNNING || !t->path[0]) return;
-    convert_out_path(t->path, cv->format, cv->out_path, sizeof(cv->out_path));
-    snprintf(cv->src_name, sizeof(cv->src_name), "%s", t->title);
-    cv->src_bytes = (long)t->size;
+    if (cv->state == CONV_RUNNING) return;
+    char one[1100];
+    const char *list;
+    if (cv->use_files && cv->n_chosen) {
+        list = cv->chosen;
+        cv->n_files = cv->n_chosen;
+        cv->src_bytes = cv->chosen_bytes;
+        snprintf(cv->src_name, sizeof(cv->src_name), "%d FILES", cv->n_chosen);
+    } else {
+        if (!t->path[0]) return;
+        snprintf(one, sizeof(one), "%s\n", t->path);
+        list = one;
+        cv->n_files = 1;
+        cv->src_bytes = (long)t->size;
+        snprintf(cv->src_name, sizeof(cv->src_name), "%s", t->title);
+    }
+    cv->cur = cv->n_ok = cv->n_failed = cv->progress = 0;
+    cv->out_bytes = 0;
+    cv->out_path[0] = cv->first_out[0] = cv->msg[0] = '\0';
     int fds[2];
     if (pipe(fds) < 0) return;
     pid_t pid = fork();
@@ -3001,14 +3060,25 @@ static void conv_start(Converter *cv, const Track *t) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
         close(fds[0]);
-        char err[96] = "";
-        if (convert_file(t->path, cv->out_path, cv->format, CONV_KBPS[cv->kbps_i], fds[1], err, sizeof(err))) {
-            struct stat st;
-            dprintf(fds[1], "D %ld\n", stat(cv->out_path, &st) == 0 ? (long)st.st_size : 0L);
-        } else {
-            unlink(cv->out_path);
-            dprintf(fds[1], "E %s\n", err);
+        for (int i = 0; *list; i++) {
+            size_t len = strcspn(list, "\n");
+            char in[1024], out[1024], err[96] = "";
+            snprintf(in, sizeof(in), "%.*s", (int)len, list);
+            list += len + (list[len] == '\n');
+            convert_out_path(in, cv->format, out, sizeof(out));
+            dprintf(fds[1], "F %d %s\n", i, out);
+            if (convert_file(in, out, cv->format, CONV_KBPS[cv->kbps_i], fds[1], err, sizeof(err))) {
+                struct stat st;
+                dprintf(fds[1], "O %ld\n", stat(out, &st) == 0 ? (long)st.st_size : 0L);
+            } else {
+                unlink(out);
+                const char *base = strrchr(in, '/');
+                char name[64];
+                text_utf8((const uint8_t *)(base ? base + 1 : in), sizeof(in), name, sizeof(name));
+                dprintf(fds[1], "X %s: %s\n", name, err);
+            }
         }
+        dprintf(fds[1], "D\n");
         _exit(0);
     }
     close(fds[1]);
@@ -3016,21 +3086,31 @@ static void conv_start(Converter *cv, const Track *t) {
     cv->pid = pid;
     cv->fd = fds[0];
     cv->line_len = 0;
-    cv->progress = 0;
     cv->state = CONV_RUNNING;
     cv->started = now_seconds();
 }
 
 static void conv_line(Converter *cv, const char *line) {
-    if (line[0] == 'P') cv->progress = atoi(line + 2);
-    if (line[0] == 'D') {
-        cv->state = CONV_DONE;
-        cv->out_bytes = atol(line + 2);
+    const char *arg = line[0] ? line + 2 : line;
+    if (line[0] == 'F') {
+        cv->cur = atoi(arg);
+        cv->progress = 0;
+        const char *space = strchr(arg, ' ');
+        if (space) snprintf(cv->out_path, sizeof(cv->out_path), "%s", space + 1);
+    } else if (line[0] == 'P') {
+        cv->progress = atoi(arg);
+    } else if (line[0] == 'O') {
+        cv->n_ok++;
+        cv->out_bytes += atol(arg);
+        if (!cv->first_out[0]) memcpy(cv->first_out, cv->out_path, sizeof(cv->first_out));
+    } else if (line[0] == 'X') {
+        cv->n_failed++;
+        if (!cv->msg[0]) snprintf(cv->msg, sizeof(cv->msg), "%s", arg);
+    } else if (line[0] == 'D') {
+        cv->state = cv->n_ok ? CONV_DONE : CONV_FAILED;
+        cv->cur = cv->n_files;
+        cv->progress = 0;
         cv->seconds = now_seconds() - cv->started;
-    }
-    if (line[0] == 'E') {
-        cv->state = CONV_FAILED;
-        snprintf(cv->msg, sizeof(cv->msg), "%s", line + 2);
     }
 }
 
@@ -3061,7 +3141,8 @@ static void conv_poll(Converter *cv) {
     }
 }
 
-/* Stop a running conversion and delete its partial output */
+/* Stop a running conversion and delete the file it was writing; files already
+ * finished stay */
 static void conv_cancel(Converter *cv) {
     if (cv->pid <= 0) return;
     kill(cv->pid, SIGTERM);
@@ -3187,24 +3268,26 @@ typedef struct { int x, y, w, h; } GuiRect;
 static const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
 static const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
 static const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 696, 26);
-static const GuiRect R_BACK  = PANEL_RECT( 12, 356,  80, 48);
-static const GuiRect R_PLAY  = PANEL_RECT(100, 356, 158, 48);
-static const GuiRect R_FWD   = PANEL_RECT(266, 356,  80, 48);
-static const GuiRect R_OPEN  = PANEL_RECT(354, 356, 130, 48);
-static const GuiRect R_CONV  = PANEL_RECT(492, 356, 150, 48);
-static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 48);
+static const GuiRect R_BACK  = PANEL_RECT( 12, 356,  80, 44);
+static const GuiRect R_PLAY  = PANEL_RECT(100, 356, 158, 44);
+static const GuiRect R_FWD   = PANEL_RECT(266, 356,  80, 44);
+static const GuiRect R_OPEN  = PANEL_RECT(354, 356, 130, 44);
+static const GuiRect R_CONV  = PANEL_RECT(492, 356, 150, 44);
+static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 44);
 
 /* Converter panel, drawn over the visualizers. Formats are listed lossy first. */
 static const int FMT_ORDER[FMT_COUNT] = { FMT_MP3, FMT_FLAC, FMT_WAV, FMT_AIFF };
-static const GuiRect R_CV_CLOSE = PANEL_RECT(678, 138, 22, 18);
+static const GuiRect R_CV_CLOSE  = PANEL_RECT(676, 136, 24, 16);
+static const GuiRect R_CV_SRC[2] = { PANEL_RECT(116, 156, 84, 22), PANEL_RECT(206, 156, 72, 22) }; /* playing, files */
+static const GuiRect R_CV_CHOOSE = PANEL_RECT(598, 156, 98, 22);
 static const GuiRect R_CV_FMT[FMT_COUNT] = {
-    PANEL_RECT(116, 180, 72, 24), PANEL_RECT(194, 180, 72, 24), PANEL_RECT(272, 180, 72, 24), PANEL_RECT(350, 180, 72, 24)
+    PANEL_RECT(116, 184, 72, 22), PANEL_RECT(194, 184, 72, 22), PANEL_RECT(272, 184, 72, 22), PANEL_RECT(350, 184, 72, 22)
 };
 static const GuiRect R_CV_KBPS[7] = {
-    PANEL_RECT(116, 212, 52, 24), PANEL_RECT(174, 212, 52, 24), PANEL_RECT(232, 212, 52, 24), PANEL_RECT(290, 212, 52, 24),
-    PANEL_RECT(348, 212, 52, 24), PANEL_RECT(406, 212, 52, 24), PANEL_RECT(464, 212, 52, 24)
+    PANEL_RECT(116, 212, 52, 22), PANEL_RECT(174, 212, 52, 22), PANEL_RECT(232, 212, 52, 22), PANEL_RECT(290, 212, 52, 22),
+    PANEL_RECT(348, 212, 52, 22), PANEL_RECT(406, 212, 52, 22), PANEL_RECT(464, 212, 52, 22)
 };
-static const GuiRect R_CV_GO = PANEL_RECT(548, 268, 148, 30);
+static const GuiRect R_CV_GO = PANEL_RECT(548, 262, 148, 30);
 
 /* Minimized player: a slim always-on-top bar at the top of the screen, in its
  * own window (window coordinates) */
@@ -3315,7 +3398,7 @@ static void gui_rect(int x, int y, int w, int h, uint32_t col) {
     int y0 = y > g_clip.y ? y : g_clip.y, y1 = y + h < g_clip.y + g_clip.h ? y + h : g_clip.y + g_clip.h;
     for (int py = y0; py < y1; py++) {
         for (int px = x0; px < x1; px++) {
-            g_fb[py * GUI_W + px] = col;
+            g_fb[py * GUI_W + px] = col | 0xFF000000u; /* opaque; never-drawn pixels stay 0, transparent */
             g_cover[py * GUI_W + px] = 1;
         }
     }
@@ -3506,23 +3589,25 @@ static void gui_sparkle(int x, int y, int arm, uint32_t col, uint32_t core) {
 }
 
 /* ----------------------------------------------------------------------------
- * Procedural pixel art in the wallpaper palette: the Earth, the moon boulder and
- * the lunar ground, ordered-dithered. Lucy's helmet is image data in pixel_art.h.
+ * Procedural pixel art in the wallpaper palette: the Earth (ordered-dithered), the
+ * lunar ground and a radio dish (cel-shaded). Lucy's helmet is image data in pixel_art.h.
  * ------------------------------------------------------------------------- */
 
 #define OPAQUE(c) (0xFF000000u | (uint32_t)(c))
 #define EARTH_D   28
-#define ROCK_W    60
-#define ROCK_H    30
+#define DISH_W    24
+#define DISH_H    20
 #define GROUND_W  ((PANEL_W - 8) / 2)
 #define GROUND_H  12
 
-/* Moon dust from lit to deep shadow; Earth from night side to bright clouds */
-static const uint32_t MOON_RAMP[6]  = { 0xEEF4FF, 0xC4D3EE, 0x93A8D4, 0x6278AE, 0x3A4A80, 0x1E2852 };
+/* Moonlit regolith and dish metal from highlight to shadow; Earth from night side to clouds */
+static const uint32_t REGOLITH[6]   = { 0xDDE8FF, 0xA9B9DE, 0x7D8FC0, 0x56679C, 0x3A4778, 0x262F55 };
+static const uint32_t METAL[5]      = { 0xF2F8FF, 0xC9D8F2, 0x95A9D6, 0x6177B0, 0x34427A };
 static const uint32_t OCEAN_RAMP[4] = { 0x0A1230, 0x0B2995, 0x1562E9, 0x378BE4 };
 static const uint32_t CLOUD_RAMP[4] = { 0x14245C, 0x5C9EE6, 0x9FD8F6, 0xE9F4FC };
 
-static uint32_t g_rock[(ROCK_W + 2) * (ROCK_H + 2)];
+static uint32_t g_dish[(DISH_W + 2) * (DISH_H + 2)];
+static int g_dish_led_x, g_dish_led_y;   /* the dish's beacon, in sprite pixels */
 static uint32_t g_ground[GROUND_W * GROUND_H];
 
 /* Quantize v in [0,1] to 0..levels-1 with 4x4 ordered dithering */
@@ -3594,57 +3679,103 @@ static void art_earth(float spin, uint32_t out[(EARTH_D + 2) * (EARTH_D + 2)]) {
     art_outline(spr, EARTH_D, EARTH_D, out);
 }
 
-/* A lumpy moon boulder lit from the upper left, flat where it meets the ground */
-static void art_rock(void) {
-    static const float BUMPS[3][3] = { { 1.1f, 0.045f, 3 }, { 4.0f, 0.03f, 5 }, { 2.6f, 0.05f, 7 } }; /* phase, amp, freq */
-    static const float CRATERS[4][4] = { { 16, 10, 5, 3 }, { 34, 7, 4, 2.5f }, { 43, 17, 6, 3.5f }, { 24, 20, 3, 2 } };
-    uint32_t spr[ROCK_W * ROCK_H];
-    float cx = ROCK_W / 2.0f, cy = ROCK_H * 0.78f, rx = ROCK_W / 2.0f - 1, ry = ROCK_H * 0.78f;
-    for (int y = 0; y < ROCK_H; y++) {
-        for (int x = 0; x < ROCK_W; x++) {
-            float nx = (x + 0.5f - cx) / rx, ny = (y + 0.5f - cy) / ry;
-            float ang = atan2f(ny, nx), d = hypotf(nx, ny), rad = 1.0f;
-            for (int i = 0; i < 3; i++) rad += BUMPS[i][1] * sinf(BUMPS[i][2] * ang + BUMPS[i][0]);
-            if (d > rad) { spr[y * ROCK_W + x] = 0; continue; }
-            float nz = sqrtf(fmaxf(0.0f, 1.0f - (d / rad) * (d / rad)));
-            float shade = 1.0f - fmaxf(0.0f, -0.6f * nx - 0.65f * ny + 0.45f * nz);
-            for (int k = 0; k < 4; k++) {
-                const float *c = CRATERS[k];
-                float cd = hypotf((x - c[0]) / c[2], (y - c[1]) / c[3]);
-                int near_wall = (x - c[0]) + (y - c[1]) < 0;
-                /* crater bowls are dark on the lit side, bright on the far wall */
-                if (cd < 1.0f) shade += near_wall ? 0.35f : -0.3f;
-                else if (cd < 1.25f && !near_wall) shade -= 0.2f;
-            }
-            spr[y * ROCK_W + x] = OPAQUE(MOON_RAMP[dither_level(fminf(1.0f, fmaxf(0.0f, shade)), x, y, 5)]);
-        }
+/* Cel-shaded line between two points, one pixel wide */
+static void art_line(uint32_t *spr, int w, int h, float x0, float y0, float x1, float y1, uint32_t c) {
+    int steps = (int)(fmaxf(fabsf(x1 - x0), fabsf(y1 - y0)) * 2.0f) + 1;
+    for (int i = 0; i <= steps; i++) {
+        int x = (int)floorf(x0 + (x1 - x0) * i / steps), y = (int)floorf(y0 + (y1 - y0) * i / steps);
+        if (x >= 0 && x < w && y >= 0 && y < h) spr[y * w + x] = OPAQUE(c);
     }
-    art_outline(spr, ROCK_W, ROCK_H, g_rock);
 }
 
-/* The lunar horizon strip along the bottom of the panel */
+/* A small radio dish standing on the horizon, aimed up-left at the Earth: flat
+ * metal shading, a back shell for depth, a feed arm with a beacon on its tip */
+static void art_dish(void) {
+    static uint32_t spr[DISH_W * DISH_H];
+    memset(spr, 0, sizeof(spr));
+    const float fx = -0.7071f, fy = -0.7071f; /* the dish's axis, pointing at the Earth */
+    const float ux = 0.7071f, uy = -0.7071f;  /* along the rim: 45 degrees steps cleanly in pixels */
+    const float cx = 11.0f, cy = 8.0f, a = 8.6f, b = 3.3f;
+
+    /* Mount: a squat base on the ground and a post up to the back of the dish */
+    for (int y = DISH_H - 3; y < DISH_H; y++)
+        for (int x = 8; x < 19; x++)
+            spr[y * DISH_W + x] = OPAQUE(y == DISH_H - 3 ? METAL[1] : x < 10 ? METAL[2] : METAL[3]);
+    for (int y = 10; y < DISH_H - 3; y++) {
+        spr[y * DISH_W + 13] = OPAQUE(METAL[2]);
+        spr[y * DISH_W + 14] = OPAQUE(METAL[4]);
+    }
+    /* Back shell, then the bowl's inside, brightest where it faces the light */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int y = 0; y < DISH_H; y++) {
+            for (int x = 0; x < DISH_W; x++) {
+                float px = x + 0.5f - cx, py = y + 0.5f - cy;
+                float u = (px * ux + py * uy) / a, v = (px * fx + py * fy) / b;
+                if (pass == 0) v += 0.6f;       /* the shell sits behind the rim */
+                if (u * u + v * v > 1.0f) continue;
+                float r = u * u + v * v;
+                int c = (pass == 0) ? 4 : (r > 0.62f) ? ((u < 0.25f) ? 0 : 1) : (u + v * 0.4f < -0.2f) ? 1 : (u + v * 0.4f < 0.4f) ? 2 : 3;
+                spr[y * DISH_W + x] = OPAQUE(METAL[c]);
+            }
+        }
+    }
+    /* Feed arm from the bowl's centre out along its axis, horn and beacon at the tip */
+    float tx = cx + fx * 7.0f, ty = cy + fy * 7.0f;
+    art_line(spr, DISH_W, DISH_H, cx, cy, tx, ty, METAL[4]);
+    int hx = (int)tx, hy = (int)ty;
+    spr[hy * DISH_W + hx] = OPAQUE(METAL[1]);
+    spr[hy * DISH_W + hx + 1] = OPAQUE(METAL[3]);
+    g_dish_led_x = hx;       /* the beacon blinks above the horn, drawn every frame */
+    g_dish_led_y = hy - 1;
+    spr[g_dish_led_y * DISH_W + g_dish_led_x] = OPAQUE(METAL[3]);
+    art_outline(spr, DISH_W, DISH_H, g_dish);
+}
+
+/* Height of the horizon line at x, in art pixels from the strip's top */
+static int ground_top(int x) {
+    return (int)lroundf(4.2f + 1.3f * sinf(x * 0.027f + 1.3f) + 1.0f * sinf(x * 0.071f + 4.1f) + 0.6f * sinf(x * 0.163f + 0.7f));
+}
+
+/* The lunar horizon along the bottom of the panel: a rim-lit skyline over flat
+ * shading bands, craters seen at a grazing angle, scattered pebbles */
 static void art_ground(void) {
     memset(g_ground, 0, sizeof(g_ground));
     for (int x = 0; x < GROUND_W; x++) {
-        int top = (int)lroundf(3.0f + 1.4f * sinf(x * 0.05f + 2.1f) + 0.9f * sinf(x * 0.13f + 4.7f) +
-                               0.5f * sinf(x * 0.31f + 0.8f));
-        for (int y = top < 0 ? 0 : top; y < GROUND_H; y++) {
-            float depth = (y - top) / (GROUND_H - top + 0.01f);
-            g_ground[y * GROUND_W + x] = OPAQUE(MOON_RAMP[dither_level(0.15f + depth * 0.75f, x, y, 5)]);
+        int top = ground_top(x), falls = ground_top(x + 1) > ground_top(x - 1);
+        for (int y = top; y < GROUND_H; y++) {
+            int d = y - top;
+            int c = (d == 0) ? (falls ? 1 : 0) : (d == 1) ? 1 : (d <= 3) ? 2 : (d <= 6) ? 3 : 4;
+            if ((d == 2 || d == 4 || d == 7) && ((x + y) & 1)) c--; /* one checkered row per band edge */
+            g_ground[y * GROUND_W + x] = OPAQUE(REGOLITH[c]);
         }
-        if (top >= 0 && top < GROUND_H) g_ground[top * GROUND_W + x] = OPAQUE(MOON_RAMP[0]);
     }
-    /* scattered pebbles and small craters */
-    uint32_t seed = 5;
-    for (int i = 0; i < GROUND_W / 9; i++) {
-        seed = seed * 1664525u + 1013904223u;
-        int px = 2 + (int)((seed >> 8) % (GROUND_W - 5));
-        seed = seed * 1664525u + 1013904223u;
-        int py = 6 + (int)((seed >> 8) % (GROUND_H - 7));
-        if (g_ground[py * GROUND_W + px] && g_ground[(py - 1) * GROUND_W + px]) {
-            g_ground[py * GROUND_W + px] = OPAQUE(MOON_RAMP[4]);
-            g_ground[(py - 1) * GROUND_W + px] = OPAQUE(MOON_RAMP[1]);
+    /* Craters: a dark bowl shaded under its far wall, the near lip bright */
+    static const int CRATERS[6][2] = { { 28, 6 }, { 86, 3 }, { 140, 8 }, { 197, 4 }, { 252, 6 }, { 318, 3 } };
+    for (int k = 0; k < 6; k++) {
+        int cx = CRATERS[k][0], rx = CRATERS[k][1], ry = (rx > 4) ? 2 : 1;
+        int cy = ground_top(cx) + 4 + rx / 3;
+        for (int y = cy - ry - 1; y <= cy + ry + 1; y++) {
+            for (int x = cx - rx - 2; x <= cx + rx + 2; x++) {
+                if (x < 0 || x >= GROUND_W || y < 0 || y >= GROUND_H || y < ground_top(x) + 1) continue;
+                float dx = x + 0.5f - cx, dy = y + 0.5f - cy, e = dx * dx / (rx * rx) + dy * dy / (ry * ry);
+                int c = -1;
+                if (e <= 1.0f) c = (dy < 0.0f) ? 5 : (dx > rx * 0.3f) ? 3 : 4;   /* shadow under the far wall */
+                else if (e <= 2.2f && dy > 0.0f) c = (dx < rx * 0.6f) ? 0 : 1;  /* the near lip catches the light */
+                if (c >= 0) g_ground[y * GROUND_W + x] = OPAQUE(REGOLITH[c]);
+            }
         }
+    }
+    /* Pebbles: a lit pixel, a shaded one, and the shadow they cast */
+    uint32_t seed = 5;
+    for (int i = 0; i < GROUND_W / 14; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        int px = 2 + (int)((seed >> 8) % (GROUND_W - 6));
+        seed = seed * 1664525u + 1013904223u;
+        int py = ground_top(px) + 3 + (int)((seed >> 8) % 6);
+        if (py + 1 >= GROUND_H || g_ground[py * GROUND_W + px] != OPAQUE(REGOLITH[py - ground_top(px) <= 3 ? 2 : py - ground_top(px) <= 6 ? 3 : 4])) continue;
+        g_ground[py * GROUND_W + px] = OPAQUE(REGOLITH[0]);
+        g_ground[py * GROUND_W + px + 1] = OPAQUE(REGOLITH[3]);
+        g_ground[(py + 1) * GROUND_W + px + 1] = OPAQUE(REGOLITH[5]);
     }
 }
 
@@ -3733,7 +3864,8 @@ static double conv_estimate(const Track *t, int format, int kbps) {
     return pcm + 64.0;
 }
 
-/* The converter: source, output format, MP3 bitrate, destination, progress */
+/* The converter: source (the playing track or chosen files), output format, MP3
+ * bitrate, destination, progress */
 static void gui_converter(const Track *trk, unsigned tick) {
     static const char *const FMT_INFO[FMT_COUNT] = {
         "LOSSY: MUCH SMALLER FILES", "UNCOMPRESSED PCM", "UNCOMPRESSED PCM (APPLE)", "LOSSLESS: SMALLER, BIT-EXACT"
@@ -3741,93 +3873,157 @@ static void gui_converter(const Track *trk, unsigned tick) {
     static const char *const KBPS_INFO[7] = { "SPEECH", "FAIR", "GOOD", "GOOD", "VERY GOOD", "EXCELLENT", "MAXIMUM" };
     const Converter *cv = &g_conv;
     const int ox = PANEL_X, oy = PANEL_Y, lx = ox + 26, cx = ox + 116, right = ox + 696;
-    int busy = (cv->state == CONV_RUNNING), has_src = (trk->path[0] != '\0');
-    char buf[160], size[24];
+    int busy = (cv->state == CONV_RUNNING), files = cv->use_files;
+    int has_src = files ? cv->n_chosen > 0 : trk->path[0] != '\0';
+    char buf[200], size[24];
 
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 143, 640, "CONVERTER", "DECODE > ENCODE, ALL IN PLAIN C");
+    gui_heading(ox + 24, oy + 140, 640, "CONVERTER", "DECODE > ENCODE, ALL IN PLAIN C");
     int push = gui_button(&R_CV_CLOSE, &BTN_DARK);
-    gui_icon(&ICON_CLOSE, R_CV_CLOSE.x + 6 + push, R_CV_CLOSE.y + 4 + push, C_ICE, 2);
+    gui_icon(&ICON_CLOSE, R_CV_CLOSE.x + 7 + push, R_CV_CLOSE.y + 3 + push, C_ICE, 2);
 
-    gui_small(lx, oy + 163, "SOURCE", C_MUTED);
-    if (has_src || busy) {
-        fmt_size(size, sizeof(size), busy ? (double)cv->src_bytes : (double)trk->size);
-        if (busy) snprintf(buf, sizeof(buf), "%s", size);
-        else      snprintf(buf, sizeof(buf), "%s  %d HZ  %s", trk->kind, trk->sample_rate, size);
-        int info_x = right - SMALL_W(buf);
-        gui_small(info_x, oy + 163, buf, C_DIM);
-        g_clip = (GuiRect){ cx, oy + 158, info_x - cx - 12, 14 };
-        gui_text(cx, oy + 162, busy ? cv->src_name : trk->title, C_WHITE, 1);
+    /* Source: the playing track, or a set of files from the dialog */
+    gui_small(lx, oy + 164, "SOURCE", C_MUTED);
+    gui_toggle(&R_CV_SRC[0], "PLAYING", !files);
+    gui_toggle(&R_CV_SRC[1], "FILES", files);
+    int sx = ox + 290, send = right;
+    if (files) {
+        push = gui_button(&R_CV_CHOOSE, &BTN_DARK);
+        gui_text(R_CV_CHOOSE.x + (R_CV_CHOOSE.w - TEXT_W("CHOOSE...", 1)) / 2 + push, R_CV_CHOOSE.y + 7 + push, "CHOOSE...", C_CYAN, 1);
+        send = R_CV_CHOOSE.x - 10;
+    }
+    if (cv->picking) {
+        gui_text(sx, oy + 163, "CHOOSING FILES...", C_CYAN, 1);
+    } else if (files && cv->n_chosen) {
+        /* "12 FILES  name, name, ...  340.2 MB" */
+        snprintf(buf, sizeof(buf), "%d FILE%s", cv->n_chosen, cv->n_chosen == 1 ? "" : "S");
+        gui_text(sx, oy + 163, buf, C_WHITE, 1);
+        fmt_size(size, sizeof(size), (double)cv->chosen_bytes);
+        int size_x = send - SMALL_W(size), nx = sx + TEXT_W(buf, 1) + 10;
+        gui_small(size_x, oy + 164, size, C_DIM);
+        char names[200];
+        size_t n = 0;
+        for (const char *p = cv->chosen; *p && n + 4 < sizeof(names); ) {
+            size_t len = strcspn(p, "\n");
+            const char *base = p;
+            for (const char *q = p; q < p + len; q++) if (*q == '/') base = q + 1;
+            const char *end = p + len, *dot = end;
+            for (const char *q = base; q < end; q++) if (*q == '.') dot = q;
+            if (end - dot <= 5) end = dot; /* drop the extension */
+            char name[80];
+            text_utf8((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
+            n += (size_t)snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
+            p += len + (p[len] == '\n');
+        }
+        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 14 };
+        gui_small(nx, oy + 164, names, C_CYAN);
+        g_clip = FULL_CLIP;
+    } else if (files) {
+        gui_text(sx, oy + 163, "PICK SOME FILES", C_MUTED, 1);
+    } else if (has_src) {
+        fmt_size(size, sizeof(size), (double)trk->size);
+        snprintf(buf, sizeof(buf), "%s  %s", trk->kind, size);
+        int info_x = send - SMALL_W(buf);
+        gui_small(info_x, oy + 164, buf, C_DIM);
+        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 14 };
+        gui_text(sx, oy + 163, trk->title, C_WHITE, 1);
         g_clip = FULL_CLIP;
     } else {
-        gui_text(cx, oy + 162, "NO FILE LOADED: OPEN ONE FIRST [O]", C_PINK, 1);
+        gui_text(sx, oy + 163, "NOTHING PLAYING: OPEN A FILE", C_PINK, 1);
     }
 
-    gui_small(lx, oy + 189, "FORMAT", C_MUTED);
+    gui_small(lx, oy + 192, "FORMAT", C_MUTED);
     for (int i = 0; i < FMT_COUNT; i++) gui_toggle(&R_CV_FMT[i], FMT_NAME[FMT_ORDER[i]], cv->format == FMT_ORDER[i]);
-    gui_small(ox + 436, oy + 189, FMT_INFO[cv->format], cv->format == FMT_MP3 ? C_YELLOW : C_LIME);
+    gui_small(ox + 436, oy + 192, FMT_INFO[cv->format], cv->format == FMT_MP3 ? C_YELLOW : C_LIME);
 
-    gui_small(lx, oy + 221, "QUALITY", C_MUTED);
+    gui_small(lx, oy + 220, "QUALITY", C_MUTED);
     if (cv->format == FMT_MP3) {
         for (int i = 0; i < 7; i++) {
             snprintf(buf, sizeof(buf), "%d", CONV_KBPS[i]);
             gui_toggle(&R_CV_KBPS[i], buf, cv->kbps_i == i);
         }
-        gui_small(ox + 526, oy + 221, "KBPS", C_MUTED);
-        gui_small(ox + 556, oy + 221, KBPS_INFO[cv->kbps_i], C_DIM);
+        gui_small(ox + 526, oy + 220, "KBPS", C_MUTED);
+        gui_small(ox + 556, oy + 220, KBPS_INFO[cv->kbps_i], C_DIM);
+    } else if (cv->format == FMT_FLAC) {
+        gui_small(cx, oy + 220, "LOSSLESS: DECODES TO EXACTLY THE SAME SAMPLES, 16 OR 24-BIT AS THE SOURCE", C_DIM);
     } else {
-        int bits = (trk->bits > 16) ? 24 : 16;
-        if (cv->format == FMT_FLAC) snprintf(buf, sizeof(buf), "LOSSLESS %d-BIT: DECODES TO EXACTLY THE SAME SAMPLES", bits);
-        else                        snprintf(buf, sizeof(buf), "%d-BIT PCM, NO COMPRESSION", bits);
-        gui_small(cx, oy + 221, buf, C_DIM);
+        gui_small(cx, oy + 220, "PCM, NO COMPRESSION, 16 OR 24-BIT AS THE SOURCE", C_DIM);
     }
 
-    gui_small(lx, oy + 249, "OUTPUT", C_MUTED);
+    /* Output: where it goes and how big it gets */
+    gui_small(lx, oy + 246, "OUTPUT", C_MUTED);
     char out_path[1024] = "";
-    if (cv->state != CONV_IDLE) memcpy(out_path, cv->out_path, sizeof(out_path));
-    else if (has_src)           convert_out_path(trk->path, cv->format, out_path, sizeof(out_path));
+    buf[0] = '\0';
+    if (busy) {
+        memcpy(out_path, cv->out_path, sizeof(out_path));
+        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "FILE %d OF %d", cv->cur + 1, cv->n_files);
+    } else if (cv->state == CONV_DONE) {
+        memcpy(out_path, cv->n_files > 1 ? cv->first_out : cv->out_path, sizeof(out_path));
+        char before[24];
+        fmt_size(before, sizeof(before), (double)cv->src_bytes);
+        fmt_size(size, sizeof(size), (double)cv->out_bytes);
+        snprintf(buf, sizeof(buf), "%s > %s  =  %.0f%% OF THE SOURCE", before, size,
+                 100.0 * cv->out_bytes / (cv->src_bytes ? cv->src_bytes : 1));
+    } else if (files) {
+        buf[0] = '\0';
+    } else if (has_src) {
+        convert_out_path(trk->path, cv->format, out_path, sizeof(out_path));
+        double est = conv_estimate(trk, cv->format, CONV_KBPS[cv->kbps_i]);
+        fmt_size(size, sizeof(size), est);
+        snprintf(buf, sizeof(buf), "~%s  =  %.0f%% OF THE SOURCE", size, 100.0 * est / (double)(trk->size ? trk->size : 1));
+    }
+    int info_x = right - SMALL_W(buf);
+    gui_small(info_x, oy + 246, buf, cv->state == CONV_DONE ? C_LIME : C_WHITE);
     if (out_path[0]) {
         const char *base = strrchr(out_path, '/');
         char name[100];
         text_utf8((const uint8_t *)(base ? base + 1 : out_path), 1024, name, sizeof(name));
-        if (cv->state == CONV_DONE) {
-            fmt_size(size, sizeof(size), (double)cv->out_bytes);
-            snprintf(buf, sizeof(buf), "%s  =  %.0f%% OF THE SOURCE", size, 100.0 * cv->out_bytes / (cv->src_bytes ? cv->src_bytes : 1));
-        } else if (has_src) {
-            double est = conv_estimate(trk, cv->format, CONV_KBPS[cv->kbps_i]);
-            fmt_size(size, sizeof(size), est);
-            snprintf(buf, sizeof(buf), "~%s  =  %.0f%% OF THE SOURCE", size, 100.0 * est / (double)(trk->size ? trk->size : 1));
-        } else {
-            buf[0] = '\0';
+        if (cv->state == CONV_DONE && cv->n_files > 1) {
+            char first[110];
+            snprintf(first, sizeof(first), "%s, ...", name);
+            memcpy(name, first, sizeof(name) - 1);
+            name[sizeof(name) - 1] = '\0';
         }
-        int info_x = right - SMALL_W(buf);
-        gui_small(info_x, oy + 249, buf, cv->state == CONV_DONE ? C_LIME : C_WHITE);
-        g_clip = (GuiRect){ cx, oy + 244, info_x - cx - 12, 14 };
-        gui_small(cx, oy + 249, name, C_CYAN);
+        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 14 };
+        gui_small(cx, oy + 246, name, C_CYAN);
         g_clip = FULL_CLIP;
+    } else if (files && has_src && !busy) {
+        snprintf(buf, sizeof(buf), "EACH FILE NEXT TO ITS SOURCE, SAME NAME%s", FMT_EXT[cv->format]);
+        gui_small(cx, oy + 246, buf, C_CYAN);
     }
 
     /* Status and progress beside the action button */
     if (busy) {
-        GuiRect bar = { cx, oy + 270, 420, 26 };
+        GuiRect bar = { cx, oy + 264, 420, 26 };
         gui_rect(bar.x + 2, bar.y, bar.w - 4, bar.h, C_OUTLINE);
         gui_rect(bar.x, bar.y + 2, bar.w, bar.h - 4, C_OUTLINE);
         gui_rect(bar.x + 2, bar.y + 2, bar.w - 4, bar.h - 4, C_SCREEN);
-        int head = bar.x + 4 + (bar.w - 8) * cv->progress / 1000;
-        for (int sx = bar.x + 6; sx + 4 <= bar.x + bar.w - 6; sx += 6)
-            gui_rect(sx, bar.y + 6, 4, bar.h - 12, (sx < head) ? (((sx - head) / 6 + (int)tick) % 8 == 0 ? C_ICE : C_LIME) : C_SEG_OFF);
-        snprintf(buf, sizeof(buf), "%d%%", cv->progress / 10);
+        int overall = conv_overall(cv), head = bar.x + 4 + (bar.w - 8) * overall / 1000;
+        for (int x = bar.x + 6; x + 4 <= bar.x + bar.w - 6; x += 6)
+            gui_rect(x, bar.y + 6, 4, bar.h - 12, (x < head) ? (((x - head) / 6 + (int)tick) % 8 == 0 ? C_ICE : C_LIME) : C_SEG_OFF);
+        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "%d / %d   %d%%", cv->cur + 1, cv->n_files, overall / 10);
+        else                 snprintf(buf, sizeof(buf), "%d%%", overall / 10);
         int tx = bar.x + (bar.w - SMALL_W(buf)) / 2;
         gui_rect(tx - 4, bar.y + 6, SMALL_W(buf) + 8, 14, C_OUTLINE);
         gui_small(tx, bar.y + 9, buf, C_WHITE);
     } else if (cv->state == CONV_DONE) {
-        snprintf(buf, sizeof(buf), "DONE IN %.1f S. SAVED NEXT TO THE SOURCE.", cv->seconds);
-        gui_text(cx, oy + 279, buf, C_LIME, 1);
+        if (cv->n_files == 1)  snprintf(buf, sizeof(buf), "DONE IN %.1f S. SAVED NEXT TO THE SOURCE.", cv->seconds);
+        else if (!cv->n_failed) snprintf(buf, sizeof(buf), "ALL %d FILES DONE IN %.1f S.", cv->n_files, cv->seconds);
+        else                   snprintf(buf, sizeof(buf), "%d OF %d DONE IN %.1f S.", cv->n_ok, cv->n_files, cv->seconds);
+        gui_text(cx, cv->n_failed ? oy + 266 : oy + 273, buf, C_LIME, 1);
+        if (cv->n_failed) {
+            g_clip = (GuiRect){ cx, oy + 278, 420, 12 };
+            gui_small(cx, oy + 281, cv->msg, C_PINK);
+            g_clip = FULL_CLIP;
+        }
     } else if (cv->state == CONV_FAILED) {
-        gui_text(cx, oy + 279, cv->msg, C_PINK, 1);
+        g_clip = (GuiRect){ cx, oy + 262, 420, 30 };
+        gui_text(cx, oy + 266, cv->n_files > 1 ? "NOTHING COULD BE CONVERTED" : "CONVERSION FAILED", C_PINK, 1);
+        gui_small(cx, oy + 281, cv->msg, C_PINK);
+        g_clip = FULL_CLIP;
     } else {
-        gui_small(cx, oy + 275, "SAVED NEXT TO THE SOURCE FILE; THE ORIGINAL IS NEVER CHANGED.", C_MUTED);
-        gui_small(cx, oy + 287, "IT RUNS IN THE BACKGROUND: KEEP LISTENING MEANWHILE.", C_MUTED);
+        gui_small(cx, oy + 269, "SAVED NEXT TO THE SOURCE FILE; THE ORIGINAL IS NEVER CHANGED.", C_MUTED);
+        gui_small(cx, oy + 281, "IT RUNS IN THE BACKGROUND: KEEP LISTENING MEANWHILE.", C_MUTED);
     }
     if (busy)                          gui_control(&R_CV_GO, &BTN_RED, &ICON_CLOSE, "CANCEL", C_WHITE, NULL);
     else if (cv->state == CONV_DONE)   gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_PLAY, "PLAY IT", C_OUTLINE, NULL);
@@ -3853,7 +4049,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
         }
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < 160; j++) trace[i][j] = (int16_t)(PANEL_Y + 191);
-        art_rock();
+        art_dish();
         art_ground();
     }
     /* Animations step on the wall clock, 20 ticks per second, paused or not */
@@ -4017,7 +4213,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     /* Bottom transport bar: the play button is the one bright control */
     static const ButtonStyle BTN_LIT = { 0x173A6E, 0x214C8C, C_CYAN, C_PANEL_LO, C_DIM };
     char conv_label[16];
-    if (g_conv.state == CONV_RUNNING) snprintf(conv_label, sizeof(conv_label), "%d%%", g_conv.progress / 10);
+    if (g_conv.state == CONV_RUNNING) snprintf(conv_label, sizeof(conv_label), "%d%%", conv_overall(&g_conv) / 10);
     else                              snprintf(conv_label, sizeof(conv_label), "CONVERT");
     gui_control(&R_BACK, &BTN_DARK, &ICON_BACK, "5S", C_ICE, "LEFT");
     gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
@@ -4034,7 +4230,9 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
     gui_sprite(&SPR_HERO, ox + 480, oy + 132 - SPR_HERO.h * 2, 2);
     gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, ox - 20, oy - 24, 2);
-    gui_bitmap(g_rock, ROCK_W + 2, ROCK_H + 2, ox + 626, oy + 412, 2);
+    gui_bitmap(g_dish, DISH_W + 2, DISH_H + 2, ox + 640, oy + 400, 2);
+    /* the beacon (outline offset of one sprite pixel) blinks pink */
+    gui_rect(ox + 640 + (g_dish_led_x + 1) * 2, oy + 400 + (g_dish_led_y + 1) * 2, 2, 2, (tick % 20 < 3) ? C_PINK : (tick % 20 < 5) ? C_RED_LO : METAL[3]);
     static const int16_t SPARKLES[5][2] = {
         { 64, -30 }, { 330, -40 }, { -18, 214 }, { PANEL_W + 16, 262 }, { 210, PANEL_H + 24 }
     };
@@ -4123,7 +4321,8 @@ typedef struct {
 
 /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
  * converter, 9=Converter button, 10+format=Pick output format, 20+i=Pick MP3
- * bitrate, >=1000=Seek (per mille) */
+ * bitrate, 30=Convert the playing track, 31=Convert chosen files, 32=Choose files,
+ * >=1000=Seek (per mille) */
 static int g_gui_action = 0;
 
 /* Fire an action and show its button pushed in for a few frames */
@@ -4156,6 +4355,9 @@ static int handle_mouse_click(int button, int mx, int my) {
     if (g_conv.open) {
         if (in_rect(&R_CV_CLOSE, mx, my)) { gui_press(&R_CV_CLOSE, 8); return 1; }
         if (in_rect(&R_CV_GO, mx, my))    { gui_press(&R_CV_GO, 9); return 1; }
+        if (in_rect(&R_CV_SRC[0], mx, my)) { gui_press(&R_CV_SRC[0], 30); return 1; }
+        if (in_rect(&R_CV_SRC[1], mx, my)) { gui_press(&R_CV_SRC[1], 31); return 1; }
+        if (g_conv.use_files && in_rect(&R_CV_CHOOSE, mx, my)) { gui_press(&R_CV_CHOOSE, 32); return 1; }
         for (int i = 0; i < FMT_COUNT; i++)
             if (in_rect(&R_CV_FMT[i], mx, my)) { gui_press(&R_CV_FMT[i], 10 + FMT_ORDER[i]); return 1; }
         for (int i = 0; i < 7 && g_conv.format == FMT_MP3; i++)
@@ -4435,6 +4637,20 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     uint32_t root_visual = *(uint32_t *)&setup[screen_off + 32];
     win->depth           = setup[screen_off + 38];
     win->screen_w        = *(uint16_t *)&setup[screen_off + 20];
+
+    /* A 32-bit TrueColor (ARGB) visual, if the server has one: then the cut-away
+     * margin is transparent in the pixels themselves, not only through the window
+     * shape, which some compositor paths (window previews, effects) ignore */
+    uint32_t argb_visual = 0;
+    size_t at = screen_off + 40;
+    for (int d = 0; d < setup[screen_off + 39] && at + 8 <= body_bytes; d++) {
+        int depth = setup[at], n_visuals = *(uint16_t *)&setup[at + 2];
+        at += 8;
+        for (int v = 0; v < n_visuals && at + 24 <= body_bytes; v++, at += 24)
+            if (depth == 32 && !argb_visual && setup[at + 4] == 4 /* TrueColor */ &&
+                *(uint32_t *)&setup[at + 8] == 0xFF0000 && *(uint32_t *)&setup[at + 16] == 0xFF)
+                argb_visual = *(uint32_t *)&setup[at];
+    }
     free(setup);
 
     win->x11_fd = fd;
@@ -4443,27 +4659,40 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->bar_wid = res_base | 3;
     win->root   = root_win;
 
-    /* CreateWindow + CreateGC */
-    uint32_t pkt[14];
-    pkt[0] = 1 | (win->depth << 8) | (10 << 16);
-    pkt[1] = win->wid;
-    pkt[2] = root_win;
-    pkt[3] = (120) | (120 << 16);
-    pkt[4] = GUI_W | (GUI_H << 16);
-    pkt[5] = (0) | (1 << 16);
-    pkt[6] = root_visual;
-    pkt[7] = 0x00000802;   /* BackPixel | EventMask */
-    pkt[8] = black_pixel;
-    pkt[9] = 0x00008065;   /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
-    pkt[10] = 55 | (4 << 16);
-    pkt[11] = win->gcid;
-    pkt[12] = win->wid;
-    pkt[13] = 0;
-    if (!x11_send(fd, pkt, sizeof(pkt))) { close(fd); return 0; }
-    pkt[1] = win->bar_wid;
-    pkt[3] = 0;
-    pkt[4] = BAR_W | (BAR_H << 16);
-    if (!x11_send(fd, pkt, 10 * 4)) { close(fd); return 0; } /* the top bar: same window, no GC */
+    /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
+     * from the root, so it needs its own colormap and an explicit border pixel. */
+    uint32_t events = 0x00008065; /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
+    uint32_t colormap = res_base | 4;
+    if (argb_visual) {
+        uint32_t cm[4] = { 78 | (4u << 16), colormap, root_win, argb_visual }; /* CreateColormap, alloc None */
+        if (!x11_send(fd, cm, sizeof(cm))) { close(fd); return 0; }
+        win->depth = 32;
+    }
+    for (int k = 0; k < 2; k++) {
+        uint32_t pkt[12];
+        int n = 8;
+        pkt[1] = k ? win->bar_wid : win->wid;
+        pkt[2] = root_win;
+        pkt[3] = k ? 0 : (120 | (120 << 16));
+        pkt[4] = k ? (BAR_W | (BAR_H << 16)) : (GUI_W | (GUI_H << 16));
+        pkt[5] = 0 | (1 << 16);    /* no border, InputOutput */
+        pkt[6] = argb_visual ? argb_visual : root_visual;
+        if (argb_visual) {
+            pkt[7] = 0x2 | 0x8 | 0x800 | 0x2000; /* BackPixel | BorderPixel | EventMask | Colormap */
+            pkt[n++] = 0;          /* transparent background */
+            pkt[n++] = 0;
+            pkt[n++] = events;
+            pkt[n++] = colormap;
+        } else {
+            pkt[7] = 0x2 | 0x800;  /* BackPixel | EventMask */
+            pkt[n++] = black_pixel;
+            pkt[n++] = events;
+        }
+        pkt[0] = 1 | ((uint32_t)win->depth << 8) | ((uint32_t)n << 16);
+        if (!x11_send(fd, pkt, (size_t)n * 4)) { close(fd); return 0; }
+    }
+    uint32_t gc[4] = { 55 | (4u << 16), win->gcid, win->wid, 0 };
+    if (!x11_send(fd, gc, sizeof(gc))) { close(fd); return 0; }
 
     /* Window title, fixed size hints and the WM close-button protocol */
     const char *title = "MP3 Player";
@@ -4481,6 +4710,13 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
     }
+    /* Just under full opacity (99.98%, invisible): a fully opaque topmost window
+     * lets KWin skip drawing what is behind it, or scan it out directly, and both
+     * ignore the window shape, so the cut-away margin turned into a black box
+     * whenever the player was in front. A translucent window is always blended. */
+    uint32_t atom_opacity = x11_intern_atom(fd, "_NET_WM_WINDOW_OPACITY"), opacity = 0xFFF00000u;
+    for (int k = 0; atom_opacity && k < 2; k++)
+        x11_set_property(win, k ? win->bar_wid : win->wid, atom_opacity, 6 /* CARDINAL */, 32, &opacity, 1);
     win->atom_moveresize = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
     win->atom_state      = x11_intern_atom(fd, "_NET_WM_STATE");
     win->atom_above      = x11_intern_atom(fd, "_NET_WM_STATE_ABOVE");
@@ -4759,15 +4995,15 @@ static int convert_cli(const char *in_path, const char *out_path, int kbps) {
 }
 
 /* Native desktop file dialog run as a child process and polled without blocking,
- * so playback and the window keep running while the dialog is open */
+ * so playback and the window keep running while the dialog is open. With multi
+ * set it allows several files, printed one per line. */
 typedef struct {
     pid_t pid;
-    int fd;
-    char path[1024];
-    int len;
+    int fd, len, multi;
+    char out[65536];
 } FilePicker;
 
-static void picker_open(FilePicker *pk) {
+static void picker_open(FilePicker *pk, int multi) {
     if (pk->pid > 0) return;
     int fds[2];
     if (pipe(fds) < 0) return;
@@ -4777,12 +5013,16 @@ static void picker_open(FilePicker *pk) {
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
         close(fds[1]);
-        /* exec replaces the shell, so killing pid closes the dialog itself */
-        execl("/bin/sh", "sh", "-c",
-              "exec 2>/dev/null; "
-              "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF)'; "
-              "elif command -v zenity >/dev/null; then exec zenity --file-selection --file-filter='Audio | *.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF'; fi",
-              (char *)NULL);
+        /* exec replaces the shell, so killing pid closes the dialog itself; zenity's
+         * separator is a quoted newline */
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd),
+                 "exec 2>/dev/null; "
+                 "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (%s)'%s; "
+                 "elif command -v zenity >/dev/null; then exec zenity --file-selection%s --file-filter='Audio | %s'; fi",
+                 "*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF", multi ? " --multiple --separate-output" : "",
+                 multi ? " --multiple --separator='\n'" : "", "*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF");
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
     close(fds[1]);
@@ -4790,6 +5030,7 @@ static void picker_open(FilePicker *pk) {
     pk->pid = pid;
     pk->fd = fds[0];
     pk->len = 0;
+    pk->multi = multi;
 }
 
 static void picker_finish(FilePicker *pk) {
@@ -4799,20 +5040,21 @@ static void picker_finish(FilePicker *pk) {
     pk->fd = -1;
 }
 
-/* Returns 1 with pk->path set once the dialog has closed with a file chosen */
+/* Returns 1 once the dialog has closed with something chosen: pk->out then holds
+ * the path (or, for multi, the paths one per line) */
 static int picker_poll(FilePicker *pk) {
     if (pk->pid <= 0) return 0;
     for (;;) {
-        ssize_t r = read(pk->fd, pk->path + pk->len, sizeof(pk->path) - 1 - pk->len);
-        if (r > 0 && pk->len + r < (int)sizeof(pk->path) - 1) { pk->len += (int)r; continue; }
+        ssize_t r = read(pk->fd, pk->out + pk->len, sizeof(pk->out) - 1 - pk->len);
+        if (r > 0 && pk->len + r < (int)sizeof(pk->out) - 1) { pk->len += (int)r; continue; }
         if (r < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
         if (r > 0) pk->len += (int)r;
         break; /* EOF: the dialog closed */
     }
     picker_finish(pk);
-    pk->path[pk->len] = '\0';
-    pk->path[strcspn(pk->path, "\r\n")] = '\0';
-    return pk->path[0] != '\0';
+    pk->out[pk->len] = '\0';
+    if (!pk->multi) pk->out[strcspn(pk->out, "\r\n")] = '\0';
+    return pk->out[0] != '\0' && pk->out[0] != '\n';
 }
 
 static void picker_cancel(FilePicker *pk) {
@@ -4861,7 +5103,7 @@ int main(int argc, char *argv[]) {
     int paused = 0;
     int demo_frames = 2000;
     double next_deadline = now_seconds();
-    FilePicker picker = { 0, -1, "", 0 };
+    static FilePicker picker = { .fd = -1 };
 
     while (!g_quit) {
         Mp3FrameHeader hdr = trk.first_hdr;
@@ -4903,12 +5145,12 @@ int main(int argc, char *argv[]) {
             else if (act == 3) { target = cur_frame - skip; do_seek = 1; }
             else if (act == 4) { target = cur_frame + skip; do_seek = 1; }
             else if (act == 5) break;
-            else if (act == 6) picker_open(&picker);
+            else if (act == 6) picker_open(&picker, 0);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
             else if (act == 8) g_conv.open = !g_conv.open;
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
-                else if (g_conv.state == CONV_DONE) to_load = g_conv.out_path; /* hear the result */
+                else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
                 else                                conv_start(&g_conv, &trk);
             } else if (act >= 10 && act < 10 + FMT_COUNT && g_conv.state != CONV_RUNNING) {
                 g_conv.format = act - 10;
@@ -4916,6 +5158,10 @@ int main(int argc, char *argv[]) {
             } else if (act >= 20 && act < 27 && g_conv.state != CONV_RUNNING) {
                 g_conv.kbps_i = act - 20;
                 g_conv.state = CONV_IDLE;
+            } else if (act >= 30 && act <= 32 && g_conv.state != CONV_RUNNING) {
+                g_conv.state = CONV_IDLE;
+                g_conv.use_files = (act != 30);
+                if (act == 32 || (act == 31 && !g_conv.n_chosen)) picker_open(&picker, 1);
             } else if (act >= 1000) {
                 target = (int)(((long)active_total * (act - 1000)) / 1000);
                 do_seek = 1;
@@ -4928,7 +5174,11 @@ int main(int argc, char *argv[]) {
         }
 
         conv_poll(&g_conv);
-        if (picker_poll(&picker)) to_load = picker.path;
+        if (picker_poll(&picker)) {
+            if (picker.multi) conv_choose(&g_conv, picker.out);
+            else              to_load = picker.out;
+        }
+        g_conv.picking = (picker.pid > 0 && picker.multi);
         if (to_load && load_track(to_load, &trk)) {
             cur_frame = 0;
             memset(dec, 0, sizeof(*dec));
