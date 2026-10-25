@@ -4715,21 +4715,22 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
     }
-    /* Tell the window manager about our custom frame extents so it treats the
-     * panel as the content area and does not draw its own borders, shadows, or
-     * inactive window boxes around the outer transparent bounding box. */
-    uint32_t atom_gtk_frame = x11_intern_atom(fd, "_GTK_FRAME_EXTENTS");
-    if (atom_gtk_frame) {
-        uint32_t extents[4] = { PANEL_X, GUI_W - (PANEL_X + PANEL_W), PANEL_Y, GUI_H - (PANEL_Y + PANEL_H) };
-        x11_set_property(win, win->wid, atom_gtk_frame, 6 /* CARDINAL */, 32, extents, 4);
+    /* Disable KWin server-side shadow and inactive outline completely by advertising
+     * zero client shadow parameters (12 zero cardinals: 8 pixmaps = 0, 4 paddings = 0). */
+    uint32_t atom_kde_shadow = x11_intern_atom(fd, "_KDE_NET_WM_SHADOW");
+    if (atom_kde_shadow) {
+        uint32_t zero_shadow[12] = { 0 };
+        x11_set_property(win, win->wid, atom_kde_shadow, 6 /* CARDINAL */, 32, zero_shadow, 12);
+        x11_set_property(win, win->bar_wid, atom_kde_shadow, 6 /* CARDINAL */, 32, zero_shadow, 12);
     }
+    /* Utility window type prevents window manager from enforcing default app borders,
+     * server shadows, or inactive window dimming boxes on shaped ARGB windows. */
     uint32_t atom_type = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE");
-    uint32_t atom_type_normal = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE_NORMAL");
     uint32_t atom_type_util = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE_UTILITY");
-    if (atom_type && atom_type_normal)
-        x11_set_property(win, win->wid, atom_type, 4 /* ATOM */, 32, &atom_type_normal, 1);
-    if (atom_type && atom_type_util)
+    if (atom_type && atom_type_util) {
+        x11_set_property(win, win->wid, atom_type, 4 /* ATOM */, 32, &atom_type_util, 1);
         x11_set_property(win, win->bar_wid, atom_type, 4 /* ATOM */, 32, &atom_type_util, 1);
+    }
     win->atom_moveresize = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
     win->atom_state      = x11_intern_atom(fd, "_NET_WM_STATE");
     win->atom_above      = x11_intern_atom(fd, "_NET_WM_STATE_ABOVE");
