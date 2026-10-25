@@ -1,9 +1,11 @@
 /*
  * ISO/IEC 11172-3 From-Scratch MP3 Decoder & Zero-Library Graphical Player
+ * Plays and converts MP3, WAV, AIFF and FLAC: every decoder and encoder (MP3 included) is here
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
  * Compile: gcc player.c -o mp3_player -lm -O2
- * Run:     ./mp3_player [file.mp3]
+ * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]
+ * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
 
@@ -24,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <termios.h>
 #ifdef __linux__
 #include <linux/soundcard.h>
@@ -462,6 +465,13 @@ static float g_synth_cos[64][32];
 static float g_synth_win[512];
 static float g_alias_cs[8], g_alias_ca[8];
 static float g_is_ratio[7][2];
+/* Encoder side: analysis window, matrixing and forward MDCT (window folded in) */
+static float g_ana_win[512];
+static float g_ana_cos[32][64];
+static float g_mdct_cos[18][36];
+/* FLAC frame header (CRC-8, poly 0x07) and frame (CRC-16, poly 0x8005) checksums */
+static uint8_t g_crc8[256];
+static uint16_t g_crc16[256];
 
 typedef struct {
     const uint8_t *buf;
@@ -603,6 +613,27 @@ static void init_dsp_tables(void) {
         float sign = ((i / 64) & 1) ? -1.0f : 1.0f;
         g_synth_win[i] = sign * (float)base / 65536.0f;
     }
+
+    /* Analysis window C[i] = D[i] / 32 (ISO 11172-3 Table C.1). The forward MDCT
+     * carries the long-block window and the 2/N factor that makes MDCT followed
+     * by the decoder's IMDCT and overlap-add an identity. */
+    for (int i = 0; i < 512; i++) g_ana_win[i] = g_synth_win[i] / 32.0f;
+    for (int k = 0; k < 32; k++)
+        for (int i = 0; i < 64; i++)
+            g_ana_cos[k][i] = (float)cos((2 * k + 1) * (i - 16) * M_PI / 64.0);
+    for (int m = 0; m < 18; m++)
+        for (int n = 0; n < 36; n++)
+            g_mdct_cos[m][n] = g_imdct_win[0][n] * (float)cos(M_PI / 72.0 * (2 * n + 19) * (2 * m + 1)) / 9.0f;
+
+    for (int i = 0; i < 256; i++) {
+        unsigned c8 = (unsigned)i, c16 = (unsigned)i << 8;
+        for (int b = 0; b < 8; b++) {
+            c8  = (c8 & 0x80) ? (c8 << 1) ^ 0x07 : c8 << 1;
+            c16 = (c16 & 0x8000) ? (c16 << 1) ^ 0x8005 : c16 << 1;
+        }
+        g_crc8[i] = (uint8_t)c8;
+        g_crc16[i] = (uint16_t)c16;
+    }
 }
 
 /* ============================================================================
@@ -616,18 +647,57 @@ static uint32_t id3_size(const uint8_t *p, int syncsafe) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* Copy the printable ASCII of an ID3 text frame (any encoding) into out */
-static void id3_text(const uint8_t *p, size_t len, char *out, size_t out_max) {
-    size_t n = 0;
-    for (size_t i = 1; i < len && n + 1 < out_max; i++) {
-        uint8_t c = p[i];
-        if (c >= 32 && c <= 126) out[n++] = (char)c;
-    }
+/* The GUI font is ASCII: append code point cp with accented Latin letters
+ * reduced to their base letter and anything else outside ASCII as '?' */
+static void ascii_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
+    static const char LATIN1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+    char c = (cp >= 32 && cp < 127) ? (char)cp : (cp >= 0xC0 && cp <= 0xFF) ? LATIN1[cp - 0xC0] :
+             (cp == 0x2018 || cp == 0x2019) ? '\'' : (cp >= 0xA0) ? '?' : 0;
+    if (c && *n + 1 < out_max) out[(*n)++] = c;
+}
+
+static void ascii_end(char *out, size_t n) {
     while (n > 0 && out[n - 1] == ' ') n--;
     out[n] = '\0';
 }
 
-static size_t parse_id3v2(const uint8_t *data, size_t size, char *title, size_t title_max) {
+/* UTF-8 text (tags, file names) to ASCII, stopping at a NUL */
+static void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    size_t n = 0;
+    for (size_t i = 0; i < len && p[i]; ) {
+        uint32_t cp = p[i++];
+        int extra = (cp >= 0xF0) ? 3 : (cp >= 0xE0) ? 2 : (cp >= 0xC0) ? 1 : 0;
+        if (extra) cp &= 0x3Fu >> extra;
+        while (extra-- > 0 && i < len) cp = (cp << 6) | (p[i++] & 0x3F);
+        ascii_put(out, &n, out_max, cp);
+    }
+    ascii_end(out, n);
+}
+
+/* An ID3 text frame: encoding byte (Latin-1, UTF-16 with BOM, UTF-16BE, UTF-8), then text */
+static void id3_text(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    size_t n = 0, i = 1;
+    if (len == 0) { out[0] = '\0'; return; }
+    if (p[0] == 3) { text_utf8(p + 1, len - 1, out, out_max); return; }
+    if (p[0] == 1 || p[0] == 2) {
+        int be = (p[0] == 2);
+        if (p[0] == 1 && len >= 3 && ((p[1] == 0xFE && p[2] == 0xFF) || (p[1] == 0xFF && p[2] == 0xFE))) {
+            be = (p[1] == 0xFE);
+            i = 3;
+        }
+        for (; i + 1 < len; i += 2) {
+            uint32_t cp = be ? ((uint32_t)p[i] << 8 | p[i + 1]) : ((uint32_t)p[i + 1] << 8 | p[i]);
+            if (!cp) break;
+            ascii_put(out, &n, out_max, cp);
+        }
+    } else {
+        for (; i < len && p[i]; i++) ascii_put(out, &n, out_max, p[i]);
+    }
+    ascii_end(out, n);
+}
+
+static size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max,
+                          char *title, size_t title_max) {
     if (size < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
     int ver = data[3];
     size_t tag_end = 10 + id3_size(&data[6], 1) + ((data[5] & 0x10) ? 10 : 0);
@@ -637,7 +707,6 @@ static size_t parse_id3v2(const uint8_t *data, size_t size, char *title, size_t 
     if ((data[5] & 0x40) && ver >= 3 && pos + 4 <= tag_end)
         pos += (ver == 4) ? id3_size(&data[pos], 1) : 4 + id3_size(&data[pos], 0);
 
-    char tit[64] = "", art[64] = "";
     int id_len = (ver == 2) ? 3 : 4, hdr_len = (ver == 2) ? 6 : 10;
     while (pos + hdr_len <= tag_end && data[pos] != 0) {
         size_t fsize;
@@ -645,12 +714,10 @@ static size_t parse_id3v2(const uint8_t *data, size_t size, char *title, size_t 
         else          fsize = id3_size(&data[pos + 4], ver == 4);
         if (fsize == 0 || pos + hdr_len + fsize > tag_end) break;
         const uint8_t *body = &data[pos + hdr_len];
-        if (!memcmp(&data[pos], ver == 2 ? "TT2" : "TIT2", id_len)) id3_text(body, fsize, tit, sizeof(tit));
-        if (!memcmp(&data[pos], ver == 2 ? "TP1" : "TPE1", id_len)) id3_text(body, fsize, art, sizeof(art));
+        if (!memcmp(&data[pos], ver == 2 ? "TT2" : "TIT2", id_len)) id3_text(body, fsize, title, title_max);
+        if (!memcmp(&data[pos], ver == 2 ? "TP1" : "TPE1", id_len)) id3_text(body, fsize, artist, artist_max);
         pos += hdr_len + fsize;
     }
-    if (tit[0] && art[0]) snprintf(title, title_max, "%s - %s", art, tit);
-    else if (tit[0])      snprintf(title, title_max, "%s", tit);
     return tag_end;
 }
 
@@ -991,6 +1058,19 @@ static void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
     dec->synth_offset[ch] = offset;
 }
 
+/* Spectrum display: the magnitude of each subband's 18 lines (IMDCT input) */
+static void subband_meter(Mp3Decoder *dec, const float xr[576]) {
+    for (int sb = 0; sb < 32; sb++) {
+        float e = 0.0f;
+        for (int k = 0; k < 18; k++) e += fabsf(xr[sb * 18 + k]);
+        /* -55 dB .. -5 dB of subband magnitude mapped onto the bar height */
+        float norm = (20.0f * log10f(e + 1e-6f) + 55.0f) / 50.0f;
+        if (norm < 0.0f) norm = 0.0f;
+        if (norm > 1.0f) norm = 1.0f;
+        dec->subband_energy[sb] = dec->subband_energy[sb] * 0.65f + norm * 0.35f;
+    }
+}
+
 /* Decodes one frame into dec->pcm_out. Returns 0 (and outputs silence) when the bit
  * reservoir does not yet hold the bytes this frame references, e.g. right after a seek. */
 static int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr) {
@@ -1036,6 +1116,7 @@ static int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const M
     BitReader br = { work_buf, 0, total_bytes * 8 };
     for (int gr = 0; gr < 2; gr++) {
         float xr[2][576];
+        memset(xr, 0, sizeof(xr));
         for (int ch = 0; ch < hdr->channels; ch++) {
             const GranuleInfo *g = &si.gr[gr][ch];
             int end_bit = br.bit_pos + g->part2_3_length;
@@ -1051,15 +1132,7 @@ static int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const M
             reorder_short(&si.gr[gr][ch], sfb_s, xr[ch]);
             antialias(&si.gr[gr][ch], xr[ch]);
         }
-        for (int sb = 0; sb < 32; sb++) {
-            float e = 0.0f;
-            for (int k = 0; k < 18; k++) e += fabsf(xr[0][sb * 18 + k]);
-            /* -55 dB .. -5 dB of subband magnitude mapped onto the bar height */
-            float norm = (20.0f * log10f(e + 1e-6f) + 55.0f) / 50.0f;
-            if (norm < 0.0f) norm = 0.0f;
-            if (norm > 1.0f) norm = 1.0f;
-            dec->subband_energy[sb] = dec->subband_energy[sb] * 0.65f + norm * 0.35f;
-        }
+        subband_meter(dec, xr[0]);
         for (int ch = 0; ch < hdr->channels; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &si.gr[gr][ch], xr[ch], sb_samples);
@@ -1105,6 +1178,1899 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
             polyphase_synthesis(dec, ch, 2, sb_samples, &dec->pcm_out[gr * 576 * 2]);
         }
     }
+}
+
+/* ============================================================================
+ * HYBRID ANALYSIS FILTERBANK: THE ENCODER'S STAGES 4 - 5, RUN FORWARD
+ * ============================================================================ */
+
+/* Polyphase analysis followed by a windowed MDCT in each subband: the inverse of
+ * the decoder's synthesis + IMDCT, so the 576 lines it makes decode back to the
+ * input. It also gives WAV / AIFF / FLAC tracks the same spectrum as MP3s. */
+typedef struct {
+    float fifo[512];     /* filterbank input history, newest sample first */
+    float prev[32][18];  /* last granule's subband samples: the MDCT's first half */
+} Analysis;
+
+/* One granule of one channel: 576 samples (stride apart, range -1..1) -> xr[576] */
+static void analysis_granule(Analysis *a, const float *pcm, int stride, float xr[576]) {
+    float sb[18][32];
+    for (int s = 0; s < 18; s++) {
+        memmove(a->fifo + 32, a->fifo, sizeof(float) * 480);
+        for (int i = 0; i < 32; i++) a->fifo[31 - i] = pcm[(s * 32 + i) * stride];
+        float y[64];
+        for (int i = 0; i < 64; i++) {
+            float sum = 0.0f;
+            for (int j = 0; j < 512; j += 64) sum += g_ana_win[i + j] * a->fifo[i + j];
+            y[i] = sum;
+        }
+        for (int k = 0; k < 32; k++) {
+            float sum = 0.0f;
+            for (int i = 0; i < 64; i++) sum += g_ana_cos[k][i] * y[i];
+            sb[s][k] = sum;
+        }
+    }
+    for (int k = 0; k < 32; k++) {
+        /* The decoder negates odd samples of odd subbands after its IMDCT; undo that first */
+        float z[36];
+        for (int n = 0; n < 18; n++) {
+            z[n] = a->prev[k][n];
+            z[n + 18] = ((k & 1) && (n & 1)) ? -sb[n][k] : sb[n][k];
+            a->prev[k][n] = z[n + 18];
+        }
+        for (int m = 0; m < 18; m++) {
+            float sum = 0.0f;
+            for (int n = 0; n < 36; n++) sum += g_mdct_cos[m][n] * z[n];
+            xr[k * 18 + m] = sum;
+        }
+    }
+}
+
+/* ============================================================================
+ * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
+ * ============================================================================ */
+
+enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT };
+static const char *const FMT_NAME[FMT_COUNT] = { "MP3", "WAV", "AIFF", "FLAC" };
+static const char *const FMT_EXT[FMT_COUNT]  = { ".mp3", ".wav", ".aiff", ".flac" };
+
+static uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static uint32_t le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
+static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t be24(const uint8_t *p) { return (uint32_t)p[0] << 16 | be16(p + 1); }
+static uint32_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
+
+/* One FLAC frame in the seek index */
+typedef struct { size_t offset; uint64_t first; } FlacSeek;
+
+/* A loaded file of any format. Readers hand out 1152-sample blocks (an MP3
+ * frame's worth) of 24-bit samples in int32, at most two channels. */
+typedef struct {
+    int format;                  /* FMT_* */
+    char path[1024];
+    char title[168];             /* "ARTIST - TITLE" for the header */
+    char artist[64], song[100];  /* tags, carried over by the converter */
+    char kind[24];               /* header chip, e.g. "FLAC 16-BIT" */
+    uint8_t *buf;                /* the whole file, plus 16 zero bytes */
+    size_t size;
+    int sample_rate, channels, bits, kbps;
+    long total_samples;          /* per channel */
+    int total_frames;            /* 1152-sample blocks (MP3: frames) */
+    /* MP3: frame index */
+    size_t *offsets;
+    Mp3FrameHeader first_hdr;
+    /* WAV / AIFF: interleaved samples inside buf */
+    size_t data_off;
+    int file_channels, sample_bytes, big_endian, is_float, unsigned8;
+    /* FLAC: frame index and the most recently decoded frame */
+    int flac_bits, flac_frames, cached_frame, cached_len;
+    FlacSeek *seek;
+    int32_t *work;               /* every channel of one frame */
+    int32_t *cache;              /* that frame, interleaved, 24-bit */
+} Track;
+
+static int wav_open(Track *t) {
+    const uint8_t *b = t->buf;
+    if (t->size < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return 0;
+    int tag = 0;
+    size_t pos = 12, data_len = 0;
+    while (pos + 8 <= t->size) {
+        const uint8_t *c = b + pos;
+        size_t body = pos + 8, len = le32(c + 4);
+        if (len > t->size - body) len = t->size - body; /* streamed WAVs leave the size open */
+        if (!memcmp(c, "fmt ", 4) && len >= 16) {
+            tag = (int)le16(c + 8);
+            t->file_channels = (int)le16(c + 10);
+            t->sample_rate = (int)le32(c + 12);
+            t->bits = (int)le16(c + 22);
+            if (tag == 0xFFFE && len >= 40) tag = (int)le16(c + 32); /* WAVE_FORMAT_EXTENSIBLE sub-format */
+        } else if (!memcmp(c, "data", 4)) {
+            t->data_off = body;
+            data_len = len;
+        } else if (!memcmp(c, "LIST", 4) && len >= 4 && !memcmp(c + 8, "INFO", 4)) {
+            for (size_t p = body + 4; p + 8 <= body + len; ) {
+                size_t sl = le32(b + p + 4);
+                if (sl > body + len - p - 8) break;
+                if (!memcmp(b + p, "INAM", 4)) text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
+                if (!memcmp(b + p, "IART", 4)) text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                p += 8 + sl + (sl & 1);
+            }
+        }
+        pos = body + len + (len & 1);
+    }
+    int pcm_ok = (tag == 1 && (t->bits == 8 || t->bits == 16 || t->bits == 24 || t->bits == 32)) ||
+                 (tag == 3 && (t->bits == 32 || t->bits == 64));
+    if (!t->data_off || !pcm_ok || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    t->format = FMT_WAV;
+    t->is_float = (tag == 3);
+    t->unsigned8 = (t->bits == 8);
+    t->sample_bytes = t->bits / 8;
+    t->total_samples = (long)(data_len / ((size_t)t->sample_bytes * t->file_channels));
+    return 1;
+}
+
+/* 80-bit IEEE extended float, the sample rate field of AIFF */
+static double read_ext80(const uint8_t *p) {
+    int e = ((p[0] & 0x7F) << 8) | p[1];
+    uint64_t m = ((uint64_t)be32(p + 2) << 32) | be32(p + 6);
+    double v = ldexp((double)m, e - 16383 - 63);
+    return (p[0] & 0x80) ? -v : v;
+}
+
+static int aiff_open(Track *t) {
+    const uint8_t *b = t->buf;
+    if (t->size < 12 || memcmp(b, "FORM", 4) || (memcmp(b + 8, "AIFF", 4) && memcmp(b + 8, "AIFC", 4))) return 0;
+    int aifc = !memcmp(b + 8, "AIFC", 4), have_comm = 0;
+    char comp[4] = { 'N', 'O', 'N', 'E' };
+    long frames = 0;
+    size_t pos = 12, data_len = 0;
+    while (pos + 8 <= t->size) {
+        const uint8_t *c = b + pos;
+        size_t body = pos + 8, len = be32(c + 4);
+        if (len > t->size - body) len = t->size - body;
+        if (!memcmp(c, "COMM", 4) && len >= 18) {
+            t->file_channels = (int)be16(c + 8);
+            frames = (long)be32(c + 10);
+            t->bits = (int)be16(c + 14);
+            t->sample_rate = (int)lround(read_ext80(c + 16));
+            if (aifc && len >= 22) memcpy(comp, c + 26, 4);
+            have_comm = 1;
+        } else if (!memcmp(c, "SSND", 4) && len >= 8) {
+            size_t skip = 8 + be32(c + 8);
+            t->data_off = body + (skip < len ? skip : len);
+            data_len = len - (t->data_off - body);
+        } else if (!memcmp(c, "NAME", 4)) {
+            text_utf8(c + 8, len, t->song, sizeof(t->song));
+        } else if (!memcmp(c, "AUTH", 4)) {
+            text_utf8(c + 8, len, t->artist, sizeof(t->artist));
+        }
+        pos = body + len + (len & 1);
+    }
+    if (!have_comm || !t->data_off || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    if (!memcmp(comp, "NONE", 4) || !memcmp(comp, "twos", 4)) t->big_endian = 1;
+    else if (!memcmp(comp, "fl32", 4) || !memcmp(comp, "FL32", 4)) { t->big_endian = 1; t->is_float = 1; t->bits = 32; }
+    else if (memcmp(comp, "sowt", 4)) return 0; /* sowt is little-endian PCM; others are compressed */
+    if (t->bits < 1 || t->bits > 32) return 0;
+    t->format = FMT_AIFF;
+    t->sample_bytes = (t->bits + 7) / 8; /* samples are left-justified in whole bytes */
+    t->total_samples = (long)(data_len / ((size_t)t->sample_bytes * t->file_channels));
+    if (frames < t->total_samples) t->total_samples = frames;
+    return 1;
+}
+
+/* One stored WAV / AIFF sample as a 24-bit value */
+static int32_t pcm_fetch(const Track *t, const uint8_t *p) {
+    int n = t->sample_bytes;
+    if (t->is_float) {
+        double v;
+        if (n == 4) {
+            uint32_t u = t->big_endian ? be32(p) : le32(p);
+            float f;
+            memcpy(&f, &u, 4);
+            v = f;
+        } else {
+            uint64_t u = 0;
+            for (int k = 0; k < 8; k++) u = (u << 8) | p[t->big_endian ? k : 7 - k];
+            memcpy(&v, &u, 8);
+        }
+        v *= 8388608.0;
+        return (int32_t)(v > 8388607.0 ? 8388607.0 : v < -8388608.0 ? -8388608.0 : v);
+    }
+    /* Assemble the sample left-justified in 32 bits, most significant byte first */
+    uint32_t u = 0;
+    for (int k = 0; k < n; k++) u |= (uint32_t)p[t->big_endian ? k : n - 1 - k] << (24 - 8 * k);
+    if (t->unsigned8) u ^= 0x80000000u;
+    return (int32_t)u >> 8;
+}
+
+/* ---- FLAC: a bit reader over the whole file, MSB first ---- */
+typedef struct { const uint8_t *buf; size_t len, pos; } FlacBits; /* pos in bits */
+
+static uint64_t fl_peek(const FlacBits *b) {
+    size_t i = b->pos >> 3;
+    uint64_t v = 0;
+    for (int k = 0; k < 8; k++) v = (v << 8) | (i + k < b->len ? b->buf[i + k] : 0);
+    return v << (b->pos & 7); /* at least 57 valid bits */
+}
+
+static uint32_t fl_bits(FlacBits *b, int n) {
+    if (n == 0) return 0;
+    uint32_t v = (uint32_t)(fl_peek(b) >> (64 - n));
+    b->pos += (size_t)n;
+    return v;
+}
+
+static int32_t fl_sbits(FlacBits *b, int n) {
+    if (n == 0) return 0;
+    int64_t v = (int64_t)fl_peek(b) >> (64 - n);
+    b->pos += (size_t)n;
+    return (int32_t)v;
+}
+
+/* Count zero bits up to and including the next one */
+static uint32_t fl_unary(FlacBits *b) {
+    uint32_t zeros = 0;
+    for (;;) {
+        uint64_t v = fl_peek(b);
+        if (v >> 7) {
+            int z = __builtin_clzll(v);
+            b->pos += (size_t)z + 1;
+            return zeros + (uint32_t)z;
+        }
+        b->pos += 57;
+        zeros += 57;
+        if (b->pos > b->len * 8) return zeros;
+    }
+}
+
+typedef struct { int block, rate, assign, channels, bits, hdr_len, variable; uint64_t number; } FlacFrame;
+
+/* Parse and CRC-check a frame header at p */
+static int flac_header(const uint8_t *p, const Track *t, FlacFrame *f) {
+    static const int BLOCK[16] = { 0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
+    static const int RATE[12] = { 0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 };
+    static const int SIZE[8] = { 0, 8, 12, 0, 16, 20, 24, 32 };
+    if (p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
+    int bs = p[2] >> 4, sr = p[2] & 15, ch = p[3] >> 4, ss = (p[3] >> 1) & 7;
+    if (bs == 0 || sr == 15 || ch > 10 || ss == 3 || (p[3] & 1)) return 0;
+    /* Frame or sample number, UTF-8 style: the lead byte's 1 bits count the bytes */
+    int extra = 0;
+    uint64_t v = p[4];
+    if (v >= 0x80) {
+        while (extra < 7 && (v & (0x40u >> extra))) extra++;
+        if (extra == 0 || extra == 7) return 0;
+        v &= 0x3Fu >> extra;
+    }
+    for (int k = 0; k < extra; k++) {
+        if ((p[5 + k] & 0xC0) != 0x80) return 0;
+        v = (v << 6) | (p[5 + k] & 0x3F);
+    }
+    int i = 5 + extra;
+    f->variable = p[1] & 1;
+    f->number = v;
+    if (bs == 6)      f->block = p[i++] + 1;
+    else if (bs == 7) { f->block = (int)be16(p + i) + 1; i += 2; }
+    else              f->block = BLOCK[bs];
+    if (sr == 0)       f->rate = t->sample_rate;
+    else if (sr < 12)  f->rate = RATE[sr];
+    else if (sr == 12) f->rate = p[i++] * 1000;
+    else { f->rate = (int)be16(p + i) * (sr == 14 ? 10 : 1); i += 2; }
+    f->bits = ss ? SIZE[ss] : t->flac_bits;
+    f->assign = ch;
+    f->channels = (ch < 8) ? ch + 1 : 2;
+    uint8_t crc = 0;
+    for (int k = 0; k < i; k++) crc = g_crc8[crc ^ p[k]];
+    if (crc != p[i]) return 0;
+    f->hdr_len = i + 1;
+    return 1;
+}
+
+/* Damaged streams can push predictions past 32 bits: wrap like two's complement
+ * hardware instead of overflowing a signed int, which C leaves undefined */
+static int32_t wrap32(int64_t v) {
+    return (int32_t)(uint32_t)(uint64_t)v;
+}
+
+/* Rice-coded residual into out[order..n), partition by partition */
+static int flac_residual(FlacBits *b, int order, int n, int32_t *out) {
+    int method = (int)fl_bits(b, 2);
+    if (method > 1) return 0;
+    int pbits = method ? 5 : 4, escape = method ? 31 : 15;
+    int porder = (int)fl_bits(b, 4), parts = 1 << porder, psize = n >> porder;
+    if (psize < order || (porder && (n & (parts - 1)))) return 0;
+    int i = order;
+    for (int p = 0; p < parts; p++) {
+        int k = (int)fl_bits(b, pbits), end = (p + 1) * psize;
+        if (k == escape) {
+            int raw = (int)fl_bits(b, 5);
+            for (; i < end; i++) out[i] = fl_sbits(b, raw);
+        } else {
+            for (; i < end; i++) {
+                uint32_t q = fl_unary(b); /* two statements: the reads must happen in this order */
+                uint32_t u = (q << k) | fl_bits(b, k);
+                out[i] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1);
+            }
+        }
+    }
+    return 1;
+}
+
+static int flac_subframe(FlacBits *b, int bps, int n, int32_t *out) {
+    if (fl_bits(b, 1)) return 0;
+    int type = (int)fl_bits(b, 6), wasted = 0;
+    if (fl_bits(b, 1)) wasted = (int)fl_unary(b) + 1;
+    bps -= wasted;
+    if (bps < 1 || bps > 32) return 0;
+    if (type == 0) {
+        int32_t v = fl_sbits(b, bps);
+        for (int i = 0; i < n; i++) out[i] = v;
+    } else if (type == 1) {
+        for (int i = 0; i < n; i++) out[i] = fl_sbits(b, bps);
+    } else if (type >= 8 && type <= 12) {
+        /* Fixed polynomial predictors; the residual is restored in place */
+        int order = type - 8;
+        if (order > n) return 0;
+        for (int i = 0; i < order; i++) out[i] = fl_sbits(b, bps);
+        if (!flac_residual(b, order, n, out)) return 0;
+        for (int i = order; i < n; i++) {
+            switch (order) {
+            case 1: out[i] = wrap32((int64_t)out[i] + out[i - 1]); break;
+            case 2: out[i] = wrap32((int64_t)out[i] + 2LL * out[i - 1] - out[i - 2]); break;
+            case 3: out[i] = wrap32((int64_t)out[i] + 3LL * out[i - 1] - 3LL * out[i - 2] + out[i - 3]); break;
+            case 4: out[i] = wrap32((int64_t)out[i] + 4LL * out[i - 1] - 6LL * out[i - 2] + 4LL * out[i - 3] - out[i - 4]); break;
+            }
+        }
+    } else if (type >= 32) {
+        int order = type - 31;
+        if (order > n) return 0;
+        for (int i = 0; i < order; i++) out[i] = fl_sbits(b, bps);
+        int precision = (int)fl_bits(b, 4) + 1, shift = fl_sbits(b, 5);
+        if (precision == 16 || shift < 0) return 0;
+        int32_t coef[32];
+        for (int j = 0; j < order; j++) coef[j] = fl_sbits(b, precision);
+        if (!flac_residual(b, order, n, out)) return 0;
+        for (int i = order; i < n; i++) {
+            int64_t sum = 0;
+            for (int j = 0; j < order; j++) sum += (int64_t)coef[j] * out[i - 1 - j];
+            out[i] = wrap32(out[i] + (sum >> shift));
+        }
+    } else {
+        return 0;
+    }
+    if (wasted)
+        for (int i = 0; i < n; i++) out[i] = (int32_t)((uint32_t)out[i] << wasted);
+    return 1;
+}
+
+/* Decode index entry fi into t->cache */
+static int flac_decode(Track *t, int fi) {
+    if (t->cached_frame == fi) return 1;
+    FlacFrame f;
+    size_t off = t->seek[fi].offset;
+    if (!flac_header(t->buf + off, t, &f) || f.channels != t->file_channels || f.bits > 24) return 0;
+    int n = f.block;
+    FlacBits b = { t->buf, t->size, (off + (size_t)f.hdr_len) * 8 };
+    for (int c = 0; c < f.channels; c++) {
+        /* The side channel of a stereo pair needs one more bit */
+        int side = (f.assign == 8 && c == 1) || (f.assign == 9 && c == 0) || (f.assign == 10 && c == 1);
+        if (!flac_subframe(&b, f.bits + side, n, t->work + (size_t)c * n)) return 0;
+    }
+    int32_t *l = t->work, *r = t->work + n;
+    for (int i = 0; f.assign >= 8 && i < n; i++) {
+        if (f.assign == 8)      r[i] = wrap32((int64_t)l[i] - r[i]);
+        else if (f.assign == 9) l[i] = wrap32((int64_t)l[i] + r[i]);
+        else {
+            int64_t mid = (int64_t)l[i] * 2 + (r[i] & 1), side = r[i];
+            l[i] = wrap32((mid + side) >> 1);
+            r[i] = wrap32((mid - side) >> 1);
+        }
+    }
+    /* Scale to 24 bits; a damaged frame can decode out of range, so clamp first */
+    int32_t scale = 1 << (24 - f.bits), hi = (1 << (f.bits - 1)) - 1;
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < t->channels; c++) {
+            int32_t v = t->work[(size_t)c * n + i];
+            t->cache[i * t->channels + c] = (v > hi ? hi : v < -hi - 1 ? -hi - 1 : v) * scale;
+        }
+    t->cached_frame = fi;
+    t->cached_len = n;
+    return 1;
+}
+
+static void flac_comments(Track *t, const uint8_t *d, size_t len) {
+    if (len < 8) return;
+    size_t p = 4 + le32(d);
+    if (p + 4 > len) return;
+    uint32_t count = le32(d + p);
+    p += 4;
+    for (uint32_t k = 0; k < count && p + 4 <= len; k++) {
+        size_t cl = le32(d + p);
+        p += 4;
+        if (cl > len - p) break;
+        const char *c = (const char *)d + p;
+        if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  text_utf8(d + p + 6, cl - 6, t->song, sizeof(t->song));
+        if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) text_utf8(d + p + 7, cl - 7, t->artist, sizeof(t->artist));
+        p += cl;
+    }
+}
+
+static int flac_open(Track *t) {
+    const uint8_t *b = t->buf;
+    size_t pos = 0;
+    if (t->size > 10 && !memcmp(b, "ID3", 3)) pos = 10 + id3_size(b + 6, 1) + ((b[5] & 0x10) ? 10 : 0);
+    if (pos + 8 > t->size || memcmp(b + pos, "fLaC", 4)) return 0;
+    pos += 4;
+    int have_info = 0, last = 0, max_block = 0;
+    while (!last && pos + 4 <= t->size) {
+        const uint8_t *m = b + pos;
+        size_t len = be24(m + 1);
+        last = m[0] >> 7;
+        if (len > t->size - pos - 4) return 0;
+        if ((m[0] & 0x7F) == 0 && len >= 34) {
+            const uint8_t *d = m + 4;
+            max_block = (int)be16(d + 2);
+            t->sample_rate = (int)(be24(d + 10) >> 4);
+            t->file_channels = ((d[12] >> 1) & 7) + 1;
+            t->flac_bits = (((d[12] & 1) << 4) | (d[13] >> 4)) + 1;
+            have_info = 1;
+        } else if ((m[0] & 0x7F) == 4) {
+            flac_comments(t, m + 4, len);
+        }
+        pos += 4 + len;
+    }
+    if (!have_info || t->flac_bits < 4 || t->flac_bits > 24 || t->sample_rate < 1000) return 0;
+
+    /* Seek index: scan for frame headers whose number continues the stream, so a
+     * sync pattern inside compressed data cannot pass for a frame. After 1 MB with
+     * no match (a damaged stream) the next header that checks out is accepted. */
+    size_t cap = 1024, last_hit = pos;
+    uint64_t expect = 0;
+    t->seek = (FlacSeek *)malloc(cap * sizeof(FlacSeek));
+    if (!t->seek) return 0;
+    while (pos + 6 <= t->size) {
+        const uint8_t *p = memchr(b + pos, 0xFF, t->size - pos);
+        if (!p) break;
+        pos = (size_t)(p - b);
+        FlacFrame f;
+        if (!flac_header(p, t, &f) || f.channels != t->file_channels) { pos++; continue; }
+        uint64_t first = f.variable ? f.number : f.number * (uint64_t)max_block;
+        if (first != expect && pos - last_hit < (1u << 20)) { pos++; continue; }
+        if ((size_t)t->flac_frames == cap) {
+            FlacSeek *grown = (FlacSeek *)realloc(t->seek, (cap *= 2) * sizeof(FlacSeek));
+            if (!grown) return 0;
+            t->seek = grown;
+        }
+        t->seek[t->flac_frames].offset = pos;
+        t->seek[t->flac_frames++].first = first;
+        if (f.block > max_block) max_block = f.block;
+        expect = first + (uint64_t)f.block;
+        last_hit = pos;
+        pos += (size_t)f.hdr_len;
+    }
+    if (t->flac_frames == 0) return 0;
+    t->format = FMT_FLAC;
+    t->bits = t->flac_bits;
+    t->total_samples = (long)expect;
+    t->cached_frame = -1;
+    t->work = (int32_t *)malloc(sizeof(int32_t) * 65536 * (size_t)t->file_channels);
+    t->cache = (int32_t *)malloc(sizeof(int32_t) * 65536 * 2);
+    return t->work && t->cache;
+}
+
+static int flac_block(Track *t, long first, int n, int32_t *out) {
+    int got = 0, ch = t->channels;
+    while (got < n) {
+        uint64_t s = (uint64_t)(first + got);
+        int lo = 0, hi = t->flac_frames - 1; /* last frame starting at or before s */
+        if (t->cached_frame >= 0 && t->seek[t->cached_frame].first <= s) lo = t->cached_frame;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (t->seek[mid].first <= s) lo = mid; else hi = mid - 1;
+        }
+        if (!flac_decode(t, lo)) break;
+        long off = (long)(s - t->seek[lo].first);
+        if (off >= t->cached_len) break;
+        int take = t->cached_len - (int)off;
+        if (take > n - got) take = n - got;
+        memcpy(out + (size_t)got * ch, t->cache + (size_t)off * ch, sizeof(int32_t) * (size_t)take * ch);
+        got += take;
+    }
+    memset(out + (size_t)got * ch, 0, sizeof(int32_t) * (size_t)(n - got) * ch);
+    return got;
+}
+
+/* Block idx of a WAV / AIFF / FLAC track; returns the samples per channel in it */
+static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
+    long first = (long)idx * 1152;
+    long left = t->total_samples - first;
+    if (left <= 0) return 0;
+    int n = (left > 1152) ? 1152 : (int)left;
+    if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
+    size_t stride = (size_t)t->sample_bytes * t->file_channels;
+    const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
+    for (int i = 0; i < n; i++, p += stride)
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = pcm_fetch(t, p + (size_t)c * t->sample_bytes);
+    return n;
+}
+
+/* A Xing/Info/VBRI frame carries encoder metadata, not audio */
+static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr) {
+    if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
+    /* Encoders disagree on whether the tag sits after the CRC word, so try both */
+    for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
+        const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
+        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) return 1;
+    }
+    return !memcmp(frame + 36, "VBRI", 4);
+}
+
+/* Index all MPEG-1 Layer III frames */
+static int mp3_open(Track *t) {
+    const uint8_t *buf = t->buf;
+    size_t file_size = t->size;
+    if (file_size < 128) return 0;
+    size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song));
+    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
+    if (!offs) return 0;
+    int count = 0, in_sync = 0;
+    Mp3FrameHeader first = { 0 };
+    while (offset + 4 <= file_size) {
+        Mp3FrameHeader hdr, next;
+        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size) {
+            offset++;
+            in_sync = 0;
+            continue;
+        }
+        /* While searching for sync, demand that the following frame lines up too */
+        size_t next_off = offset + (size_t)hdr.frame_size;
+        if (!in_sync && next_off + 4 <= file_size &&
+            (!parse_frame_header(&buf[next_off], &next) || next.sample_rate != hdr.sample_rate)) {
+            offset++;
+            continue;
+        }
+        in_sync = 1;
+        if (count == 0 && is_info_frame(&buf[offset], &hdr)) {
+            offset = next_off;
+            continue;
+        }
+        if (count == 0) first = hdr;
+        offs[count++] = offset;
+        offset = next_off;
+    }
+    if (count == 0) { free(offs); return 0; }
+    t->format = FMT_MP3;
+    t->offsets = offs;
+    t->total_frames = count;
+    t->first_hdr = first;
+    t->sample_rate = first.sample_rate;
+    t->file_channels = first.channels;
+    t->bits = 16;
+    t->kbps = first.bitrate / 1000;
+    t->total_samples = (long)count * 1152;
+    return 1;
+}
+
+static void track_free(Track *t) {
+    free(t->buf);
+    free(t->offsets);
+    free(t->seek);
+    free(t->work);
+    free(t->cache);
+    memset(t, 0, sizeof(*t));
+}
+
+/* Load any supported file; out is replaced only on success */
+static int load_track(const char *path, Track *out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 16) { fclose(f); return 0; }
+    Track t;
+    memset(&t, 0, sizeof(t));
+    t.size = (size_t)fsize;
+    t.buf = (uint8_t *)malloc(t.size + 16);
+    if (!t.buf || fread(t.buf, 1, t.size, f) != t.size) { fclose(f); free(t.buf); return 0; }
+    fclose(f);
+    memset(t.buf + t.size, 0, 16);
+    snprintf(t.path, sizeof(t.path), "%s", path);
+
+    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
+        track_free(&t);
+        return 0;
+    }
+    /* More than two channels: keep the front left / right pair */
+    t.channels = (t.file_channels > 1) ? 2 : 1;
+    if (t.format != FMT_MP3) {
+        t.total_frames = (int)((t.total_samples + 1151) / 1152);
+        if (t.format == FMT_FLAC) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
+        else                      t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
+        if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
+        else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
+    } else {
+        snprintf(t.kind, sizeof(t.kind), "MPEG-1 L3");
+    }
+
+    /* Header text: the tags, or the file name without its extension */
+    if (t.song[0] && t.artist[0]) snprintf(t.title, sizeof(t.title), "%s - %s", t.artist, t.song);
+    else if (t.song[0])           snprintf(t.title, sizeof(t.title), "%s", t.song);
+    else {
+        const char *name = strrchr(path, '/');
+        name = name ? name + 1 : path;
+        const char *dot = strrchr(name, '.');
+        size_t len = strlen(name);
+        if (dot && dot != name && strlen(dot) <= 5) len = (size_t)(dot - name);
+        text_utf8((const uint8_t *)name, len, t.title, sizeof(t.title));
+    }
+    track_free(out);
+    *out = t;
+    return 1;
+}
+
+static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3FrameHeader *hdr) {
+    const uint8_t *frame = &trk->buf[trk->offsets[idx]];
+    if (!parse_frame_header(frame, hdr)) return 0;
+    return decode_mp3_frame(dec, frame, hdr);
+}
+
+/* Jump to a block. MP3s pre-decode the frames before it to prime the bit reservoir. */
+static int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
+    if (target < 0) target = 0;
+    if (target >= trk->total_frames) target = trk->total_frames - 1;
+    if (trk->format != FMT_MP3) return target;
+    dec->res_len = 0;
+    for (int f = (target > 2) ? target - 2 : 0; f < target; f++) {
+        Mp3FrameHeader hdr;
+        decode_track_frame(dec, trk, f, &hdr);
+    }
+    return target;
+}
+
+/* Block idx of any track as 24-bit samples; returns the samples per channel */
+static int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) {
+    if (idx < 0 || idx >= t->total_frames) return 0;
+    if (t->format != FMT_MP3) return pcm_block(t, idx, out);
+    Mp3FrameHeader hdr;
+    decode_track_frame(dec, t, idx, &hdr);
+    for (int i = 0; i < 1152 * t->channels; i++) out[i] = dec->pcm_out[i] * 256;
+    return 1152;
+}
+
+/* Block idx for playback: 16-bit PCM in dec->pcm_out, the spectrum in
+ * dec->subband_energy, and a header describing the stream for the GUI */
+static void track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr) {
+    if (t->format == FMT_MP3) {
+        decode_track_frame(dec, t, idx, hdr);
+        return;
+    }
+    static Analysis vis;
+    static int32_t blk[1152 * 2];
+    static float mono[1152];
+    int ch = t->channels, n = pcm_block(t, idx, blk);
+    for (int i = 0; i < 1152; i++) {
+        for (int c = 0; c < ch; c++) {
+            int32_t v = (i < n) ? (blk[i * ch + c] + 128) >> 8 : 0;
+            dec->pcm_out[i * ch + c] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+        }
+        mono[i] = (i < n) ? (float)blk[i * ch] / 8388608.0f : 0.0f;
+    }
+    for (int gr = 0; gr < 2; gr++) {
+        float xr[576];
+        analysis_granule(&vis, &mono[gr * 576], 1, xr);
+        subband_meter(dec, xr);
+    }
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->valid = 1;
+    hdr->sample_rate = t->sample_rate;
+    hdr->channels = ch;
+    hdr->channel_mode = (ch == 1) ? 3 : 0;
+    hdr->bitrate = t->kbps * 1000;
+}
+
+/* ============================================================================
+ * ENCODERS: WAV, AIFF, FLAC (LOSSLESS) & MPEG-1 LAYER III (LOSSY)
+ * ============================================================================ */
+
+/* MSB-first bit writer into a growing buffer */
+typedef struct {
+    uint8_t *buf;
+    size_t len, cap;
+    uint64_t acc;
+    int nacc;
+} BitWriter;
+
+static void bw_put(BitWriter *w, uint32_t v, int n) {
+    if (n == 0) return;
+    w->acc = (w->acc << n) | (v & (uint32_t)((1ull << n) - 1));
+    w->nacc += n;
+    while (w->nacc >= 8) {
+        if (w->len == w->cap) {
+            size_t cap = w->cap ? w->cap * 2 : 4096;
+            uint8_t *grown = (uint8_t *)realloc(w->buf, cap);
+            if (!grown) { w->nacc = 0; return; }
+            w->buf = grown;
+            w->cap = cap;
+        }
+        w->nacc -= 8;
+        w->buf[w->len++] = (uint8_t)(w->acc >> w->nacc);
+    }
+}
+
+static void bw_align(BitWriter *w) {
+    if (w->nacc) bw_put(w, 0, 8 - w->nacc);
+}
+
+static void put_le16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) { put_le16(p, v); put_le16(p + 2, v >> 16); }
+static void put_be16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void put_be32(uint8_t *p, uint32_t v) { put_be16(p, v >> 16); put_be16(p + 2, v); }
+
+/* ---- MD5 (RFC 1321), the checksum FLAC keeps of the decoded audio ---- */
+typedef struct { uint32_t h[4]; uint64_t len; uint8_t buf[64]; } Md5;
+
+static void md5_block(uint32_t h[4], const uint8_t *p) {
+    static const uint32_t K[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+    };
+    static const uint8_t ROT[4][4] = { { 7, 12, 17, 22 }, { 5, 9, 14, 20 }, { 4, 11, 16, 23 }, { 6, 10, 15, 21 } };
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+    for (int i = 0; i < 64; i++) {
+        uint32_t f;
+        int g;
+        if (i < 16)      { f = (b & c) | (~b & d); g = i; }
+        else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) & 15; }
+        else if (i < 48) { f = b ^ c ^ d;          g = (3 * i + 5) & 15; }
+        else             { f = c ^ (b | ~d);       g = (7 * i) & 15; }
+        uint32_t x = a + f + K[i] + le32(p + 4 * g);
+        int r = ROT[i / 16][i & 3];
+        a = d;
+        d = c;
+        c = b;
+        b += (x << r) | (x >> (32 - r));
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+}
+
+static void md5_init(Md5 *m) {
+    m->h[0] = 0x67452301; m->h[1] = 0xefcdab89; m->h[2] = 0x98badcfe; m->h[3] = 0x10325476;
+    m->len = 0;
+}
+
+static void md5_update(Md5 *m, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        m->buf[m->len++ & 63] = p[i];
+        if ((m->len & 63) == 0) md5_block(m->h, m->buf);
+    }
+}
+
+static void md5_final(Md5 *m, uint8_t out[16]) {
+    uint64_t bits = m->len * 8;
+    uint8_t pad = 0x80, zero = 0, len[8];
+    md5_update(m, &pad, 1);
+    while ((m->len & 63) != 56) md5_update(m, &zero, 1);
+    for (int i = 0; i < 8; i++) len[i] = (uint8_t)(bits >> (8 * i));
+    md5_update(m, len, 8);
+    for (int i = 0; i < 4; i++) put_le32(out + 4 * i, m->h[i]);
+}
+
+/* ---- FLAC: linear prediction (Levinson-Durbin on the block's autocorrelation)
+ *      or fixed polynomial predictors, whichever is smaller, with partitioned Rice
+ *      residuals and the cheapest of the four stereo decorrelation modes ---- */
+#define FLAC_BLOCK 4096
+#define LPC_MAX 12
+
+typedef struct {
+    int type, order, method, porder, precision, shift; /* type: 0 constant, 1 verbatim, 8 fixed, 32 LPC */
+    int32_t qlp[LPC_MAX];
+    uint8_t k[256];
+} FlacPlan;
+
+typedef struct {
+    int channels, bits, sample_rate;
+    int32_t in[2][FLAC_BLOCK], mid[FLAC_BLOCK], side[FLAC_BLOCK], res[5][FLAC_BLOCK], lres[FLAC_BLOCK];
+    double win[FLAC_BLOCK];
+    int fill, min_frame, max_frame;
+    uint32_t frame_no;
+    long total;
+    BitWriter bw;
+    Md5 md5;
+} FlacEnc;
+
+static uint32_t zigzag(int32_t r) { return ((uint32_t)r << 1) ^ (uint32_t)(r >> 31); }
+
+/* Best Rice partitioning of res[order..n); returns its size in bits */
+static long rice_plan(const int32_t *res, int n, int order, FlacPlan *p) {
+    uint64_t sums[256];
+    int max_po = 0;
+    while (max_po < 8 && !(n & ((2 << max_po) - 1)) && (n >> (max_po + 1)) > order) max_po++;
+    int parts = 1 << max_po, psize = n >> max_po;
+    for (int pp = 0; pp < parts; pp++) {
+        uint64_t s = 0;
+        for (int i = pp ? pp * psize : order; i < (pp + 1) * psize; i++) s += zigzag(res[i]);
+        sums[pp] = s;
+    }
+    long best = -1;
+    for (int po = max_po; po >= 0; po--) {
+        int np = 1 << po, ps = n >> po, wide = 0;
+        uint8_t ks[256];
+        long bits = 6;
+        for (int pp = 0; pp < np; pp++) {
+            long cnt = ps - (pp ? 0 : order);
+            int k = 0;
+            while (k < 30 && ((uint64_t)cnt << (k + 1)) < sums[pp]) k++;
+            ks[pp] = (uint8_t)k;
+            if (k > 14) wide = 1;
+            bits += cnt * (k + 1) + (long)(sums[pp] >> k);
+        }
+        bits += np * (wide ? 5 : 4);
+        if (best < 0 || bits < best) {
+            best = bits;
+            p->porder = po;
+            p->method = wide;
+            memcpy(p->k, ks, (size_t)np);
+        }
+        for (int pp = 0; pp < np / 2; pp++) sums[pp] = sums[2 * pp] + sums[2 * pp + 1];
+    }
+    return best;
+}
+
+/* k-th order fixed predictor residual = k-th difference of the signal */
+static void fixed_residuals(FlacEnc *e, const int32_t *x, int n, int max_order) {
+    memcpy(e->res[0], x, sizeof(int32_t) * (size_t)n);
+    for (int o = 1; o <= max_order; o++)
+        for (int i = o; i < n; i++) e->res[o][i] = e->res[o - 1][i] - e->res[o - 1][i - 1];
+}
+
+/* Residual of the quantized predictor; 0 if it does not fit comfortably in 32 bits */
+static int lpc_residual(const int32_t *x, int n, const FlacPlan *p, int32_t *res) {
+    for (int i = p->order; i < n; i++) {
+        int64_t sum = 0;
+        for (int j = 0; j < p->order; j++) sum += (int64_t)p->qlp[j] * x[i - 1 - j];
+        int64_t r = x[i] - (sum >> p->shift);
+        if (r > (1 << 29) || r < -(1 << 29)) return 0;
+        res[i] = (int32_t)r;
+    }
+    return 1;
+}
+
+/* Linear predictor for x: Welch-windowed autocorrelation, Levinson-Durbin for
+ * every order up to LPC_MAX, the order whose prediction error promises the
+ * fewest bits, coefficients quantized with error feedback. Returns 0 if none. */
+static int lpc_design(FlacEnc *e, const int32_t *x, int n, int bps, FlacPlan *p) {
+    int max_order = (n > LPC_MAX * 2) ? LPC_MAX : n / 2 - 1;
+    if (max_order < 1) return 0;
+    double ac[LPC_MAX + 1], lpc[LPC_MAX], coef[LPC_MAX][LPC_MAX], err[LPC_MAX];
+    for (int i = 0; i < n; i++) {
+        double t = (i - (n - 1) / 2.0) / ((n + 1) / 2.0);
+        e->win[i] = x[i] * (1.0 - t * t);
+    }
+    for (int lag = 0; lag <= max_order; lag++) {
+        double s = 0.0;
+        for (int i = lag; i < n; i++) s += e->win[i] * e->win[i - lag];
+        ac[lag] = s;
+    }
+    if (ac[0] <= 0.0) return 0;
+    double error = ac[0];
+    for (int i = 0; i < max_order; i++) {
+        double r = -ac[i + 1];
+        for (int j = 0; j < i; j++) r -= lpc[j] * ac[i - j];
+        r /= error;
+        lpc[i] = r;
+        int j = 0;
+        for (; j < (i >> 1); j++) {
+            double tmp = lpc[j];
+            lpc[j] += r * lpc[i - 1 - j];
+            lpc[i - 1 - j] += r * tmp;
+        }
+        if (i & 1) lpc[j] += lpc[j] * r;
+        error *= 1.0 - r * r;
+        if (error < 1e-12) error = 1e-12;
+        for (j = 0; j <= i; j++) coef[i][j] = -lpc[j];
+        err[i] = error;
+    }
+    /* Expected residual bits per sample from each order's prediction error */
+    int precision = (bps > 16) ? 14 : 12, order = 1;
+    double best = -1.0;
+    for (int o = 1; o <= max_order; o++) {
+        double bits = 0.5 * log2(err[o - 1] * 0.5 / n);
+        double total = (bits > 0.0 ? bits : 0.0) * (n - o) + (double)o * (precision + bps);
+        if (best < 0.0 || total < best) { best = total; order = o; }
+    }
+    double cmax = 0.0;
+    for (int j = 0; j < order; j++) if (fabs(coef[order - 1][j]) > cmax) cmax = fabs(coef[order - 1][j]);
+    if (cmax <= 0.0) return 0;
+    int log2cmax;
+    frexp(cmax, &log2cmax);
+    int shift = precision - 1 - log2cmax; /* cmax < 2^log2cmax; the largest lands in 2^(precision - 2) .. qmax */
+    if (shift > 15) shift = 15;
+    if (shift < 0) return 0;
+    int32_t qmax = (1 << (precision - 1)) - 1;
+    double carry = 0.0;
+    for (int j = 0; j < order; j++) {
+        carry += coef[order - 1][j] * (1 << shift);
+        long q = lround(carry);
+        if (q > qmax) q = qmax;
+        if (q < -qmax - 1) q = -qmax - 1;
+        carry -= (double)q;
+        p->qlp[j] = (int32_t)q;
+    }
+    p->order = order;
+    p->precision = precision;
+    p->shift = shift;
+    return 1;
+}
+
+static long flac_plan(FlacEnc *e, const int32_t *x, int n, int bps, FlacPlan *p) {
+    int same = 1;
+    for (int i = 1; i < n && same; i++) same = (x[i] == x[0]);
+    if (same) { p->type = 0; return 8 + bps; }
+    long best = 8 + (long)n * bps;
+    p->type = 1;
+    int max_order = (n > 4) ? 4 : n - 1;
+    fixed_residuals(e, x, n, max_order);
+    for (int o = 0; o <= max_order; o++) {
+        FlacPlan q;
+        long bits = 8 + (long)o * bps + rice_plan(e->res[o], n, o, &q);
+        if (bits < best) {
+            best = bits;
+            *p = q;
+            p->type = 8;
+            p->order = o;
+        }
+    }
+    FlacPlan q;
+    if (lpc_design(e, x, n, bps, &q) && lpc_residual(x, n, &q, e->lres)) {
+        long bits = 8 + (long)q.order * (bps + q.precision) + 9 + rice_plan(e->lres, n, q.order, &q);
+        if (bits < best) {
+            best = bits;
+            *p = q;
+            p->type = 32;
+        }
+    }
+    return best;
+}
+
+static void flac_write_sub(FlacEnc *e, const int32_t *x, int n, int bps, const FlacPlan *p) {
+    BitWriter *w = &e->bw;
+    int type = (p->type == 8) ? 8 + p->order : (p->type == 32) ? 31 + p->order : p->type;
+    bw_put(w, (uint32_t)type << 1, 8); /* pad bit, type, no wasted bits */
+    if (p->type == 0) { bw_put(w, (uint32_t)x[0], bps); return; }
+    if (p->type == 1) {
+        for (int i = 0; i < n; i++) bw_put(w, (uint32_t)x[i], bps);
+        return;
+    }
+    for (int i = 0; i < p->order; i++) bw_put(w, (uint32_t)x[i], bps);
+    const int32_t *r;
+    if (p->type == 32) {
+        bw_put(w, (uint32_t)p->precision - 1, 4);
+        bw_put(w, (uint32_t)p->shift, 5);
+        for (int j = 0; j < p->order; j++) bw_put(w, (uint32_t)p->qlp[j], p->precision);
+        lpc_residual(x, n, p, e->lres);
+        r = e->lres;
+    } else {
+        fixed_residuals(e, x, n, p->order);
+        r = e->res[p->order];
+    }
+    bw_put(w, (uint32_t)p->method, 2);
+    bw_put(w, (uint32_t)p->porder, 4);
+    int np = 1 << p->porder, ps = n >> p->porder, i = p->order;
+    for (int pp = 0; pp < np; pp++) {
+        int k = p->k[pp];
+        bw_put(w, (uint32_t)k, p->method ? 5 : 4);
+        for (; i < (pp + 1) * ps; i++) {
+            uint32_t u = zigzag(r[i]), q = u >> k;
+            for (; q >= 32; q -= 32) bw_put(w, 0, 32);
+            bw_put(w, 1, (int)q + 1);
+            bw_put(w, u, k);
+        }
+    }
+}
+
+static int flac_rate_code(int rate) {
+    static const int RATE[12] = { 0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 };
+    for (int i = 1; i < 12; i++) if (RATE[i] == rate) return i;
+    return 0; /* "see STREAMINFO" */
+}
+
+static void flac_frame(FlacEnc *e, FILE *f) {
+    int n = e->fill;
+    if (n == 0) return;
+    BitWriter *w = &e->bw;
+    w->len = 0;
+    w->nacc = 0;
+    int assign = 0;
+    const int32_t *chan[2] = { e->in[0], e->in[1] };
+    int bps[2] = { e->bits, e->bits };
+    FlacPlan plan[2];
+    if (e->channels == 1) {
+        flac_plan(e, e->in[0], n, e->bits, &plan[0]);
+    } else {
+        for (int i = 0; i < n; i++) {
+            e->side[i] = e->in[0][i] - e->in[1][i];
+            e->mid[i] = (e->in[0][i] + e->in[1][i]) >> 1;
+        }
+        FlacPlan pl, pr, ps, pm;
+        long cl = flac_plan(e, e->in[0], n, e->bits, &pl), cr = flac_plan(e, e->in[1], n, e->bits, &pr);
+        long cs = flac_plan(e, e->side, n, e->bits + 1, &ps), cm = flac_plan(e, e->mid, n, e->bits, &pm);
+        long cost[4] = { cl + cr, cl + cs, cs + cr, cm + cs };
+        int best = 0;
+        for (int k = 1; k < 4; k++) if (cost[k] < cost[best]) best = k;
+        static const int ASSIGN[4] = { 1, 8, 9, 10 };
+        assign = ASSIGN[best];
+        if (best == 0) { plan[0] = pl; plan[1] = pr; }
+        if (best == 1) { plan[0] = pl; plan[1] = ps; chan[1] = e->side; bps[1]++; }
+        if (best == 2) { plan[0] = ps; plan[1] = pr; chan[0] = e->side; bps[0]++; }
+        if (best == 3) { plan[0] = pm; plan[1] = ps; chan[0] = e->mid; chan[1] = e->side; bps[1]++; }
+    }
+    int bs_code = (n == FLAC_BLOCK) ? 12 : 7;
+    bw_put(w, 0xFFF8, 16);
+    bw_put(w, (uint32_t)(bs_code << 4 | flac_rate_code(e->sample_rate)), 8);
+    bw_put(w, (uint32_t)(assign << 4 | (e->bits == 24 ? 6 : 4) << 1), 8);
+    uint32_t num = e->frame_no++;
+    if (num < 0x80) bw_put(w, num, 8);
+    else {
+        int bytes = (num < 0x800) ? 2 : (num < 0x10000) ? 3 : (num < 0x200000) ? 4 : (num < 0x4000000) ? 5 : 6;
+        bw_put(w, ((0xFF00u >> bytes) & 0xFF) | (num >> (6 * (bytes - 1))), 8);
+        for (int k = bytes - 2; k >= 0; k--) bw_put(w, 0x80 | ((num >> (6 * k)) & 0x3F), 8);
+    }
+    if (bs_code == 7) bw_put(w, (uint32_t)(n - 1), 16);
+    uint8_t crc8 = 0;
+    for (size_t k = 0; k < w->len; k++) crc8 = g_crc8[crc8 ^ w->buf[k]];
+    bw_put(w, crc8, 8);
+    for (int c = 0; c < e->channels; c++) flac_write_sub(e, chan[c], n, bps[c], &plan[c]);
+    bw_align(w);
+    uint16_t crc16 = 0;
+    for (size_t k = 0; k < w->len; k++) crc16 = (uint16_t)((crc16 << 8) ^ g_crc16[(crc16 >> 8) ^ w->buf[k]]);
+    bw_put(w, crc16, 16);
+    fwrite(w->buf, 1, w->len, f);
+    int size = (int)w->len;
+    if (e->min_frame == 0 || size < e->min_frame) e->min_frame = size;
+    if (size > e->max_frame) e->max_frame = size;
+    e->total += n;
+    e->fill = 0;
+}
+
+static void flac_streaminfo(const FlacEnc *e, uint8_t d[34]) {
+    BitWriter w = { 0 };
+    bw_put(&w, FLAC_BLOCK, 16);
+    bw_put(&w, FLAC_BLOCK, 16);
+    bw_put(&w, (uint32_t)e->min_frame, 24);
+    bw_put(&w, (uint32_t)e->max_frame, 24);
+    bw_put(&w, (uint32_t)e->sample_rate, 20);
+    bw_put(&w, (uint32_t)e->channels - 1, 3);
+    bw_put(&w, (uint32_t)e->bits - 1, 5);
+    bw_put(&w, (uint32_t)((uint64_t)e->total >> 32), 4);
+    bw_put(&w, (uint32_t)e->total, 32);
+    memcpy(d, w.buf, 18);
+    free(w.buf);
+    memset(d + 18, 0, 16); /* MD5, filled in when the stream is complete */
+}
+
+/* ---- MP3: the decoder's stages run backwards ----
+ * PCM goes through the analysis filterbank and MDCT, the 576 lines of every
+ * granule are quantized with one global gain per frame (no psychoacoustic model
+ * and no scalefactors, so the noise is spread evenly), and the result is Huffman
+ * coded with the ISO tables the decoder reads. Long blocks only, a lowpass that
+ * follows the bitrate, mid/side stereo when the channels are alike, and a bit
+ * reservoir that lets busy frames borrow the bytes quiet frames leave over. */
+
+typedef struct {
+    uint8_t head[4], side[32];
+    int side_len, slot;          /* slot: main data bytes this frame carries */
+} Mp3OutFrame;
+
+typedef struct {
+    int channels, sample_rate, kbps, sr_index, br_index, res_max;
+    Analysis ana[2];
+    float lowpass[576];
+    float in[2][1152];
+    int in_len, frac;
+    float target;                /* steady-quality gain the rate control steers */
+    int ix[4][576];
+    GranuleInfo gi[4];
+    BitWriter bw;
+    Mp3OutFrame *frames;
+    int n_frames, cap_frames;
+    uint8_t *md;                 /* main data stream, cut into the frames' slots on output */
+    size_t md_cap;
+    long slots_end, data_end;
+} Mp3Enc;
+
+/* Region split by the number of scalefactor bands the big values span */
+static const uint8_t SUBDIVIDE[23][2] = {
+    { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 1 }, { 1, 2 }, { 2, 2 }, { 2, 3 }, { 2, 3 },
+    { 3, 4 }, { 3, 4 }, { 3, 4 }, { 4, 5 }, { 4, 5 }, { 4, 6 }, { 5, 6 }, { 5, 6 }, { 5, 7 }, { 6, 7 }, { 6, 7 }
+};
+
+static int huff_src(int t) { return (t >= 24) ? 24 : (t >= 16) ? 16 : t; }
+
+/* Bits to code the pairs in [start, end) with big-values table t */
+static int pair_bits(const int *ix, int start, int end, int t) {
+    const HuffSource *h = &HUFF_SRC[huff_src(t)];
+    int lb = HUFF_LINBITS[t], bits = 0;
+    for (int i = start; i < end; i += 2) {
+        int x = abs(ix[i]), y = abs(ix[i + 1]);
+        if (lb) {
+            bits += (x >= 15 ? lb : 0) + (y >= 15 ? lb : 0);
+            if (x > 15) x = 15;
+            if (y > 15) y = 15;
+        }
+        bits += h->len[x * h->dim + y] + (x != 0) + (y != 0);
+    }
+    return bits;
+}
+
+/* Cheapest table for a region; -1 when a value is too big for any table */
+static int choose_table(const int *ix, int start, int end, int *bits) {
+    static const int GROUP[6][3] = { { 1, 0, 0 }, { 2, 3, 0 }, { 5, 6, 0 }, { 7, 8, 9 }, { 10, 11, 12 }, { 13, 15, 0 } };
+    static const int LIMIT[6] = { 1, 2, 3, 5, 7, 15 };
+    int max = 0, cand[3] = { 0, 0, 0 };
+    for (int i = start; i < end; i++) if (abs(ix[i]) > max) max = abs(ix[i]);
+    *bits = 0;
+    if (max == 0) return 0;
+    if (max <= 15) {
+        int g = 0;
+        while (max > LIMIT[g]) g++;
+        memcpy(cand, GROUP[g], sizeof(cand));
+    } else {
+        /* linbits tables: the smallest escape width in each family that fits */
+        for (int t = 16; t < 24 && !cand[0]; t++) if (max - 15 < (1 << HUFF_LINBITS[t])) cand[0] = t;
+        for (int t = 24; t < 32 && !cand[1]; t++) if (max - 15 < (1 << HUFF_LINBITS[t])) cand[1] = t;
+        if (!cand[0] && !cand[1]) return -1;
+    }
+    int best = -1;
+    for (int c = 0; c < 3; c++) {
+        if (!cand[c]) continue;
+        int b = pair_bits(ix, start, end, cand[c]);
+        if (best < 0 || b < *bits) { best = cand[c]; *bits = b; }
+    }
+    return best;
+}
+
+/* Where the all-zero tail of a granule starts */
+static int rzero_start(const int ix[576]) {
+    int i = 576;
+    while (i > 1 && !ix[i - 1] && !ix[i - 2]) i -= 2;
+    return i;
+}
+
+/* Fill the side info for a quantized long-block granule; returns part2_3 bits or -1 */
+static int granule_bits(const int ix[576], int sr_index, GranuleInfo *g) {
+    const int *sfb = SFB_LONG[sr_index];
+    int i = rzero_start(ix), a_bits = 0, b_bits = 0;
+    while (i > 3 && abs(ix[i - 1]) <= 1 && abs(ix[i - 2]) <= 1 && abs(ix[i - 3]) <= 1 && abs(ix[i - 4]) <= 1) {
+        int v = abs(ix[i - 4]) << 3 | abs(ix[i - 3]) << 2 | abs(ix[i - 2]) << 1 | abs(ix[i - 1]);
+        int signs = abs(ix[i - 4]) + abs(ix[i - 3]) + abs(ix[i - 2]) + abs(ix[i - 1]);
+        a_bits += HUFF32_LEN[v] + signs;
+        b_bits += HUFF33_LEN[v] + signs;
+        i -= 4;
+    }
+    memset(g, 0, sizeof(*g));
+    g->count1table_select = (b_bits < a_bits);
+    int bits = g->count1table_select ? b_bits : a_bits;
+    g->big_values = i / 2;
+    int bands = 0;
+    while (bands < 22 && sfb[bands] < i) bands++;
+    g->region0_count = SUBDIVIDE[bands][0];
+    g->region1_count = SUBDIVIDE[bands][1];
+    int r1 = sfb[g->region0_count + 1], r2 = sfb[g->region0_count + g->region1_count + 2];
+    int bounds[4] = { 0, r1 < i ? r1 : i, r2 < i ? r2 : i, i };
+    for (int r = 0; r < 3; r++) {
+        int rb;
+        g->table_select[r] = choose_table(ix, bounds[r], bounds[r + 1], &rb);
+        if (g->table_select[r] < 0) return -1;
+        bits += rb;
+    }
+    g->part2_3_length = bits;
+    return bits;
+}
+
+static void granule_write(BitWriter *w, const int ix[576], int sr_index, const GranuleInfo *g) {
+    const int *sfb = SFB_LONG[sr_index];
+    int bv = g->big_values * 2, r1 = sfb[g->region0_count + 1], r2 = sfb[g->region0_count + g->region1_count + 2];
+    for (int i = 0; i < bv; i += 2) {
+        int t = g->table_select[(i < r1) ? 0 : (i < r2) ? 1 : 2];
+        if (t == 0) continue;
+        const HuffSource *h = &HUFF_SRC[huff_src(t)];
+        int lb = HUFF_LINBITS[t], x = abs(ix[i]), y = abs(ix[i + 1]);
+        int cx = (lb && x > 15) ? 15 : x, cy = (lb && y > 15) ? 15 : y, e = cx * h->dim + cy;
+        bw_put(w, h->code[e], h->len[e]);
+        if (lb && x >= 15) bw_put(w, (uint32_t)(x - 15), lb);
+        if (x) bw_put(w, ix[i] < 0, 1);
+        if (lb && y >= 15) bw_put(w, (uint32_t)(y - 15), lb);
+        if (y) bw_put(w, ix[i + 1] < 0, 1);
+    }
+    const uint16_t *code = g->count1table_select ? HUFF33_CODE : HUFF32_CODE;
+    const uint8_t *len = g->count1table_select ? HUFF33_LEN : HUFF32_LEN;
+    for (int i = bv, end = rzero_start(ix); i < end; i += 4) {
+        int v = abs(ix[i]) << 3 | abs(ix[i + 1]) << 2 | abs(ix[i + 2]) << 1 | abs(ix[i + 3]);
+        bw_put(w, code[v], len[v]);
+        for (int j = 0; j < 4; j++) if (ix[i + j]) bw_put(w, ix[i + j] < 0, 1);
+    }
+}
+
+/* ix = nint((|xr| / step)^(3/4) - 0.0946), step = 2^((gain - 210) / 4); returns max |ix| */
+static int quantize(const float *xr34, const float *xr, int gain, int ix[576]) {
+    float istep = powf(2.0f, -0.1875f * (float)(gain - 210)), max = 0.0f;
+    for (int i = 0; i < 576; i++) {
+        float v = xr34[i] * istep;
+        if (v > 8206.5f) return 100000;
+        if (v > max) max = v;
+        int q = (int)(v + 0.4054f);
+        ix[i] = (xr[i] < 0.0f) ? -q : q;
+    }
+    return (int)(max + 0.4054f);
+}
+
+/* Bits for all granules of a frame at one gain; INT32_MAX when it cannot be coded */
+static int frame_bits(Mp3Enc *e, float xr34[4][576], float xr[4][576], int slots, int gain) {
+    int total = 0;
+    for (int s = 0; s < slots; s++) {
+        if (quantize(xr34[s], xr[s], gain, e->ix[s]) > 8206) return INT32_MAX;
+        int b = granule_bits(e->ix[s], e->sr_index, &e->gi[s]);
+        if (b < 0 || b > 4095) return INT32_MAX; /* part2_3_length is 12 bits */
+        total += b;
+    }
+    return total;
+}
+
+static void mp3enc_frame(Mp3Enc *e) {
+    int nch = e->channels, slots = 2 * nch;
+    static float xr[4][576], xr34[4][576]; /* slot = granule * channels + channel */
+    for (int gr = 0; gr < 2; gr++) {
+        for (int ch = 0; ch < nch; ch++) {
+            float *x = xr[gr * nch + ch];
+            analysis_granule(&e->ana[ch], &e->in[ch][gr * 576], 1, x);
+            for (int i = 0; i < 576; i++) x[i] *= e->lowpass[i];
+            /* The decoder's alias-reduction butterflies, inverted */
+            for (int sb = 1; sb < 32; sb++)
+                for (int i = 0; i < 8; i++) {
+                    float lo = x[18 * sb - 1 - i], hi = x[18 * sb + i];
+                    x[18 * sb - 1 - i] = lo * g_alias_cs[i] + hi * g_alias_ca[i];
+                    x[18 * sb + i]     = hi * g_alias_cs[i] - lo * g_alias_ca[i];
+                }
+        }
+    }
+    int ms = 0;
+    if (nch == 2) {
+        double em = 0.0, es = 0.0;
+        for (int gr = 0; gr < 2; gr++)
+            for (int i = 0; i < 576; i++) {
+                double l = xr[gr * 2][i], r = xr[gr * 2 + 1][i];
+                em += (l + r) * (l + r);
+                es += (l - r) * (l - r);
+            }
+        ms = es < 0.5 * em;
+        for (int gr = 0; ms && gr < 2; gr++)
+            for (int i = 0; i < 576; i++) {
+                float l = xr[gr * 2][i], r = xr[gr * 2 + 1][i];
+                xr[gr * 2][i] = (l + r) * 0.70710678f;
+                xr[gr * 2 + 1][i] = (l - r) * 0.70710678f;
+            }
+    }
+    for (int s = 0; s < slots; s++)
+        for (int i = 0; i < 576; i++) {
+            float a = fabsf(xr[s][i]);
+            xr34[s][i] = sqrtf(a * sqrtf(a));
+        }
+
+    /* Frame size with the padding byte spreading 44.1 kHz's fractional bytes */
+    long num = 144L * e->kbps * 1000;
+    int pad = 0;
+    e->frac += (int)(num % e->sample_rate);
+    if (e->frac >= e->sample_rate) { e->frac -= e->sample_rate; pad = 1; }
+    int frame_size = (int)(num / e->sample_rate) + pad, side_len = (nch == 1) ? 17 : 32;
+    int slot = frame_size - 4 - side_len;
+    /* The data may start up to res_max bytes back, in earlier frames' unused slot space */
+    long start = e->slots_end - e->res_max;
+    if (start < e->data_end) start = e->data_end;
+    long avail = (e->slots_end + slot - start) * 8;
+
+    /* Finest gain that fits, then no finer than the running target so easy frames
+     * bank bytes for hard ones; the target drifts to keep the reservoir half full */
+    int lo = 0, hi = 255;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (frame_bits(e, xr34, xr, slots, mid) <= avail) hi = mid; else lo = mid + 1;
+    }
+    int gain = lo;
+    if (e->res_max > 0) {
+        if (e->target < 0.0f) e->target = (float)gain;
+        int t = (int)lroundf(e->target);
+        if (t > gain && frame_bits(e, xr34, xr, slots, t) <= avail) gain = t;
+    }
+    frame_bits(e, xr34, xr, slots, gain);
+
+    BitWriter *w = &e->bw;
+    w->len = 0;
+    w->nacc = 0;
+    for (int s = 0; s < slots; s++) {
+        e->gi[s].global_gain = gain;
+        granule_write(w, e->ix[s], e->sr_index, &e->gi[s]);
+    }
+    bw_align(w);
+    size_t need = (size_t)(e->slots_end + slot) + 16;
+    if (need > e->md_cap) {
+        size_t cap = e->md_cap ? e->md_cap : 65536;
+        while (cap < need) cap *= 2;
+        uint8_t *grown = (uint8_t *)realloc(e->md, cap);
+        if (!grown) return;
+        memset(grown + e->md_cap, 0, cap - e->md_cap);
+        e->md = grown;
+        e->md_cap = cap;
+    }
+    memcpy(e->md + start, w->buf, w->len);
+    e->data_end = start + (long)w->len;
+
+    if (e->n_frames == e->cap_frames) {
+        int cap = e->cap_frames ? e->cap_frames * 2 : 1024;
+        Mp3OutFrame *grown = (Mp3OutFrame *)realloc(e->frames, sizeof(Mp3OutFrame) * (size_t)cap);
+        if (!grown) return;
+        e->frames = grown;
+        e->cap_frames = cap;
+    }
+    Mp3OutFrame *f = &e->frames[e->n_frames++];
+    f->head[0] = 0xFF;
+    f->head[1] = 0xFB; /* MPEG-1 Layer III, no CRC */
+    f->head[2] = (uint8_t)(e->br_index << 4 | e->sr_index << 2 | pad << 1);
+    f->head[3] = (uint8_t)((nch == 1 ? 3 : 1) << 6 | (ms ? 2 : 0) << 4);
+    f->side_len = side_len;
+    f->slot = slot;
+    BitWriter sw = { 0 };
+    bw_put(&sw, (uint32_t)(e->slots_end - start), 9);
+    bw_put(&sw, 0, (nch == 1) ? 5 : 3);
+    bw_put(&sw, 0, 4 * nch); /* scfsi */
+    for (int s = 0; s < slots; s++) {
+        const GranuleInfo *g = &e->gi[s];
+        bw_put(&sw, (uint32_t)g->part2_3_length, 12);
+        bw_put(&sw, (uint32_t)g->big_values, 9);
+        bw_put(&sw, (uint32_t)g->global_gain, 8);
+        bw_put(&sw, 0, 4 + 1); /* scalefac_compress, window_switching */
+        for (int r = 0; r < 3; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
+        bw_put(&sw, (uint32_t)g->region0_count, 4);
+        bw_put(&sw, (uint32_t)g->region1_count, 3);
+        bw_put(&sw, 0, 2); /* preflag, scalefac_scale */
+        bw_put(&sw, (uint32_t)g->count1table_select, 1);
+    }
+    memcpy(f->side, sw.buf, (size_t)side_len);
+    free(sw.buf);
+    e->slots_end += slot;
+
+    if (e->res_max > 0) {
+        float fill = (float)(e->slots_end - e->data_end) / (float)e->res_max;
+        e->target += (fill > 0.8f) ? -0.25f : (fill < 0.4f) ? 0.25f : 0.0f;
+    }
+}
+
+static int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
+    memset(e, 0, sizeof(*e));
+    e->sr_index = (sample_rate == 44100) ? 0 : (sample_rate == 48000) ? 1 : (sample_rate == 32000) ? 2 : -1;
+    for (int b = 1; b < 15; b++) if (BITRATE_TAB[b] == kbps) e->br_index = b;
+    if (e->sr_index < 0 || !e->br_index) return 0;
+    e->channels = channels;
+    e->sample_rate = sample_rate;
+    e->kbps = kbps;
+    e->target = -1.0f;
+    /* ISO caps the decoder's input buffer at 7680 bits, frame included */
+    e->res_max = (7680 - 144 * kbps * 1000 / sample_rate * 8) / 8;
+    if (e->res_max > 511) e->res_max = 511;
+    if (e->res_max < 0) e->res_max = 0;
+    /* Lowpass by bitrate per stereo pair: the top octave costs more bits than it is worth */
+    static const int KBPS[12] = { 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
+    static const int CUT[12] = { 5500, 8000, 11000, 13000, 15000, 15500, 16000, 17500, 18500, 19500, 20000, 20500 };
+    int pair_kbps = (channels == 1) ? kbps * 2 : kbps, k = 0;
+    while (k < 11 && KBPS[k] < pair_kbps) k++;
+    float line = CUT[k] * 1152.0f / sample_rate;
+    for (int i = 0; i < 576; i++) {
+        float d = (float)i - (line - 8.0f);
+        e->lowpass[i] = (d <= 0.0f) ? 1.0f : (d >= 8.0f) ? 0.0f : 0.5f + 0.5f * cosf((float)M_PI * d / 8.0f);
+    }
+    return 1;
+}
+
+static void mp3enc_push(Mp3Enc *e, const float *pcm, int n) {
+    for (int i = 0; i < n; i++) {
+        for (int c = 0; c < e->channels; c++) e->in[c][e->in_len] = pcm[i * e->channels + c];
+        if (++e->in_len == 1152) {
+            mp3enc_frame(e);
+            e->in_len = 0;
+        }
+    }
+}
+
+/* ID3v2.3 tag with title and artist */
+static void write_id3(FILE *f, const char *artist, const char *song) {
+    uint8_t tag[320];
+    size_t n = 10;
+    const char *ids[2] = { "TIT2", "TPE1" }, *texts[2] = { song, artist };
+    for (int k = 0; k < 2; k++) {
+        size_t len = strlen(texts[k]);
+        if (!len) continue;
+        memcpy(tag + n, ids[k], 4);
+        put_be32(tag + n + 4, (uint32_t)len + 1);
+        tag[n + 8] = tag[n + 9] = 0;
+        tag[n + 10] = 0; /* ISO-8859-1 */
+        memcpy(tag + n + 11, texts[k], len);
+        n += 11 + len;
+    }
+    if (n == 10) return;
+    size_t body = n - 10;
+    memcpy(tag, "ID3\x03\x00\x00", 6);
+    for (int k = 0; k < 4; k++) tag[6 + k] = (uint8_t)((body >> (7 * (3 - k))) & 0x7F);
+    fwrite(tag, 1, n, f);
+}
+
+/* Drain the encoder (padding with silence past the filterbank delay) and write the file */
+static void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
+    float silence[1152 * 2];
+    memset(silence, 0, sizeof(silence));
+    mp3enc_push(e, silence, 1152 - e->in_len);
+    mp3enc_push(e, silence, 1152);
+    write_id3(f, artist, song);
+    long pos = 0;
+    for (int i = 0; i < e->n_frames; i++) {
+        const Mp3OutFrame *fr = &e->frames[i];
+        fwrite(fr->head, 1, 4, f);
+        fwrite(fr->side, 1, (size_t)fr->side_len, f);
+        fwrite(e->md + pos, 1, (size_t)fr->slot, f);
+        pos += fr->slot;
+    }
+    free(e->frames);
+    free(e->md);
+    free(e->bw.buf);
+}
+
+/* ---- Resampler for MP3 output (MPEG-1 only knows 32 / 44.1 / 48 kHz):
+ *      32-tap windowed sinc, 256 sub-sample phases ---- */
+#define RS_TAPS 32
+#define RS_PHASES 256
+
+typedef struct {
+    int channels;
+    double step, pos;            /* input samples per output sample; next output position */
+    float kernel[RS_PHASES][RS_TAPS];
+    float hist[2][1152 + RS_TAPS * 2];
+    int len;
+} Resampler;
+
+static void rs_init(Resampler *r, int channels, int from, int to) {
+    memset(r, 0, sizeof(*r));
+    r->channels = channels;
+    r->step = (double)from / to;
+    double fc = 0.46 * (to < from ? (double)to / from : 1.0); /* cutoff, cycles per input sample */
+    for (int p = 0; p < RS_PHASES; p++) {
+        double sum = 0.0;
+        for (int j = 0; j < RS_TAPS; j++) {
+            double t = j - (RS_TAPS / 2 - 1) - (double)p / RS_PHASES;
+            double sinc = (t == 0.0) ? 2.0 * fc : sin(2.0 * M_PI * fc * t) / (M_PI * t);
+            double win = 0.42 + 0.5 * cos(M_PI * t / (RS_TAPS / 2)) + 0.08 * cos(2.0 * M_PI * t / (RS_TAPS / 2));
+            r->kernel[p][j] = (float)(sinc * win);
+            sum += sinc * win;
+        }
+        for (int j = 0; j < RS_TAPS; j++) r->kernel[p][j] = (float)(r->kernel[p][j] / sum);
+    }
+    r->len = RS_TAPS / 2 - 1; /* history of silence before the first sample */
+    r->pos = r->len;
+}
+
+/* Feed n interleaved samples (n <= 1152); emits through the MP3 encoder */
+static void rs_push(Resampler *r, const float *in, int n, Mp3Enc *e) {
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < r->channels; c++) r->hist[c][r->len + i] = in[i * r->channels + c];
+    r->len += n;
+    float out[2];
+    while ((int)r->pos + RS_TAPS / 2 + 1 < r->len) {
+        int base = (int)r->pos;
+        const float *k = r->kernel[(int)((r->pos - base) * RS_PHASES)];
+        for (int c = 0; c < r->channels; c++) {
+            const float *h = &r->hist[c][base - (RS_TAPS / 2 - 1)];
+            float sum = 0.0f;
+            for (int j = 0; j < RS_TAPS; j++) sum += h[j] * k[j];
+            out[c] = sum;
+        }
+        mp3enc_push(e, out, 1);
+        r->pos += r->step;
+    }
+    int drop = (int)r->pos - (RS_TAPS / 2 - 1);
+    for (int c = 0; c < r->channels; c++) memmove(r->hist[c], r->hist[c] + drop, sizeof(float) * (size_t)(r->len - drop));
+    r->len -= drop;
+    r->pos -= drop;
+}
+
+/* ---- One interface over all four writers ---- */
+typedef struct {
+    int format, channels, sample_rate, bits; /* bits: 16 or 24 for WAV / AIFF / FLAC */
+    FILE *f;
+    long samples;                /* per channel written so far */
+    long data_start;
+    FlacEnc *flac;
+    Mp3Enc *mp3;
+    Resampler *rs;
+    char artist[64], song[100];
+} Writer;
+
+static size_t riff_info(uint8_t *p, const char *artist, const char *song) {
+    size_t n = 12;
+    const char *ids[2] = { "INAM", "IART" }, *texts[2] = { song, artist };
+    for (int k = 0; k < 2; k++) {
+        size_t len = strlen(texts[k]) + 1;
+        if (len == 1) continue;
+        memcpy(p + n, ids[k], 4);
+        put_le32(p + n + 4, (uint32_t)len);
+        memcpy(p + n + 8, texts[k], len);
+        n += 8 + len;
+        if (len & 1) p[n++] = 0;
+    }
+    if (n == 12) return 0;
+    memcpy(p, "LIST", 4);
+    put_le32(p + 4, (uint32_t)(n - 8));
+    memcpy(p + 8, "INFO", 4);
+    return n;
+}
+
+/* Header for the WAV / AIFF data written so far (rewritten at the end with the sizes) */
+static void pcm_header(Writer *w) {
+    uint8_t h[512];
+    size_t n = 0;
+    uint32_t bytes = (uint32_t)(w->samples * w->channels * (w->bits / 8)), align = (uint32_t)w->channels * (w->bits / 8);
+    if (w->format == FMT_WAV) {
+        uint8_t info[300];
+        size_t il = riff_info(info, w->artist, w->song);
+        memcpy(h, "RIFF", 4);
+        put_le32(h + 4, (uint32_t)(4 + 24 + il + 8 + bytes + (bytes & 1)));
+        memcpy(h + 8, "WAVEfmt ", 8);
+        put_le32(h + 16, 16);
+        put_le16(h + 20, 1);
+        put_le16(h + 22, (uint32_t)w->channels);
+        put_le32(h + 24, (uint32_t)w->sample_rate);
+        put_le32(h + 28, (uint32_t)w->sample_rate * align);
+        put_le16(h + 32, align);
+        put_le16(h + 34, (uint32_t)w->bits);
+        memcpy(h + 36, info, il);
+        n = 36 + il;
+        memcpy(h + n, "data", 4);
+        put_le32(h + n + 4, bytes);
+        n += 8;
+    } else {
+        memcpy(h, "FORM", 4);
+        memcpy(h + 8, "AIFFCOMM", 8);
+        put_be32(h + 16, 18);
+        put_be16(h + 20, (uint32_t)w->channels);
+        put_be32(h + 22, (uint32_t)w->samples);
+        put_be16(h + 26, (uint32_t)w->bits);
+        /* sample rate as an 80-bit extended float */
+        int e;
+        double m = frexp((double)w->sample_rate, &e);
+        uint64_t mant = (uint64_t)ldexp(m, 64);
+        put_be16(h + 28, (uint32_t)(e + 16382));
+        put_be32(h + 30, (uint32_t)(mant >> 32));
+        put_be32(h + 34, (uint32_t)mant);
+        n = 38;
+        const char *ids[2] = { "NAME", "AUTH" }, *texts[2] = { w->song, w->artist };
+        for (int k = 0; k < 2; k++) {
+            size_t len = strlen(texts[k]);
+            if (!len) continue;
+            memcpy(h + n, ids[k], 4);
+            put_be32(h + n + 4, (uint32_t)len);
+            memcpy(h + n + 8, texts[k], len);
+            n += 8 + len;
+            if (len & 1) h[n++] = 0;
+        }
+        memcpy(h + n, "SSND", 4);
+        put_be32(h + n + 4, 8 + bytes);
+        memset(h + n + 8, 0, 8); /* offset, block size */
+        n += 16;
+        put_be32(h + 4, (uint32_t)(n - 8 + bytes + (bytes & 1)));
+    }
+    fwrite(h, 1, n, w->f);
+}
+
+static int writer_open(Writer *w, const char *path, int format, int channels, int rate, int bits,
+                       int kbps, const char *artist, const char *song) {
+    memset(w, 0, sizeof(*w));
+    w->format = format;
+    w->channels = channels;
+    w->sample_rate = rate;
+    w->bits = bits;
+    snprintf(w->artist, sizeof(w->artist), "%s", artist);
+    snprintf(w->song, sizeof(w->song), "%s", song);
+    if (format == FMT_MP3) {
+        /* Resample rates MPEG-1 cannot carry to the nearest family member */
+        int to = (rate == 32000 || rate == 44100 || rate == 48000) ? rate :
+                 (rate % 11025 == 0) ? 44100 : (rate <= 16000 && rate % 8000 == 0) ? 32000 : 48000;
+        w->mp3 = (Mp3Enc *)malloc(sizeof(Mp3Enc));
+        if (!w->mp3 || !mp3enc_init(w->mp3, channels, to, kbps)) { free(w->mp3); return 0; }
+        if (to != rate) {
+            w->rs = (Resampler *)malloc(sizeof(Resampler));
+            if (!w->rs) { free(w->mp3); return 0; }
+            rs_init(w->rs, channels, rate, to);
+        }
+    }
+    w->f = fopen(path, "wb");
+    if (!w->f) { free(w->mp3); free(w->rs); return 0; }
+    if (format == FMT_WAV || format == FMT_AIFF) pcm_header(w);
+    if (format == FMT_FLAC) {
+        w->flac = (FlacEnc *)calloc(1, sizeof(FlacEnc));
+        if (!w->flac) { fclose(w->f); return 0; }
+        w->flac->channels = channels;
+        w->flac->bits = bits;
+        w->flac->sample_rate = rate;
+        md5_init(&w->flac->md5);
+        uint8_t head[8 + 34];
+        memcpy(head, "fLaC", 4);
+        int has_tags = artist[0] || song[0];
+        head[4] = has_tags ? 0x00 : 0x80; /* STREAMINFO, last block unless tags follow */
+        head[5] = 0; head[6] = 0; head[7] = 34;
+        flac_streaminfo(w->flac, head + 8);
+        fwrite(head, 1, sizeof(head), w->f);
+        if (has_tags) {
+            uint8_t vc[256];
+            static const char VENDOR[] = "mp3_player";
+            size_t n = 4;
+            put_le32(vc + n, sizeof(VENDOR) - 1);
+            memcpy(vc + n + 4, VENDOR, sizeof(VENDOR) - 1);
+            n += 4 + sizeof(VENDOR) - 1;
+            size_t count_at = n;
+            n += 4;
+            uint32_t count = 0;
+            const char *keys[2] = { "TITLE=", "ARTIST=" }, *texts[2] = { w->song, w->artist };
+            for (int k = 0; k < 2; k++) {
+                if (!texts[k][0]) continue;
+                size_t kl = strlen(keys[k]), tl = strlen(texts[k]);
+                put_le32(vc + n, (uint32_t)(kl + tl));
+                memcpy(vc + n + 4, keys[k], kl);
+                memcpy(vc + n + 4 + kl, texts[k], tl);
+                n += 4 + kl + tl;
+                count++;
+            }
+            put_le32(vc + count_at, count);
+            vc[0] = 0x84; /* VORBIS_COMMENT, last block */
+            vc[1] = (uint8_t)((n - 4) >> 16); vc[2] = (uint8_t)((n - 4) >> 8); vc[3] = (uint8_t)(n - 4);
+            fwrite(vc, 1, n, w->f);
+        }
+    }
+    return 1;
+}
+
+static int32_t to16(int32_t v) {
+    v = (v + 128) >> 8;
+    return (v > 32767) ? 32767 : (v < -32768) ? -32768 : v;
+}
+
+/* n samples per channel, interleaved, 24-bit */
+static void writer_push(Writer *w, const int32_t *pcm, int n) {
+    int ch = w->channels;
+    if (w->format == FMT_WAV || w->format == FMT_AIFF) {
+        uint8_t out[1152 * 2 * 3];
+        size_t k = 0;
+        for (int i = 0; i < n * ch; i++) {
+            int32_t v = (w->bits == 16) ? to16(pcm[i]) : pcm[i];
+            for (int b = 0; b < w->bits / 8; b++) {
+                int shift = (w->format == FMT_WAV) ? 8 * b : w->bits - 8 - 8 * b;
+                out[k++] = (uint8_t)(v >> shift);
+            }
+        }
+        fwrite(out, 1, k, w->f);
+    } else if (w->format == FMT_FLAC) {
+        FlacEnc *e = w->flac;
+        for (int i = 0; i < n; i++) {
+            for (int c = 0; c < ch; c++) {
+                int32_t v = (w->bits == 16) ? to16(pcm[i * ch + c]) : pcm[i * ch + c];
+                uint8_t le[3] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16) };
+                md5_update(&e->md5, le, (size_t)w->bits / 8); /* the signature covers little-endian samples */
+                e->in[c][e->fill] = v;
+            }
+            if (++e->fill == FLAC_BLOCK) flac_frame(e, w->f);
+        }
+    } else {
+        float in[1152 * 2];
+        for (int i = 0; i < n * ch; i++) in[i] = (float)pcm[i] / 8388608.0f;
+        if (w->rs) rs_push(w->rs, in, n, w->mp3);
+        else       mp3enc_push(w->mp3, in, n);
+    }
+    w->samples += n;
+}
+
+/* Finish the file: flush encoders and patch headers; 1 when it was all written */
+static int writer_close(Writer *w) {
+    if (w->format == FMT_WAV || w->format == FMT_AIFF) {
+        long bytes = w->samples * w->channels * (w->bits / 8);
+        if (bytes & 1) fputc(0, w->f);
+        fseek(w->f, 0, SEEK_SET);
+        pcm_header(w);
+    } else if (w->format == FMT_FLAC) {
+        flac_frame(w->flac, w->f);
+        uint8_t info[34];
+        flac_streaminfo(w->flac, info);
+        md5_final(&w->flac->md5, info + 18);
+        fseek(w->f, 8, SEEK_SET);
+        fwrite(info, 1, sizeof(info), w->f);
+        free(w->flac->bw.buf);
+        free(w->flac);
+    } else {
+        if (w->rs) {
+            float silence[RS_TAPS * 2];
+            memset(silence, 0, sizeof(silence));
+            rs_push(w->rs, silence, RS_TAPS, w->mp3);
+            free(w->rs);
+        }
+        mp3enc_finish(w->mp3, w->f, w->artist, w->song);
+        free(w->mp3);
+    }
+    int ok = !ferror(w->f);
+    return (fclose(w->f) == 0) && ok;
+}
+
+/* ============================================================================
+ * FORMAT CONVERTER
+ * ============================================================================ */
+
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static int format_from_path(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return -1;
+    if (!strcasecmp(dot, ".mp3")) return FMT_MP3;
+    if (!strcasecmp(dot, ".wav")) return FMT_WAV;
+    if (!strcasecmp(dot, ".aif") || !strcasecmp(dot, ".aiff") || !strcasecmp(dot, ".aifc")) return FMT_AIFF;
+    if (!strcasecmp(dot, ".flac")) return FMT_FLAC;
+    return -1;
+}
+
+/* Next to the source, same name with the new extension, never overwriting */
+static void convert_out_path(const char *in, int format, char *out, size_t out_max) {
+    char base[1000];
+    snprintf(base, sizeof(base), "%s", in);
+    char *slash = strrchr(base, '/'), *dot = strrchr(base, '.');
+    if (dot && (!slash || dot > slash)) *dot = '\0';
+    snprintf(out, out_max, "%s%s", base, FMT_EXT[format]);
+    for (int k = 2; access(out, F_OK) == 0 && k < 1000; k++)
+        snprintf(out, out_max, "%s (%d)%s", base, k, FMT_EXT[format]);
+}
+
+/* Decode in_path and encode it to out_path as format (kbps for MP3). When
+ * progress_fd >= 0, "P <per mille>" lines report progress on it. */
+static int convert_file(const char *in_path, const char *out_path, int format, int kbps,
+                        int progress_fd, char *err, size_t err_max) {
+    Track t;
+    memset(&t, 0, sizeof(t));
+    if (!load_track(in_path, &t)) {
+        snprintf(err, err_max, "CANNOT READ THE SOURCE FILE");
+        return 0;
+    }
+    Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    Writer w;
+    if (!dec || !writer_open(&w, out_path, format, t.channels, t.sample_rate, t.bits > 16 ? 24 : 16,
+                             kbps, t.artist, t.song)) {
+        snprintf(err, err_max, "CANNOT WRITE %s", strerror(errno));
+        free(dec);
+        track_free(&t);
+        return 0;
+    }
+    static int32_t blk[1152 * 2];
+    for (int i = 0; i < t.total_frames; i++) {
+        int n = track_read_block(&t, dec, i, blk);
+        if (n <= 0) break;
+        writer_push(&w, blk, n);
+        if (progress_fd >= 0 && (i & 63) == 0) dprintf(progress_fd, "P %d\n", (int)(i * 1000L / t.total_frames));
+    }
+    int ok = writer_close(&w);
+    if (!ok) snprintf(err, err_max, "WRITE FAILED (DISK FULL?)");
+    free(dec);
+    track_free(&t);
+    return ok;
+}
+
+/* The GUI runs conversions in a child process and follows its progress over a pipe */
+enum { CONV_IDLE, CONV_RUNNING, CONV_DONE, CONV_FAILED };
+static const int CONV_KBPS[7] = { 64, 96, 128, 160, 192, 256, 320 };
+
+typedef struct {
+    int open, format, kbps_i, state, progress, fd, line_len;
+    pid_t pid;
+    char line[128];
+    char src_name[168], out_path[1024], msg[96];
+    long out_bytes, src_bytes;
+    double started, seconds;
+} Converter;
+
+static Converter g_conv = { 0, FMT_MP3, 2, CONV_IDLE, 0, -1, 0, 0, "", "", "", "", 0, 0, 0.0, 0.0 };
+
+static void conv_start(Converter *cv, const Track *t) {
+    if (cv->state == CONV_RUNNING || !t->path[0]) return;
+    convert_out_path(t->path, cv->format, cv->out_path, sizeof(cv->out_path));
+    snprintf(cv->src_name, sizeof(cv->src_name), "%s", t->title);
+    cv->src_bytes = (long)t->size;
+    int fds[2];
+    if (pipe(fds) < 0) return;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return; }
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        close(fds[0]);
+        char err[96] = "";
+        if (convert_file(t->path, cv->out_path, cv->format, CONV_KBPS[cv->kbps_i], fds[1], err, sizeof(err))) {
+            struct stat st;
+            dprintf(fds[1], "D %ld\n", stat(cv->out_path, &st) == 0 ? (long)st.st_size : 0L);
+        } else {
+            unlink(cv->out_path);
+            dprintf(fds[1], "E %s\n", err);
+        }
+        _exit(0);
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
+    cv->pid = pid;
+    cv->fd = fds[0];
+    cv->line_len = 0;
+    cv->progress = 0;
+    cv->state = CONV_RUNNING;
+    cv->started = now_seconds();
+}
+
+static void conv_line(Converter *cv, const char *line) {
+    if (line[0] == 'P') cv->progress = atoi(line + 2);
+    if (line[0] == 'D') {
+        cv->state = CONV_DONE;
+        cv->out_bytes = atol(line + 2);
+        cv->seconds = now_seconds() - cv->started;
+    }
+    if (line[0] == 'E') {
+        cv->state = CONV_FAILED;
+        snprintf(cv->msg, sizeof(cv->msg), "%s", line + 2);
+    }
+}
+
+static void conv_poll(Converter *cv) {
+    if (cv->pid <= 0) return;
+    char buf[256];
+    for (;;) {
+        ssize_t r = read(cv->fd, buf, sizeof(buf));
+        if (r < 0 && (errno == EAGAIN || errno == EINTR)) return;
+        if (r <= 0) break; /* EOF: the child is done */
+        for (ssize_t i = 0; i < r; i++) {
+            if (buf[i] == '\n') {
+                cv->line[cv->line_len] = '\0';
+                conv_line(cv, cv->line);
+                cv->line_len = 0;
+            } else if (cv->line_len + 1 < (int)sizeof(cv->line)) {
+                cv->line[cv->line_len++] = buf[i];
+            }
+        }
+    }
+    close(cv->fd);
+    waitpid(cv->pid, NULL, 0);
+    cv->pid = 0;
+    cv->fd = -1;
+    if (cv->state == CONV_RUNNING) {
+        cv->state = CONV_FAILED;
+        snprintf(cv->msg, sizeof(cv->msg), "THE CONVERTER STOPPED UNEXPECTEDLY");
+    }
+}
+
+/* Stop a running conversion and delete its partial output */
+static void conv_cancel(Converter *cv) {
+    if (cv->pid <= 0) return;
+    kill(cv->pid, SIGTERM);
+    close(cv->fd);
+    waitpid(cv->pid, NULL, 0);
+    unlink(cv->out_path);
+    cv->pid = 0;
+    cv->fd = -1;
+    cv->state = CONV_IDLE;
 }
 
 /* ============================================================================
@@ -1178,12 +3144,6 @@ static void audio_close(RawAudioOut *ao) {
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
  * ============================================================================ */
 
-static double now_seconds(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
 static uint32_t g_fb[GUI_W * GUI_H];
 /* Set for every pixel ever drawn; becomes the window's shape */
 static uint8_t g_cover[GUI_W * GUI_H];
@@ -1227,11 +3187,37 @@ typedef struct { int x, y, w, h; } GuiRect;
 static const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
 static const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
 static const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 696, 26);
-static const GuiRect R_BACK  = PANEL_RECT( 12, 356, 100, 48);
-static const GuiRect R_PLAY  = PANEL_RECT(120, 356, 170, 48);
-static const GuiRect R_FWD   = PANEL_RECT(298, 356, 100, 48);
-static const GuiRect R_OPEN  = PANEL_RECT(406, 356, 190, 48);
-static const GuiRect R_QUIT  = PANEL_RECT(604, 356, 104, 48);
+static const GuiRect R_BACK  = PANEL_RECT( 12, 356,  80, 48);
+static const GuiRect R_PLAY  = PANEL_RECT(100, 356, 158, 48);
+static const GuiRect R_FWD   = PANEL_RECT(266, 356,  80, 48);
+static const GuiRect R_OPEN  = PANEL_RECT(354, 356, 130, 48);
+static const GuiRect R_CONV  = PANEL_RECT(492, 356, 150, 48);
+static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 48);
+
+/* Converter panel, drawn over the visualizers. Formats are listed lossy first. */
+static const int FMT_ORDER[FMT_COUNT] = { FMT_MP3, FMT_FLAC, FMT_WAV, FMT_AIFF };
+static const GuiRect R_CV_CLOSE = PANEL_RECT(678, 138, 22, 18);
+static const GuiRect R_CV_FMT[FMT_COUNT] = {
+    PANEL_RECT(116, 180, 72, 24), PANEL_RECT(194, 180, 72, 24), PANEL_RECT(272, 180, 72, 24), PANEL_RECT(350, 180, 72, 24)
+};
+static const GuiRect R_CV_KBPS[7] = {
+    PANEL_RECT(116, 212, 52, 24), PANEL_RECT(174, 212, 52, 24), PANEL_RECT(232, 212, 52, 24), PANEL_RECT(290, 212, 52, 24),
+    PANEL_RECT(348, 212, 52, 24), PANEL_RECT(406, 212, 52, 24), PANEL_RECT(464, 212, 52, 24)
+};
+static const GuiRect R_CV_GO = PANEL_RECT(548, 268, 148, 30);
+
+/* Minimized player: a slim always-on-top bar at the top of the screen, in its
+ * own window (window coordinates) */
+#define BAR_W 720
+#define BAR_H 44
+static const GuiRect RB_BACK    = {  42, 8, 30, 28 };
+static const GuiRect RB_PLAY    = {  76, 8, 40, 28 };
+static const GuiRect RB_FWD     = { 120, 8, 30, 28 };
+static const GuiRect RB_SEEK    = { 160, 26, 284, 12 };
+static const GuiRect RB_OPEN    = { 618, 8, 28, 28 };
+static const GuiRect RB_RESTORE = { 650, 8, 28, 28 };
+static const GuiRect RB_CLOSE   = { 682, 8, 30, 28 };
+static int g_bar_mode;
 
 /* Everything is drawn through gui_rect, clipped to g_clip */
 static const GuiRect FULL_CLIP = { 0, 0, GUI_W, GUI_H };
@@ -1315,6 +3301,10 @@ static const Icon ICON_EJECT = { 9, 8, { "....#....", "...###...", "..#####..", 
                                          ".........", "#########", "#########" } };
 static const Icon ICON_POWER = { 9, 9, { "....#....", ".#..#..#.", "#...#...#", "#...#...#", "#.......#",
                                          "#.......#", "#.......#", ".#.....#.", "..#####.." } };
+static const Icon ICON_CONVERT = { 9, 9, { "......#..", "......##.", "#########", "......##.", "..#...#..",
+                                           ".##......", "#########", ".##......", "..#......" } };
+static const Icon ICON_RESTORE = { 9, 7, { "#########", "#########", "#.......#", "#.......#", "#.......#",
+                                           "#.......#", "#########" } };
 static const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
 static const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
 
@@ -1463,7 +3453,7 @@ static void gui_control(const GuiRect *r, const ButtonStyle *st, const Icon *ic,
     int x = r->x + (r->w - gw) / 2 + push, cy = r->y + r->h / 2 + push;
     gui_icon(ic, x, cy - ic->h, ink, 2);
     if (label) gui_text(x + iw + 10, cy - 4, label, ink, 1);
-    if (gui_hover(r)) gui_small(r->x + r->w - 8 - SMALL_W(hint), r->y + 6, hint, st->hint);
+    if (hint && gui_hover(r)) gui_small(r->x + r->w - 8 - SMALL_W(hint), r->y + 6, hint, st->hint);
 }
 
 /* Tag with notched corners, outlined or filled; returns the x after it */
@@ -1660,11 +3650,194 @@ static void art_ground(void) {
 
 typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
 
-static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
-                             const char *title, int cur_frame, int total_frames, int paused, int picking) {
+/* Spectrum smoothing shared by the full player and the bar: bars fall with
+ * gravity, peak caps hang for a moment and then drop */
+#define SPEC_SEGS 22
+static float g_spec_bar[32], g_spec_peak[32];
+static int g_spec_hold[32];
+
+static void spectrum_update(const Mp3Decoder *dec) {
+    for (int sb = 0; sb < 32; sb++) {
+        float target = dec->subband_energy[sb] * SPEC_SEGS, *bar = &g_spec_bar[sb], *peak = &g_spec_peak[sb];
+        *bar = (target > *bar) ? target : fmaxf(target, *bar - 0.8f);
+        if (*bar >= *peak) { *peak = *bar; g_spec_hold[sb] = 10; }
+        else if (g_spec_hold[sb] > 0) g_spec_hold[sb]--;
+        else *peak = fmaxf(0.0f, *peak - 0.4f);
+    }
+}
+
+static void fmt_time(char *out, size_t n, int sec) {
+    if (sec >= 3600) snprintf(out, n, "%d:%02d:%02d", sec / 3600, sec / 60 % 60, sec % 60);
+    else             snprintf(out, n, "%02d:%02d", sec / 60, sec % 60);
+}
+
+static void fmt_size(char *out, size_t n, double bytes) {
+    if (bytes >= 1048576.0) snprintf(out, n, "%.1f MB", bytes / 1048576.0);
+    else                    snprintf(out, n, "%.0f KB", bytes / 1024.0);
+}
+
+/* LED seek bar: segments lit up to the playhead, brightest just behind it. Under
+ * the pointer a ghost playhead shows the time a click would jump to. */
+static void gui_seekbar(const GuiRect *sk, float progress, int tot_sec) {
+    int inset = (sk->h >= 20) ? 6 : 3;
+    gui_rect(sk->x + 2, sk->y, sk->w - 4, sk->h, C_OUTLINE);
+    gui_rect(sk->x, sk->y + 2, sk->w, sk->h - 4, C_OUTLINE);
+    gui_rect(sk->x + 2, sk->y + 2, sk->w - 4, sk->h - 4, C_SCREEN);
+    int head = (sk->x + 2 + (int)((sk->w - 4) * progress)) & ~1;
+    for (int sx = sk->x + 7; sx + 4 <= sk->x + sk->w - 6; sx += 6) {
+        int behind = head - sx;
+        uint32_t col = (behind < 0) ? C_SEG_OFF : (behind < 18) ? C_ICE : (behind < 60) ? C_CYAN : C_BLUE;
+        gui_rect(sx, sk->y + inset, 4, sk->h - 2 * inset, col);
+    }
+    if (gui_hover(sk)) {
+        int mx = g_mouse_x & ~1, hs = (int)((long)tot_sec * (g_mouse_x - sk->x) / sk->w);
+        char tip[16];
+        fmt_time(tip, sizeof(tip), hs);
+        int tip_w = SMALL_W(tip) + 8, tip_x = mx + 6, tip_y = (sk->h >= 20) ? sk->y + 5 : sk->y - 18;
+        if (tip_x + tip_w > sk->x + sk->w - 4) tip_x = mx - 4 - tip_w;
+        gui_rect(mx, sk->y + 2, 2, sk->h - 4, C_DIM);
+        gui_rect(tip_x, tip_y, tip_w, 16, C_OUTLINE);
+        gui_small(tip_x + 4, tip_y + 4, tip, C_WHITE);
+    }
+    gui_rect(head - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
+    gui_rect(head - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);
+    gui_rect(head - 2, sk->y - 2, 4, 2, C_YELLOW_HI);
+}
+
+/* Text that scrolls through a clip box when it does not fit, pausing at the start */
+static void gui_marquee(int x, int y, int w, const char *text, uint32_t col, int scale, int split, unsigned tick) {
+    int tw = TEXT_W(text, scale), span = tw + 64, scroll = 0;
+    if (tw > w) {
+        int t = (int)((tick * 2) % (unsigned)(span + 160));
+        scroll = (t < 160) ? 0 : t - 160;
+    }
+    GuiRect saved = g_clip;
+    g_clip = (GuiRect){ x, y - 4, w, 8 * scale + 8 };
+    gui_text_glitch(x - scroll, y, text, col, scale, split);
+    if (scroll) gui_text_glitch(x - scroll + span, y, text, col, scale, split);
+    g_clip = saved;
+}
+
+/* Segmented choice button: yellow when selected */
+static void gui_toggle(const GuiRect *r, const char *label, int selected) {
+    int push = gui_button(r, selected ? &BTN_YELLOW : &BTN_DARK);
+    gui_text(r->x + (r->w - TEXT_W(label, 1)) / 2 + push, r->y + (r->h - 8) / 2 + push, label,
+             selected ? C_OUTLINE : C_ICE, 1);
+}
+
+/* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
+static double conv_estimate(const Track *t, int format, int kbps) {
+    double pcm = (double)t->total_samples * t->channels * (t->bits > 16 ? 3 : 2);
+    if (format == FMT_MP3)  return (double)t->total_samples / t->sample_rate * kbps * 125.0;
+    if (format == FMT_FLAC) return (t->format == FMT_FLAC) ? (double)t->size : pcm * 0.6;
+    return pcm + 64.0;
+}
+
+/* The converter: source, output format, MP3 bitrate, destination, progress */
+static void gui_converter(const Track *trk, unsigned tick) {
+    static const char *const FMT_INFO[FMT_COUNT] = {
+        "LOSSY: MUCH SMALLER FILES", "UNCOMPRESSED PCM", "UNCOMPRESSED PCM (APPLE)", "LOSSLESS: SMALLER, BIT-EXACT"
+    };
+    static const char *const KBPS_INFO[7] = { "SPEECH", "FAIR", "GOOD", "GOOD", "VERY GOOD", "EXCELLENT", "MAXIMUM" };
+    const Converter *cv = &g_conv;
+    const int ox = PANEL_X, oy = PANEL_Y, lx = ox + 26, cx = ox + 116, right = ox + 696;
+    int busy = (cv->state == CONV_RUNNING), has_src = (trk->path[0] != '\0');
+    char buf[160], size[24];
+
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 640, "CONVERTER", "DECODE > ENCODE, ALL IN PLAIN C");
+    int push = gui_button(&R_CV_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_CV_CLOSE.x + 6 + push, R_CV_CLOSE.y + 4 + push, C_ICE, 2);
+
+    gui_small(lx, oy + 163, "SOURCE", C_MUTED);
+    if (has_src || busy) {
+        fmt_size(size, sizeof(size), busy ? (double)cv->src_bytes : (double)trk->size);
+        if (busy) snprintf(buf, sizeof(buf), "%s", size);
+        else      snprintf(buf, sizeof(buf), "%s  %d HZ  %s", trk->kind, trk->sample_rate, size);
+        int info_x = right - SMALL_W(buf);
+        gui_small(info_x, oy + 163, buf, C_DIM);
+        g_clip = (GuiRect){ cx, oy + 158, info_x - cx - 12, 14 };
+        gui_text(cx, oy + 162, busy ? cv->src_name : trk->title, C_WHITE, 1);
+        g_clip = FULL_CLIP;
+    } else {
+        gui_text(cx, oy + 162, "NO FILE LOADED: OPEN ONE FIRST [O]", C_PINK, 1);
+    }
+
+    gui_small(lx, oy + 189, "FORMAT", C_MUTED);
+    for (int i = 0; i < FMT_COUNT; i++) gui_toggle(&R_CV_FMT[i], FMT_NAME[FMT_ORDER[i]], cv->format == FMT_ORDER[i]);
+    gui_small(ox + 436, oy + 189, FMT_INFO[cv->format], cv->format == FMT_MP3 ? C_YELLOW : C_LIME);
+
+    gui_small(lx, oy + 221, "QUALITY", C_MUTED);
+    if (cv->format == FMT_MP3) {
+        for (int i = 0; i < 7; i++) {
+            snprintf(buf, sizeof(buf), "%d", CONV_KBPS[i]);
+            gui_toggle(&R_CV_KBPS[i], buf, cv->kbps_i == i);
+        }
+        gui_small(ox + 526, oy + 221, "KBPS", C_MUTED);
+        gui_small(ox + 556, oy + 221, KBPS_INFO[cv->kbps_i], C_DIM);
+    } else {
+        int bits = (trk->bits > 16) ? 24 : 16;
+        if (cv->format == FMT_FLAC) snprintf(buf, sizeof(buf), "LOSSLESS %d-BIT: DECODES TO EXACTLY THE SAME SAMPLES", bits);
+        else                        snprintf(buf, sizeof(buf), "%d-BIT PCM, NO COMPRESSION", bits);
+        gui_small(cx, oy + 221, buf, C_DIM);
+    }
+
+    gui_small(lx, oy + 249, "OUTPUT", C_MUTED);
+    char out_path[1024] = "";
+    if (cv->state != CONV_IDLE) memcpy(out_path, cv->out_path, sizeof(out_path));
+    else if (has_src)           convert_out_path(trk->path, cv->format, out_path, sizeof(out_path));
+    if (out_path[0]) {
+        const char *base = strrchr(out_path, '/');
+        char name[100];
+        text_utf8((const uint8_t *)(base ? base + 1 : out_path), 1024, name, sizeof(name));
+        if (cv->state == CONV_DONE) {
+            fmt_size(size, sizeof(size), (double)cv->out_bytes);
+            snprintf(buf, sizeof(buf), "%s  =  %.0f%% OF THE SOURCE", size, 100.0 * cv->out_bytes / (cv->src_bytes ? cv->src_bytes : 1));
+        } else if (has_src) {
+            double est = conv_estimate(trk, cv->format, CONV_KBPS[cv->kbps_i]);
+            fmt_size(size, sizeof(size), est);
+            snprintf(buf, sizeof(buf), "~%s  =  %.0f%% OF THE SOURCE", size, 100.0 * est / (double)(trk->size ? trk->size : 1));
+        } else {
+            buf[0] = '\0';
+        }
+        int info_x = right - SMALL_W(buf);
+        gui_small(info_x, oy + 249, buf, cv->state == CONV_DONE ? C_LIME : C_WHITE);
+        g_clip = (GuiRect){ cx, oy + 244, info_x - cx - 12, 14 };
+        gui_small(cx, oy + 249, name, C_CYAN);
+        g_clip = FULL_CLIP;
+    }
+
+    /* Status and progress beside the action button */
+    if (busy) {
+        GuiRect bar = { cx, oy + 270, 420, 26 };
+        gui_rect(bar.x + 2, bar.y, bar.w - 4, bar.h, C_OUTLINE);
+        gui_rect(bar.x, bar.y + 2, bar.w, bar.h - 4, C_OUTLINE);
+        gui_rect(bar.x + 2, bar.y + 2, bar.w - 4, bar.h - 4, C_SCREEN);
+        int head = bar.x + 4 + (bar.w - 8) * cv->progress / 1000;
+        for (int sx = bar.x + 6; sx + 4 <= bar.x + bar.w - 6; sx += 6)
+            gui_rect(sx, bar.y + 6, 4, bar.h - 12, (sx < head) ? (((sx - head) / 6 + (int)tick) % 8 == 0 ? C_ICE : C_LIME) : C_SEG_OFF);
+        snprintf(buf, sizeof(buf), "%d%%", cv->progress / 10);
+        int tx = bar.x + (bar.w - SMALL_W(buf)) / 2;
+        gui_rect(tx - 4, bar.y + 6, SMALL_W(buf) + 8, 14, C_OUTLINE);
+        gui_small(tx, bar.y + 9, buf, C_WHITE);
+    } else if (cv->state == CONV_DONE) {
+        snprintf(buf, sizeof(buf), "DONE IN %.1f S. SAVED NEXT TO THE SOURCE.", cv->seconds);
+        gui_text(cx, oy + 279, buf, C_LIME, 1);
+    } else if (cv->state == CONV_FAILED) {
+        gui_text(cx, oy + 279, cv->msg, C_PINK, 1);
+    } else {
+        gui_small(cx, oy + 275, "SAVED NEXT TO THE SOURCE FILE; THE ORIGINAL IS NEVER CHANGED.", C_MUTED);
+        gui_small(cx, oy + 287, "IT RUNS IN THE BACKGROUND: KEEP LISTENING MEANWHILE.", C_MUTED);
+    }
+    if (busy)                          gui_control(&R_CV_GO, &BTN_RED, &ICON_CLOSE, "CANCEL", C_WHITE, NULL);
+    else if (cv->state == CONV_DONE)   gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_PLAY, "PLAY IT", C_OUTLINE, NULL);
+    else if (has_src)                  gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_CONVERT, "CONVERT", C_OUTLINE, NULL);
+    else                               gui_control(&R_CV_GO, &BTN_DARK, &ICON_CONVERT, "CONVERT", C_MUTED, NULL);
+}
+
+static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
+                             int cur_frame, int total_frames, int paused, int picking) {
     static GuiStar stars[110];
-    static float bar[32], peak[32];
-    static int peak_hold[32];
     static int16_t trace[3][160]; /* oscilloscope, newest first: older traces fade out */
     static int ready;
     if (!ready) {
@@ -1687,6 +3860,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
     double now = now_seconds();
     unsigned tick = (unsigned)(now * 20.0);
     if (g_pressed_frames > 0) g_pressed_frames--;
+    spectrum_update(dec);
     const int ox = PANEL_X, oy = PANEL_Y;
     memset(g_fb, 0, sizeof(g_fb));
 
@@ -1716,22 +3890,12 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
 
     /* Header: "ARTIST - TITLE" splits into a big title over the artist line */
     gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
-    char artist[96] = "", name[96];
-    const char *dash = strstr(title, " - ");
+    const char *title = trk->title, *dash = strstr(title, " - ");
+    char artist[100] = "", name[170];
     if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
     snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
-
-    /* Titles too long for the box scroll through it after a pause, wrapping seamlessly */
     const int text_x = ox + 26, text_w = 436;
-    int name_w = TEXT_W(name, 2), span = name_w + 64, scroll = 0;
-    if (name_w > text_w) {
-        int t = (int)((tick * 2) % (unsigned)(span + 160));
-        scroll = (t < 160) ? 0 : t - 160;
-    }
-    int split = (tick % 120 < 2) ? 3 : 1; /* an occasional stronger glitch */
-    g_clip = (GuiRect){ text_x, oy + 46, text_w, 24 };
-    gui_text_glitch(text_x - scroll, oy + 50, name, C_WHITE, 2, split);
-    if (scroll) gui_text_glitch(text_x - scroll + span, oy + 50, name, C_WHITE, 2, split);
+    gui_marquee(text_x, oy + 50, text_w, name, C_WHITE, 2, (tick % 120 < 2) ? 3 : 1, tick);
     g_clip = (GuiRect){ text_x, oy + 72, text_w, 12 };
     gui_text(text_x, oy + 74, artist[0] ? artist : "UNKNOWN ARTIST", artist[0] ? C_CYAN : C_MUTED, 1);
     g_clip = FULL_CLIP;
@@ -1744,7 +3908,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
     if (hdr->channel_mode == 1)
         mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
                (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
-    int chip_x = gui_chip(text_x, oy + 96, "MPEG-1 L3", C_MUTED, 0);
+    int chip_x = gui_chip(text_x, oy + 96, trk->kind, C_MUTED, 0);
     chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
     gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
@@ -1760,119 +3924,107 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
         gui_chip(state_x, oy + 96, state, C_YELLOW, 1);
         static const int METER_BANDS[3] = { 1, 6, 14 };
         for (int i = 0; i < 3; i++) {
-            int mh = 1 + (int)(bar[METER_BANDS[i]] * 7.0f / 22.0f);
+            int mh = 1 + (int)(g_spec_bar[METER_BANDS[i]] * 7.0f / SPEC_SEGS);
             gui_rect(state_x + 6 + i * 4, oy + 96 + 11 - mh, 2, mh, C_OUTLINE);
         }
     }
 
-    /* Left Panel: 32-Band Polyphase Spectrum as LED columns with falling peak caps */
-    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 143, 320, "SPECTRUM", "32 POLYPHASE SUBBANDS");
-    gui_screen(ox + 22, oy + 158, 324, 142);
-    const int segs = 22, base = oy + 296;
-    for (int sb = 0; sb < 32; sb++) {
-        float target = dec->subband_energy[sb] * segs;
-        bar[sb] = (target > bar[sb]) ? target : fmaxf(target, bar[sb] - 0.8f);
-        if (bar[sb] >= peak[sb]) { peak[sb] = bar[sb]; peak_hold[sb] = 10; }
-        else if (peak_hold[sb] > 0) peak_hold[sb]--;
-        else peak[sb] = fmaxf(0.0f, peak[sb] - 0.4f);
-        int lit = (int)(bar[sb] + 0.5f), pk = (int)(peak[sb] + 0.5f);
-        int cap = (pk > lit) ? pk - 1 : lit;
-        int bx = ox + 25 + sb * 10;
-        for (int k = 0; k < segs; k++) {
-            uint32_t col = C_SEG_OFF;
-            if (k < lit) col = (k >= 18) ? C_PINK : (k >= 13) ? C_ICE : (k >= 7) ? C_CYAN : C_BLUE;
-            else if (k == cap && pk > 0) col = C_YELLOW;
-            gui_rect(bx, base - k * 6 - 4, 8, 4, col);
+    int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    if (g_conv.open) {
+        gui_converter(trk, tick);
+    } else {
+        /* Left Panel: 32-Band Polyphase Spectrum as LED columns with falling peak caps */
+        gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+        gui_heading(ox + 24, oy + 143, 320, "SPECTRUM", "32 POLYPHASE SUBBANDS");
+        gui_screen(ox + 22, oy + 158, 324, 142);
+        const int base = oy + 296;
+        for (int sb = 0; sb < 32; sb++) {
+            int lit = (int)(g_spec_bar[sb] + 0.5f), pk = (int)(g_spec_peak[sb] + 0.5f);
+            int cap = (pk > lit) ? pk - 1 : lit;
+            int bx = ox + 25 + sb * 10;
+            for (int k = 0; k < SPEC_SEGS; k++) {
+                uint32_t col = C_SEG_OFF;
+                if (k < lit) col = (k >= 18) ? C_PINK : (k >= 13) ? C_ICE : (k >= 7) ? C_CYAN : C_BLUE;
+                else if (k == cap && pk > 0) col = C_YELLOW;
+                gui_rect(bx, base - k * 6 - 4, 8, 4, col);
+            }
+        }
+
+        /* Right Panel: oscilloscope with phosphor afterglow */
+        gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
+        gui_heading(ox + 376, oy + 143, 320, "WAVEFORM", trk->format == FMT_MP3 ? "IMDCT > PCM OUT" : "PCM OUT");
+        gui_screen(ox + 374, oy + 158, 324, 66);
+        const int cy = oy + 191;
+        for (int gx = ox + 376; gx < ox + 696; gx += 4) gui_rect(gx, cy, 2, 2, C_SEG_OFF);
+        for (int gx = ox + 416; gx < ox + 696; gx += 40)
+            for (int gy = oy + 163; gy < oy + 221; gy += 6) gui_rect(gx, gy, 2, 2, C_SEG_OFF);
+        /* Trigger on a rising zero crossing so steady tones stand still on the screen */
+        const int16_t *pcm = dec->pcm_out;
+        int nch = hdr->channels, start = 0;
+        for (int i = 1; i < 480; i++)
+            if (pcm[(i - 1) * nch] < 0 && pcm[i * nch] >= 0) { start = i; break; }
+        memmove(trace[1], trace[0], sizeof(trace[0]) * 2);
+        for (int i = 0; i < 160; i++) {
+            int py = cy - pcm[(start + i * 4) * nch] / 1000;
+            if (py < cy - 28) py = cy - 28;
+            if (py > cy + 28) py = cy + 28;
+            trace[0][i] = (int16_t)(py & ~1);
+        }
+        g_clip = (GuiRect){ ox + 376, oy + 160, 320, 62 };
+        for (int i = 1; i < 160; i++) {
+            int x0 = ox + 376 + i * 2 - 2, x1 = x0 + 2;
+            gui_line(x0, trace[2][i - 1], x1, trace[2][i], C_SEG_OFF, 2);
+            gui_line(x0, trace[1][i - 1], x1, trace[1][i], C_BLUE_LO, 2);
+        }
+        for (int i = 1; i < 160; i++)
+            gui_line(ox + 375 + i * 2 - 2, trace[0][i - 1] - 1, ox + 375 + i * 2, trace[0][i] - 1, C_BLUE, 4);
+        for (int i = 1; i < 160; i++)
+            gui_line(ox + 376 + i * 2 - 2, trace[0][i - 1], ox + 376 + i * 2, trace[0][i], C_ICE, 2);
+        g_clip = FULL_CLIP;
+
+        /* Clock: elapsed time on a seven-segment LCD (blinking while paused), telemetry beside it */
+        gui_panel(ox + 364, oy + 240, 344, 70, C_PANEL, C_PANEL_HI, 8);
+        gui_screen(ox + 374, oy + 250, 126, 50);
+        int show = !paused || ((tick >> 3) & 1);
+        int digits[4] = { cur_sec / 600 % 10, cur_sec / 60 % 10, cur_sec % 60 / 10, cur_sec % 10 };
+        for (int i = 0; i < 4; i++) gui_lcd_digit(ox + 382 + i * 26 + (i >= 2 ? 10 : 0), oy + 257, show ? digits[i] : -1);
+        gui_rect(ox + 434, oy + 267, 4, 4, C_YELLOW);
+        gui_rect(ox + 434, oy + 279, 4, 4, C_YELLOW);
+
+        char length[16], frames[32], row3[24], row4[24];
+        fmt_time(length, sizeof(length), tot_sec);
+        snprintf(frames, sizeof(frames), "%d / %d", cur_frame, total_frames);
+        gui_readout(ox + 512, oy + 254, 184, "LENGTH", length, C_WHITE);
+        if (trk->format == FMT_MP3) {
+            snprintf(row3, sizeof(row3), "-%d B", dec->last_main_data_begin);
+            snprintf(row4, sizeof(row4), "%d / %d", dec->last_global_gain, dec->last_block_type);
+            gui_readout(ox + 512, oy + 266, 184, "FRAME", frames, C_CYAN);
+            gui_readout(ox + 512, oy + 278, 184, "BIT RESERVOIR", row3, C_YELLOW);
+            gui_readout(ox + 512, oy + 290, 184, "GAIN / BLOCK", row4, C_LIME);
+        } else {
+            if (trk->is_float) snprintf(row3, sizeof(row3), "32-BIT FLOAT");
+            else               snprintf(row3, sizeof(row3), "%d-BIT", trk->bits);
+            fmt_size(row4, sizeof(row4), (double)trk->size);
+            gui_readout(ox + 512, oy + 266, 184, "BLOCK", frames, C_CYAN);
+            gui_readout(ox + 512, oy + 278, 184, "BIT DEPTH", row3, C_YELLOW);
+            gui_readout(ox + 512, oy + 290, 184, "FILE SIZE", row4, C_LIME);
         }
     }
 
-    /* Right Panel: IMDCT oscilloscope with phosphor afterglow */
-    gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 376, oy + 143, 320, "WAVEFORM", "IMDCT > PCM OUT");
-    gui_screen(ox + 374, oy + 158, 324, 66);
-    const int cy = oy + 191;
-    for (int gx = ox + 376; gx < ox + 696; gx += 4) gui_rect(gx, cy, 2, 2, C_SEG_OFF);
-    for (int gx = ox + 416; gx < ox + 696; gx += 40)
-        for (int gy = oy + 163; gy < oy + 221; gy += 6) gui_rect(gx, gy, 2, 2, C_SEG_OFF);
-    /* Trigger on a rising zero crossing so steady tones stand still on the screen */
-    const int16_t *pcm = dec->pcm_out;
-    int nch = hdr->channels, start = 0;
-    for (int i = 1; i < 480; i++)
-        if (pcm[(i - 1) * nch] < 0 && pcm[i * nch] >= 0) { start = i; break; }
-    memmove(trace[1], trace[0], sizeof(trace[0]) * 2);
-    for (int i = 0; i < 160; i++) {
-        int py = cy - pcm[(start + i * 4) * nch] / 1000;
-        if (py < cy - 28) py = cy - 28;
-        if (py > cy + 28) py = cy + 28;
-        trace[0][i] = (int16_t)(py & ~1);
-    }
-    g_clip = (GuiRect){ ox + 376, oy + 160, 320, 62 };
-    for (int i = 1; i < 160; i++) {
-        int x0 = ox + 376 + i * 2 - 2, x1 = x0 + 2;
-        gui_line(x0, trace[2][i - 1], x1, trace[2][i], C_SEG_OFF, 2);
-        gui_line(x0, trace[1][i - 1], x1, trace[1][i], C_BLUE_LO, 2);
-    }
-    for (int i = 1; i < 160; i++)
-        gui_line(ox + 375 + i * 2 - 2, trace[0][i - 1] - 1, ox + 375 + i * 2, trace[0][i] - 1, C_BLUE, 4);
-    for (int i = 1; i < 160; i++)
-        gui_line(ox + 376 + i * 2 - 2, trace[0][i - 1], ox + 376 + i * 2, trace[0][i], C_ICE, 2);
-    g_clip = FULL_CLIP;
-
-    /* Clock: elapsed time on a seven-segment LCD (blinking while paused), decoder telemetry beside it */
-    int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
-    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
-    gui_panel(ox + 364, oy + 240, 344, 70, C_PANEL, C_PANEL_HI, 8);
-    gui_screen(ox + 374, oy + 250, 126, 50);
-    int show = !paused || ((tick >> 3) & 1);
-    int digits[4] = { cur_sec / 600 % 10, cur_sec / 60 % 10, cur_sec % 60 / 10, cur_sec % 10 };
-    for (int i = 0; i < 4; i++) gui_lcd_digit(ox + 382 + i * 26 + (i >= 2 ? 10 : 0), oy + 257, show ? digits[i] : -1);
-    gui_rect(ox + 434, oy + 267, 4, 4, C_YELLOW);
-    gui_rect(ox + 434, oy + 279, 4, 4, C_YELLOW);
-
-    char length[16], frames[32], reservoir[16], gain[16];
-    snprintf(length, sizeof(length), "%02d:%02d", tot_sec / 60, tot_sec % 60);
-    snprintf(frames, sizeof(frames), "%d / %d", cur_frame, total_frames);
-    snprintf(reservoir, sizeof(reservoir), "-%d B", dec->last_main_data_begin);
-    snprintf(gain, sizeof(gain), "%d / %d", dec->last_global_gain, dec->last_block_type);
-    gui_readout(ox + 512, oy + 254, 184, "LENGTH", length, C_WHITE);
-    gui_readout(ox + 512, oy + 266, 184, "FRAME", frames, C_CYAN);
-    gui_readout(ox + 512, oy + 278, 184, "BIT RESERVOIR", reservoir, C_YELLOW);
-    gui_readout(ox + 512, oy + 290, 184, "GAIN / BLOCK", gain, C_LIME);
-
-    /* Seek Bar: LED segments lit up to the playhead, brightest just behind it */
-    const GuiRect *sk = &R_SEEK;
-    gui_rect(sk->x + 2, sk->y, sk->w - 4, sk->h, C_OUTLINE);
-    gui_rect(sk->x, sk->y + 2, sk->w, sk->h - 4, C_OUTLINE);
-    gui_rect(sk->x + 2, sk->y + 2, sk->w - 4, sk->h - 4, C_SCREEN);
-    float progress = (total_frames > 0) ? ((float)cur_frame / (float)total_frames) : 0.0f;
-    int head = (sk->x + 2 + (int)((sk->w - 4) * progress)) & ~1;
-    for (int sx = sk->x + 7; sx + 4 <= sk->x + sk->w - 6; sx += 6) {
-        int behind = head - sx;
-        uint32_t col = (behind < 0) ? C_SEG_OFF : (behind < 18) ? C_ICE : (behind < 60) ? C_CYAN : C_BLUE;
-        gui_rect(sx, sk->y + 6, 4, sk->h - 12, col);
-    }
-    if (gui_hover(sk)) {
-        /* Ghost playhead and the time a click would jump to */
-        int mx = g_mouse_x & ~1, hs = (int)((long)tot_sec * (g_mouse_x - sk->x) / sk->w);
-        char tip[16];
-        snprintf(tip, sizeof(tip), "%02d:%02d", hs / 60, hs % 60);
-        int tip_w = SMALL_W(tip) + 8, tip_x = mx + 6;
-        if (tip_x + tip_w > sk->x + sk->w - 4) tip_x = mx - 4 - tip_w;
-        gui_rect(mx, sk->y + 2, 2, sk->h - 4, C_DIM);
-        gui_rect(tip_x, sk->y + 5, tip_w, 16, C_OUTLINE);
-        gui_small(tip_x + 4, sk->y + 9, tip, C_WHITE);
-    }
-    gui_rect(head - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
-    gui_rect(head - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);
-    gui_rect(head - 2, sk->y - 2, 4, 2, C_YELLOW_HI);
+    gui_seekbar(&R_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
 
     /* Bottom transport bar: the play button is the one bright control */
+    static const ButtonStyle BTN_LIT = { 0x173A6E, 0x214C8C, C_CYAN, C_PANEL_LO, C_DIM };
+    char conv_label[16];
+    if (g_conv.state == CONV_RUNNING) snprintf(conv_label, sizeof(conv_label), "%d%%", g_conv.progress / 10);
+    else                              snprintf(conv_label, sizeof(conv_label), "CONVERT");
     gui_control(&R_BACK, &BTN_DARK, &ICON_BACK, "5S", C_ICE, "LEFT");
     gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
     gui_control(&R_FWD, &BTN_DARK, &ICON_FWD, "5S", C_ICE, "RIGHT");
-    gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "CHOOSING..." : "OPEN FILE", C_CYAN, "O");
-    gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, "QUIT", C_PINK, "Q");
+    gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "..." : "OPEN", C_CYAN, "O");
+    gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
+    gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, NULL, C_PINK, "Q");
 
     /* The art breaks out of the frame: helmet over the top-right edge, the
      * turning Earth on the top-left corner, a moon boulder over the bottom-right,
@@ -1892,6 +4044,56 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
     }
 }
 
+/* The minimized player, a single row: transport, title, seek bar, time, a small
+ * spectrum, and buttons to open a file, restore the full player, or quit */
+static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, int total_frames,
+                             int sample_rate, int paused) {
+    double now = now_seconds();
+    unsigned tick = (unsigned)(now * 20.0);
+    if (g_pressed_frames > 0) g_pressed_frames--;
+    spectrum_update(dec);
+    memset(g_fb, 0, sizeof(uint32_t) * GUI_W * BAR_H);
+
+    gui_rect(2, 0, BAR_W - 4, BAR_H, C_OUTLINE);
+    gui_rect(0, 2, BAR_W, BAR_H - 4, C_OUTLINE);
+    gui_rect(2, 2, BAR_W - 4, BAR_H - 4, C_RIM_LO);
+    gui_dither_vgrad(4, 4, BAR_W - 8, BAR_H - 8, C_VOID, C_TITLEBAR);
+    gui_rect(4, BAR_H - 6, BAR_W - 8, 2, C_YELLOW);
+    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
+    art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
+    gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, 7, 6, 1);
+
+    gui_control(&RB_BACK, &BTN_DARK, &ICON_BACK, NULL, C_ICE, NULL);
+    gui_control(&RB_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, NULL, C_OUTLINE, NULL);
+    gui_control(&RB_FWD, &BTN_DARK, &ICON_FWD, NULL, C_ICE, NULL);
+
+    int rate = sample_rate ? sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    gui_marquee(160, 9, 368, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
+    gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
+    char now_str[16], total[20];
+    fmt_time(now_str, sizeof(now_str), cur_sec);
+    fmt_time(total, sizeof(total), tot_sec);
+    int show = !paused || ((tick >> 3) & 1);
+    if (show) gui_small(454, 28, now_str, C_WHITE);
+    gui_small(454 + SMALL_W(now_str) + 2, 28, "/", C_MUTED);
+    gui_small(454 + SMALL_W(now_str) + 10, 28, total, C_DIM);
+
+    /* Twelve-band LED spectrum: each column shows the louder of two subbands */
+    gui_screen(536, 6, 76, 32);
+    for (int b = 0; b < 12; b++) {
+        float v = fmaxf(g_spec_bar[2 * b], g_spec_bar[2 * b + 1]) * 9.0f / SPEC_SEGS;
+        int lit = (int)(v + 0.5f);
+        for (int k = 0; k < 9; k++) {
+            uint32_t col = (k >= lit) ? C_SEG_OFF : (k >= 7) ? C_PINK : (k >= 5) ? C_ICE : (k >= 3) ? C_CYAN : C_BLUE;
+            gui_rect(540 + b * 6, 33 - k * 3, 4, 2, col);
+        }
+    }
+    gui_control(&RB_OPEN, &BTN_DARK, &ICON_EJECT, NULL, C_CYAN, NULL);
+    gui_control(&RB_RESTORE, &BTN_DARK, &ICON_RESTORE, NULL, C_ICE, NULL);
+    gui_control(&RB_CLOSE, &BTN_RED, &ICON_CLOSE, NULL, C_WHITE, NULL);
+}
+
 /* ============================================================================
  * WAYLAND / XWAYLAND RAW SOCKET WINDOW DRIVER
  * ============================================================================ */
@@ -1902,19 +4104,27 @@ typedef struct {
     uint32_t wid;
     uint32_t gcid;
     uint32_t root;
+    uint32_t bar_wid;          /* the minimized player's window */
     uint32_t atom_delete;
     uint32_t atom_moveresize;
-    uint32_t atom_change_state;
+    uint32_t atom_state, atom_above, atom_sticky;
     uint8_t shape_opcode;      /* SHAPE extension major opcode, 0 if absent */
     uint8_t depth;
     int mapped;
+    int screen_w;
+    int main_x, main_y;        /* where the full player was, to put it back there */
+    int n_mon;
+    int16_t mon[8][4];         /* monitor rectangles: x, y, width, height */
     uint8_t inbuf[4096];
     int inlen;
     struct termios orig_term;
     int orig_stdin_flags;
 } GuiWindow;
 
-static int g_gui_action = 0; /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Minimize, >=1000=Seek */
+/* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
+ * converter, 9=Converter button, 10+format=Pick output format, 20+i=Pick MP3
+ * bitrate, >=1000=Seek (per mille) */
+static int g_gui_action = 0;
 
 /* Fire an action and show its button pushed in for a few frames */
 static void gui_press(const GuiRect *r, int action) {
@@ -1928,11 +4138,30 @@ static int handle_mouse_click(int button, int mx, int my) {
     if (button == 4) { gui_press(&R_FWD, 4); return 1; }  /* wheel up */
     if (button == 5) { gui_press(&R_BACK, 3); return 1; } /* wheel down */
     if (button != 1) return 1;
+    if (g_bar_mode) {
+        if (in_rect(&RB_SEEK, mx, my)) { g_gui_action = 1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w; return 1; }
+        if (in_rect(&RB_BACK, mx, my))    { gui_press(&RB_BACK, 3); return 1; }
+        if (in_rect(&RB_PLAY, mx, my))    { gui_press(&RB_PLAY, 1); return 1; }
+        if (in_rect(&RB_FWD, mx, my))     { gui_press(&RB_FWD, 4); return 1; }
+        if (in_rect(&RB_OPEN, mx, my))    { gui_press(&RB_OPEN, 6); return 1; }
+        if (in_rect(&RB_RESTORE, mx, my)) { gui_press(&RB_RESTORE, 7); return 1; }
+        if (in_rect(&RB_CLOSE, mx, my))   { g_gui_action = 5; return 1; }
+        return 0;
+    }
     if (in_rect(&R_SEEK, mx, my)) {
         int pct = ((mx - R_SEEK.x) * 1000) / R_SEEK.w;
         g_gui_action = 1000 + pct;
         return 1;
     }
+    if (g_conv.open) {
+        if (in_rect(&R_CV_CLOSE, mx, my)) { gui_press(&R_CV_CLOSE, 8); return 1; }
+        if (in_rect(&R_CV_GO, mx, my))    { gui_press(&R_CV_GO, 9); return 1; }
+        for (int i = 0; i < FMT_COUNT; i++)
+            if (in_rect(&R_CV_FMT[i], mx, my)) { gui_press(&R_CV_FMT[i], 10 + FMT_ORDER[i]); return 1; }
+        for (int i = 0; i < 7 && g_conv.format == FMT_MP3; i++)
+            if (in_rect(&R_CV_KBPS[i], mx, my)) { gui_press(&R_CV_KBPS[i], 20 + i); return 1; }
+    }
+    if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }
     if (in_rect(&R_BACK, mx, my))  { gui_press(&R_BACK, 3); return 1; }
     if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
     if (in_rect(&R_FWD, mx, my))   { gui_press(&R_FWD, 4); return 1; }
@@ -2037,7 +4266,7 @@ static uint8_t x11_query_extension(int fd, const char *name) {
 }
 
 /* ChangeProperty (opcode 18), mode Replace */
-static void x11_set_property(GuiWindow *win, uint32_t prop, uint32_t type, int format,
+static void x11_set_property(GuiWindow *win, uint32_t wid, uint32_t prop, uint32_t type, int format,
                              const void *data, uint32_t n_items) {
     uint8_t req[128];
     uint32_t data_bytes = n_items * (uint32_t)(format / 8);
@@ -2046,13 +4275,30 @@ static void x11_set_property(GuiWindow *win, uint32_t prop, uint32_t type, int f
     memset(req, 0, sizeof(req));
     req[0] = 18;
     *(uint16_t *)&req[2]  = words;
-    *(uint32_t *)&req[4]  = win->wid;
+    *(uint32_t *)&req[4]  = wid;
     *(uint32_t *)&req[8]  = prop;
     *(uint32_t *)&req[12] = type;
     req[16] = (uint8_t)format;
     *(uint32_t *)&req[20] = n_items;
     memcpy(&req[24], data, data_bytes);
     x11_send(win->x11_fd, req, (size_t)words * 4);
+}
+
+/* The window on screen: the full player or the top bar */
+static uint32_t gui_active_wid(const GuiWindow *win) {
+    return g_bar_mode ? win->bar_wid : win->wid;
+}
+
+/* WM_NORMAL_HINTS: a fixed size, plus a position for the WM to honour when use_pos */
+static void x11_size_hints(GuiWindow *win, uint32_t wid, int w, int h, int x, int y, int use_pos) {
+    uint32_t hints[18];
+    memset(hints, 0, sizeof(hints));
+    hints[0] = (1 << 4) | (1 << 5) | (use_pos ? (1 << 0) | (1 << 2) : 0); /* PMinSize PMaxSize [USPosition PPosition] */
+    hints[1] = (uint32_t)x;
+    hints[2] = (uint32_t)y;
+    hints[3] = hints[5] = hints[7] = (uint32_t)w;
+    hints[4] = hints[6] = hints[8] = (uint32_t)h;
+    x11_set_property(win, wid, 40 /* WM_NORMAL_HINTS */, 41 /* WM_SIZE_HINTS */, 32, hints, 18);
 }
 
 /* SendEvent (opcode 25) of a format-32 ClientMessage about our window to the
@@ -2063,7 +4309,7 @@ static void x11_send_wm_message(GuiWindow *win, uint32_t type, const uint32_t da
     pkt[1] = win->root;
     pkt[2] = (1 << 19) | (1 << 20); /* SubstructureNotify | SubstructureRedirect */
     pkt[3] = 33 | (32 << 8);        /* ClientMessage, format 32 */
-    pkt[4] = win->wid;
+    pkt[4] = gui_active_wid(win);
     pkt[5] = type;
     memcpy(&pkt[6], data, 5 * sizeof(uint32_t));
     x11_send(win->x11_fd, pkt, sizeof(pkt));
@@ -2076,12 +4322,6 @@ static void x11_begin_move(GuiWindow *win, int root_x, int root_y) {
     x11_send(win->x11_fd, ungrab, sizeof(ungrab));
     uint32_t data[5] = { (uint32_t)root_x, (uint32_t)root_y, 8 /* MOVE */, 1 /* button */, 1 /* app */ };
     x11_send_wm_message(win, win->atom_moveresize, data);
-}
-
-static void gui_minimize(GuiWindow *win) {
-    if (win->mode != 1 || !win->atom_change_state) return;
-    uint32_t data[5] = { 3 /* IconicState */, 0, 0, 0, 0 };
-    x11_send_wm_message(win, win->atom_change_state, data);
 }
 
 /* ShapeRectangles (SHAPE minor 1): set the window's bounding shape to the drawn
@@ -2133,6 +4373,22 @@ static void x11_apply_shape(GuiWindow *win) {
     free(req);
 }
 
+/* The bar's shape: a rectangle with notched corners like the rest of the art */
+static void x11_shape_bar(GuiWindow *win) {
+    if (!win->shape_opcode) return;
+    uint8_t req[32];
+    uint16_t *rc = (uint16_t *)(req + 16);
+    req[0] = win->shape_opcode;
+    req[1] = 1;                    /* ShapeRectangles */
+    *(uint16_t *)&req[2] = 8;
+    req[4] = req[5] = req[6] = req[7] = 0; /* ShapeSet, ShapeBounding, UnSorted */
+    *(uint32_t *)&req[8] = win->bar_wid;
+    *(uint32_t *)&req[12] = 0;
+    rc[0] = 2; rc[1] = 0; rc[2] = BAR_W - 4; rc[3] = BAR_H;
+    rc[4] = 0; rc[5] = 2; rc[6] = BAR_W;     rc[7] = BAR_H - 4;
+    x11_send(win->x11_fd, req, sizeof(req));
+}
+
 static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return 0;
@@ -2178,11 +4434,13 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     uint32_t black_pixel = *(uint32_t *)&setup[screen_off + 12];
     uint32_t root_visual = *(uint32_t *)&setup[screen_off + 32];
     win->depth           = setup[screen_off + 38];
+    win->screen_w        = *(uint16_t *)&setup[screen_off + 20];
     free(setup);
 
     win->x11_fd = fd;
     win->wid    = res_base | 1;
     win->gcid   = res_base | 2;
+    win->bar_wid = res_base | 3;
     win->root   = root_win;
 
     /* CreateWindow + CreateGC */
@@ -2202,29 +4460,56 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     pkt[12] = win->wid;
     pkt[13] = 0;
     if (!x11_send(fd, pkt, sizeof(pkt))) { close(fd); return 0; }
+    pkt[1] = win->bar_wid;
+    pkt[3] = 0;
+    pkt[4] = BAR_W | (BAR_H << 16);
+    if (!x11_send(fd, pkt, 10 * 4)) { close(fd); return 0; } /* the top bar: same window, no GC */
 
     /* Window title, fixed size hints and the WM close-button protocol */
     const char *title = "MP3 Player";
-    x11_set_property(win, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
-    uint32_t hints[18];
-    memset(hints, 0, sizeof(hints));
-    hints[0] = (1 << 4) | (1 << 5); /* PMinSize | PMaxSize */
-    hints[5] = hints[7] = GUI_W;
-    hints[6] = hints[8] = GUI_H;
-    x11_set_property(win, 40 /* WM_NORMAL_HINTS */, 41 /* WM_SIZE_HINTS */, 32, hints, 18);
     uint32_t atom_protocols = x11_intern_atom(fd, "WM_PROTOCOLS");
     win->atom_delete = x11_intern_atom(fd, "WM_DELETE_WINDOW");
-    if (atom_protocols && win->atom_delete)
-        x11_set_property(win, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
-
     /* No WM title bar or border: the player draws its own frame and the art
      * pokes out of it, so the window is shaped instead (see x11_apply_shape) */
     uint32_t atom_motif = x11_intern_atom(fd, "_MOTIF_WM_HINTS");
     uint32_t motif[5] = { 2 /* MWM_HINTS_DECORATIONS */, 0, 0 /* none */, 0, 0 };
-    if (atom_motif) x11_set_property(win, atom_motif, atom_motif, 32, motif, 5);
-    win->atom_moveresize   = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
-    win->atom_change_state = x11_intern_atom(fd, "WM_CHANGE_STATE");
-    win->shape_opcode      = x11_query_extension(fd, "SHAPE");
+    for (int k = 0; k < 2; k++) {
+        uint32_t w = k ? win->bar_wid : win->wid;
+        x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
+        x11_size_hints(win, w, k ? BAR_W : GUI_W, k ? BAR_H : GUI_H, 0, 0, 0);
+        if (atom_protocols && win->atom_delete)
+            x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
+        if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
+    }
+    win->atom_moveresize = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
+    win->atom_state      = x11_intern_atom(fd, "_NET_WM_STATE");
+    win->atom_above      = x11_intern_atom(fd, "_NET_WM_STATE_ABOVE");
+    win->atom_sticky     = x11_intern_atom(fd, "_NET_WM_STATE_STICKY");
+    win->shape_opcode    = x11_query_extension(fd, "SHAPE");
+    x11_shape_bar(win);
+
+    /* Monitor rectangles (RandR 1.5 GetMonitors), so the top bar goes to the top
+     * of the monitor the player is on rather than the top of the whole desktop */
+    uint8_t randr = x11_query_extension(fd, "RANDR");
+    uint32_t version[3] = { randr | (0u << 8) | (3u << 16), 1, 5 }; /* RRQueryVersion 1.5 */
+    uint8_t rep[32];
+    if (randr && x11_send(fd, version, sizeof(version)) && x11_recv_all(fd, rep, 32) && rep[0] == 1 &&
+        *(uint32_t *)&rep[8] == 1 && *(uint32_t *)&rep[12] >= 5) {
+        uint32_t get[3] = { randr | (42u << 8) | (3u << 16), root_win, 1 }; /* RRGetMonitors, active only */
+        if (x11_send(fd, get, sizeof(get)) && x11_recv_all(fd, rep, 32) && rep[0] == 1) {
+            size_t extra = (size_t)(*(uint32_t *)&rep[4]) * 4;
+            uint8_t *body = (uint8_t *)malloc(extra + 1);
+            if (body && x11_recv_all(fd, body, extra)) {
+                int count = (int)*(uint32_t *)&rep[12];
+                size_t off = 0;
+                for (int m = 0; m < count && win->n_mon < 8 && off + 24 <= extra; m++) {
+                    memcpy(win->mon[win->n_mon++], body + off + 8, 4 * sizeof(int16_t));
+                    off += 24 + 4 * (size_t)*(uint16_t *)&body[off + 6];
+                }
+            }
+            free(body);
+        }
+    }
 
     /* MapWindow waits for the first frame, so the shape is in place before it shows */
     win->mode = 1;
@@ -2263,7 +4548,9 @@ static void gui_init(GuiWindow *win) {
 
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     uint8_t code = ev[0] & 0x7F;
-    if (code == 4 || code == 6) { /* ButtonPress, MotionNotify */
+    if (code == 0) {              /* Error */
+        fprintf(stderr, "X11 error %d on request %d.%d\n", ev[1], ev[10], *(const uint16_t *)&ev[8]);
+    } else if (code == 4 || code == 6) { /* ButtonPress, MotionNotify */
         g_mouse_x = *(const int16_t *)&ev[24];
         g_mouse_y = *(const int16_t *)&ev[26];
         if (code == 4 && !handle_mouse_click(ev[1], g_mouse_x, g_mouse_y))
@@ -2272,14 +4559,84 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
         uint8_t keycode = ev[1];
-        if (keycode == 65) gui_press(&R_PLAY, 1);       /* Space */
-        else if (keycode == 32) gui_press(&R_OPEN, 6);  /* O = Open File */
-        else if (keycode == 113) gui_press(&R_BACK, 3); /* Left */
-        else if (keycode == 114) gui_press(&R_FWD, 4);  /* Right */
-        else if (keycode == 24 || keycode == 9) g_gui_action = 5; /* Q / Esc */
+        int bar = g_bar_mode;
+        if (keycode == 65) gui_press(bar ? &RB_PLAY : &R_PLAY, 1);       /* Space */
+        else if (keycode == 32) gui_press(bar ? &RB_OPEN : &R_OPEN, 6);  /* O = Open File */
+        else if (keycode == 113) gui_press(bar ? &RB_BACK : &R_BACK, 3); /* Left */
+        else if (keycode == 114) gui_press(bar ? &RB_FWD : &R_FWD, 4);   /* Right */
+        else if (keycode == 58) gui_press(bar ? &RB_RESTORE : &R_MIN, 7); /* M = Mini bar */
+        else if (keycode == 54 && !bar) gui_press(&R_CONV, 8);           /* C = Converter */
+        else if (keycode == 9 && g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8); /* Esc closes the converter */
+        else if (keycode == 24 || keycode == 9) g_gui_action = 5;        /* Q / Esc */
     } else if (code == 33) {
         if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
     }
+}
+
+/* Send a request and wait for its 32-byte reply, handling any events queued ahead of it */
+static int x11_roundtrip(GuiWindow *win, const void *req, size_t len, uint8_t rep[32]) {
+    if (!x11_send(win->x11_fd, req, len)) return 0;
+    for (;;) {
+        while (win->inlen >= 32) {
+            uint8_t type = win->inbuf[0];
+            if (type == 1) memcpy(rep, win->inbuf, 32);
+            else           x11_handle_event(win, win->inbuf);
+            memmove(win->inbuf, win->inbuf + 32, (size_t)win->inlen - 32);
+            win->inlen -= 32;
+            if (type <= 1) return type == 1; /* reply, or the request's error */
+        }
+        ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen, sizeof(win->inbuf) - (size_t)win->inlen, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        win->inlen += (int)r;
+    }
+}
+
+/* Minimize: swap the full player for a slim bar at the top of the screen, kept
+ * above other windows and on every desktop; restore puts the player back where
+ * it was. Both are plain windows, so each keeps its own size and shape. */
+static void gui_set_bar(GuiWindow *win, int on) {
+    if (win->mode != 1 || on == g_bar_mode) return;
+    int fd = win->x11_fd;
+    g_mouse_x = g_mouse_y = -1;
+    if (on) {
+        uint32_t tc[4] = { 40 | (4 << 16), win->wid, win->root, 0 }; /* TranslateCoordinates to the root */
+        uint8_t rep[32];
+        if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
+            win->main_x = *(int16_t *)&rep[12];
+            win->main_y = *(int16_t *)&rep[14];
+        }
+        /* Centred over the player, at the top of its monitor (the whole desktop without RandR) */
+        int left = 0, top = 0, right = win->screen_w;
+        int cx = win->main_x + GUI_W / 2, cy = win->main_y + GUI_H / 2;
+        for (int m = 0; m < win->n_mon; m++) {
+            const int16_t *r = win->mon[m];
+            if (cx >= r[0] && cx < r[0] + (uint16_t)r[2] && cy >= r[1] && cy < r[1] + (uint16_t)r[3]) {
+                left = r[0];
+                top = r[1];
+                right = r[0] + (uint16_t)r[2];
+            }
+        }
+        int x = win->main_x + PANEL_X + (PANEL_W - BAR_W) / 2;
+        if (x > right - BAR_W) x = right - BAR_W;
+        if (x < left) x = left;
+        uint32_t move[5] = { 12 | (5 << 16), win->bar_wid, 0x3 /* x, y */, (uint32_t)x, (uint32_t)top }; /* ConfigureWindow */
+        x11_send(fd, move, sizeof(move));
+        x11_size_hints(win, win->bar_wid, BAR_W, BAR_H, x, top, 1);
+        uint32_t state[2] = { win->atom_above, win->atom_sticky };
+        if (win->atom_state) x11_set_property(win, win->bar_wid, win->atom_state, 4 /* ATOM */, 32, state, 2);
+        uint32_t unmap[2] = { 10 | (2 << 16), win->wid }, map[2] = { 8 | (2 << 16), win->bar_wid };
+        x11_send(fd, unmap, sizeof(unmap));
+        x11_send(fd, map, sizeof(map));
+    } else {
+        uint32_t unmap[2] = { 10 | (2 << 16), win->bar_wid }, map[2] = { 8 | (2 << 16), win->wid };
+        uint32_t move[5] = { 12 | (5 << 16), win->wid, 0x3, (uint32_t)win->main_x, (uint32_t)win->main_y };
+        x11_send(fd, unmap, sizeof(unmap));
+        x11_send(fd, move, sizeof(move));
+        x11_size_hints(win, win->wid, GUI_W, GUI_H, win->main_x, win->main_y, 1);
+        x11_send(fd, map, sizeof(map));
+    }
+    g_bar_mode = on;
 }
 
 static void gui_present_and_poll(GuiWindow *win) {
@@ -2291,12 +4648,13 @@ static void gui_present_and_poll(GuiWindow *win) {
             win->mapped = 1;
         }
         uint8_t hdr[24];
-        for (int y = 0; y < GUI_H; y += 50) {
-            int strip_h = (GUI_H - y < 50) ? GUI_H - y : 50;
+        int rows = g_bar_mode ? BAR_H : GUI_H; /* strips wider than the bar are clipped by the server */
+        for (int y = 0; y < rows; y += 50) {
+            int strip_h = (rows - y < 50) ? rows - y : 50;
             uint16_t words = (uint16_t)(6 + (GUI_W * strip_h));
             hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
             *(uint16_t *)&hdr[2]  = words;
-            *(uint32_t *)&hdr[4]  = win->wid;
+            *(uint32_t *)&hdr[4]  = gui_active_wid(win);
             *(uint32_t *)&hdr[8]  = win->gcid;
             *(uint16_t *)&hdr[12] = GUI_W;
             *(uint16_t *)&hdr[14] = strip_h;
@@ -2356,124 +4714,47 @@ static void gui_close(GuiWindow *win) {
  * TRACK LOADING, SEEKING & MAIN LOOP
  * ============================================================================ */
 
-typedef struct {
-    uint8_t *buf;
-    size_t *offsets;
-    int total_frames;
-    Mp3FrameHeader first_hdr;
-    char title[96];
-} Mp3Track;
-
-/* A Xing/Info/VBRI frame carries encoder metadata, not audio */
-static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr) {
-    if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
-    /* Encoders disagree on whether the tag sits after the CRC word, so try both */
-    for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
-        const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
-        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) return 1;
-    }
-    return !memcmp(frame + 36, "VBRI", 4);
-}
-
-/* Load an MP3 file into memory and index all MPEG-1 Layer III frames */
-static int load_mp3_file(const char *path, Mp3Track *trk) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsize < 128) { fclose(f); return 0; }
-    size_t file_size = (size_t)fsize;
-
-    uint8_t *buf = (uint8_t *)malloc(file_size + 8);
-    if (!buf || fread(buf, 1, file_size, f) != file_size) {
-        free(buf); fclose(f); return 0;
-    }
-    fclose(f);
-    memset(buf + file_size, 0, 8);
-
-    char title[96];
-    const char *slash = strrchr(path, '/');
-    snprintf(title, sizeof(title), "%s", slash ? slash + 1 : path);
-    char *ext = strrchr(title, '.');
-    if (ext && ext != title && strcasecmp(ext, ".mp3") == 0) *ext = '\0';
-    size_t offset = parse_id3v2(buf, file_size, title, sizeof(title));
-
-    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
-    if (!offs) { free(buf); return 0; }
-    int count = 0, in_sync = 0;
-    Mp3FrameHeader first = { 0 };
-    while (offset + 4 <= file_size) {
-        Mp3FrameHeader hdr, next;
-        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size) {
-            offset++;
-            in_sync = 0;
-            continue;
-        }
-        /* While searching for sync, demand that the following frame lines up too */
-        size_t next_off = offset + (size_t)hdr.frame_size;
-        if (!in_sync && next_off + 4 <= file_size &&
-            (!parse_frame_header(&buf[next_off], &next) || next.sample_rate != hdr.sample_rate)) {
-            offset++;
-            continue;
-        }
-        in_sync = 1;
-        if (count == 0 && is_info_frame(&buf[offset], &hdr)) {
-            offset = next_off;
-            continue;
-        }
-        if (count == 0) first = hdr;
-        offs[count++] = offset;
-        offset = next_off;
-    }
-    if (count == 0) { free(offs); free(buf); return 0; }
-
-    free(trk->buf);
-    free(trk->offsets);
-    trk->buf          = buf;
-    trk->offsets      = offs;
-    trk->total_frames = count;
-    trk->first_hdr    = first;
-    snprintf(trk->title, sizeof(trk->title), "%s", title);
-    return 1;
-}
-
-static int decode_track_frame(Mp3Decoder *dec, const Mp3Track *trk, int idx, Mp3FrameHeader *hdr) {
-    const uint8_t *frame = &trk->buf[trk->offsets[idx]];
-    if (!parse_frame_header(frame, hdr)) return 0;
-    return decode_mp3_frame(dec, frame, hdr);
-}
-
-/* Jump to a frame, pre-decoding the frames before it so the bit reservoir is primed */
-static int seek_track(Mp3Decoder *dec, const Mp3Track *trk, int target) {
-    if (target < 0) target = 0;
-    if (target >= trk->total_frames) target = trk->total_frames - 1;
-    dec->res_len = 0;
-    for (int f = (target > 2) ? target - 2 : 0; f < target; f++) {
-        Mp3FrameHeader hdr;
-        decode_track_frame(dec, trk, f, &hdr);
-    }
-    return target;
-}
-
+/* Headless decode of any supported file to raw s16le PCM */
 static int decode_to_file(const char *in_path, const char *out_path) {
-    Mp3Track trk;
+    Track trk;
     memset(&trk, 0, sizeof(trk));
-    if (!load_mp3_file(in_path, &trk)) { fprintf(stderr, "cannot load %s\n", in_path); return 1; }
+    if (!load_track(in_path, &trk)) { fprintf(stderr, "cannot load %s\n", in_path); return 1; }
     FILE *out = fopen(out_path, "wb");
-    if (!out) { fprintf(stderr, "cannot write %s\n", out_path); return 1; }
+    if (!out) { fprintf(stderr, "cannot write %s\n", out_path); track_free(&trk); return 1; }
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    static int32_t blk[1152 * 2];
+    int16_t pcm[1152 * 2];
     for (int i = 0; i < trk.total_frames; i++) {
-        Mp3FrameHeader hdr;
-        decode_track_frame(dec, &trk, i, &hdr);
-        fwrite(dec->pcm_out, sizeof(int16_t), (size_t)1152 * hdr.channels, out);
+        int n = track_read_block(&trk, dec, i, blk);
+        for (int k = 0; k < n * trk.channels; k++) pcm[k] = (int16_t)to16(blk[k]);
+        fwrite(pcm, sizeof(int16_t), (size_t)n * trk.channels, out);
     }
-    fprintf(stderr, "%s: %d frames, %d Hz, %d ch\n", trk.title, trk.total_frames,
-            trk.first_hdr.sample_rate, trk.first_hdr.channels);
+    fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
+            trk.sample_rate, trk.channels);
     fclose(out);
     free(dec);
-    free(trk.offsets);
-    free(trk.buf);
+    track_free(&trk);
+    return 0;
+}
+
+/* Headless conversion: the output format follows the output file's extension */
+static int convert_cli(const char *in_path, const char *out_path, int kbps) {
+    int format = format_from_path(out_path);
+    if (format < 0) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
+    int valid = 0;
+    for (int b = 1; b < 15; b++) valid |= (BITRATE_TAB[b] == kbps);
+    if (format == FMT_MP3 && !valid) { fprintf(stderr, "MP3 bitrates: 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n"); return 1; }
+    char err[96] = "";
+    double t0 = now_seconds();
+    if (!convert_file(in_path, out_path, format, kbps, -1, err, sizeof(err))) {
+        fprintf(stderr, "%s -> %s: %s\n", in_path, out_path, err);
+        return 1;
+    }
+    struct stat in_st, out_st;
+    if (stat(in_path, &in_st) == 0 && stat(out_path, &out_st) == 0)
+        fprintf(stderr, "%s -> %s: %.1f MB -> %.1f MB (%.0f%%) in %.1f s\n", in_path, out_path,
+                in_st.st_size / 1048576.0, out_st.st_size / 1048576.0,
+                100.0 * out_st.st_size / (in_st.st_size ? in_st.st_size : 1), now_seconds() - t0);
     return 0;
 }
 
@@ -2499,8 +4780,8 @@ static void picker_open(FilePicker *pk) {
         /* exec replaces the shell, so killing pid closes the dialog itself */
         execl("/bin/sh", "sh", "-c",
               "exec 2>/dev/null; "
-              "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" '*.mp3 *.MP3'; "
-              "elif command -v zenity >/dev/null; then exec zenity --file-selection --file-filter='*.mp3 *.MP3'; fi",
+              "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF)'; "
+              "elif command -v zenity >/dev/null; then exec zenity --file-selection --file-filter='Audio | *.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF'; fi",
               (char *)NULL);
         _exit(127);
     }
@@ -2552,24 +4833,28 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
+    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 192);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    Mp3Track trk;
+    Track trk;
     memset(&trk, 0, sizeof(trk));
     Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
     trk.first_hdr = demo_hdr;
-    snprintf(trk.title, sizeof(trk.title), "PRESS O TO OPEN AN MP3 - SYNTH DEMO");
+    trk.sample_rate = 44100;
+    trk.channels = 2;
+    snprintf(trk.title, sizeof(trk.title), "PRESS O TO OPEN A FILE - SYNTH DEMO");
+    snprintf(trk.kind, sizeof(trk.kind), "SYNTH DEMO");
 
-    if (argc >= 2 && !load_mp3_file(argv[1], &trk))
-        fprintf(stderr, "Could not load '%s' as an MPEG-1 Layer III file\n", argv[1]);
+    if (argc >= 2 && !load_track(argv[1], &trk))
+        fprintf(stderr, "Could not load '%s' (MP3, WAV, AIFF and FLAC are supported)\n", argv[1]);
 
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
     RawAudioOut ao;
     GuiWindow gui;
 
-    audio_init(&ao, trk.first_hdr.sample_rate, trk.first_hdr.channels);
+    audio_init(&ao, trk.sample_rate, trk.channels);
     gui_init(&gui);
 
     int cur_frame = 0;
@@ -2583,7 +4868,7 @@ int main(int argc, char *argv[]) {
         int active_total = (trk.total_frames > 0) ? trk.total_frames : demo_frames;
 
         if (!paused) {
-            if (trk.total_frames > 0) decode_track_frame(dec, &trk, cur_frame, &hdr);
+            if (trk.total_frames > 0) track_play_block(&trk, dec, cur_frame, &hdr);
             else                      run_demo_dsp_frame(dec, &hdr, cur_frame);
 
             if (!audio_write(&ao, dec->pcm_out, 1152, hdr.channels)) {
@@ -2603,10 +4888,12 @@ int main(int argc, char *argv[]) {
         }
 
         if (paused || (cur_frame & 1) == 0) {
-            render_gui_frame(dec, &hdr, trk.title, cur_frame, active_total, paused, picker.pid > 0);
+            if (g_bar_mode) render_bar_frame(dec, &trk, cur_frame, active_total, hdr.sample_rate, paused);
+            else            render_gui_frame(dec, &hdr, &trk, cur_frame, active_total, paused, picker.pid > 0);
             gui_present_and_poll(&gui);
         }
 
+        const char *to_load = NULL;
         if (g_gui_action != 0) {
             int act = g_gui_action;
             g_gui_action = 0;
@@ -2617,8 +4904,19 @@ int main(int argc, char *argv[]) {
             else if (act == 4) { target = cur_frame + skip; do_seek = 1; }
             else if (act == 5) break;
             else if (act == 6) picker_open(&picker);
-            else if (act == 7) gui_minimize(&gui);
-            else if (act >= 1000) {
+            else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
+            else if (act == 8) g_conv.open = !g_conv.open;
+            else if (act == 9) {
+                if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
+                else if (g_conv.state == CONV_DONE) to_load = g_conv.out_path; /* hear the result */
+                else                                conv_start(&g_conv, &trk);
+            } else if (act >= 10 && act < 10 + FMT_COUNT && g_conv.state != CONV_RUNNING) {
+                g_conv.format = act - 10;
+                g_conv.state = CONV_IDLE;
+            } else if (act >= 20 && act < 27 && g_conv.state != CONV_RUNNING) {
+                g_conv.kbps_i = act - 20;
+                g_conv.state = CONV_IDLE;
+            } else if (act >= 1000) {
                 target = (int)(((long)active_total * (act - 1000)) / 1000);
                 do_seek = 1;
             }
@@ -2629,24 +4927,26 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (picker_poll(&picker) && load_mp3_file(picker.path, &trk)) {
+        conv_poll(&g_conv);
+        if (picker_poll(&picker)) to_load = picker.path;
+        if (to_load && load_track(to_load, &trk)) {
             cur_frame = 0;
             memset(dec, 0, sizeof(*dec));
-            if (ao.sample_rate != trk.first_hdr.sample_rate ||
-                ao.channels != trk.first_hdr.channels || ao.broken) {
+            if (ao.sample_rate != trk.sample_rate || ao.channels != trk.channels || ao.broken) {
                 audio_close(&ao);
-                audio_init(&ao, trk.first_hdr.sample_rate, trk.first_hdr.channels);
+                audio_init(&ao, trk.sample_rate, trk.channels);
             }
+            if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
             next_deadline = now_seconds();
         }
     }
 
     picker_cancel(&picker);
+    conv_cancel(&g_conv);
 
     gui_close(&gui);
     audio_close(&ao);
     free(dec);
-    free(trk.offsets);
-    free(trk.buf);
+    track_free(&trk);
     return 0;
 }
