@@ -4060,6 +4060,16 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     const int ox = PANEL_X, oy = PANEL_Y;
     memset(g_fb, 0, sizeof(g_fb));
 
+    /* Opaque deep-space backdrop over the whole window. KWin shows the topmost
+     * window's raw pixels on screen, ignoring the shape and alpha, so a cut-away
+     * margin turned into a black box; with every pixel drawn there is nothing to
+     * cut away. The art still breaks out of the panel into this sky. */
+    gui_dither_vgrad(0, 0, GUI_W, GUI_H, 0x02030A, 0x0A1232);
+    gui_rect(0, 0, GUI_W, 2, C_OUTLINE);
+    gui_rect(0, GUI_H - 2, GUI_W, 2, C_OUTLINE);
+    gui_rect(0, 0, 2, GUI_H, C_OUTLINE);
+    gui_rect(GUI_W - 2, 0, 2, GUI_H, C_OUTLINE);
+
     /* Hard pixel drop shadow, helmet-metal frame, night sky over the moon */
     gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
     gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
@@ -4251,6 +4261,7 @@ static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_fr
     if (g_pressed_frames > 0) g_pressed_frames--;
     spectrum_update(dec);
     memset(g_fb, 0, sizeof(uint32_t) * GUI_W * BAR_H);
+    gui_rect(0, 0, BAR_W, BAR_H, C_OUTLINE); /* opaque corners too */
 
     gui_rect(2, 0, BAR_W - 4, BAR_H, C_OUTLINE);
     gui_rect(0, 2, BAR_W, BAR_H - 4, C_OUTLINE);
