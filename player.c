@@ -4060,15 +4060,6 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     const int ox = PANEL_X, oy = PANEL_Y;
     memset(g_fb, 0, sizeof(g_fb));
 
-    /* Opaque deep-space backdrop over the whole window. KWin shows the topmost
-     * window's raw pixels on screen, ignoring the shape and alpha, so a cut-away
-     * margin turned into a black box; with every pixel drawn there is nothing to
-     * cut away. The art still breaks out of the panel into this sky. */
-    gui_dither_vgrad(0, 0, GUI_W, GUI_H, 0x02030A, 0x0A1232);
-    gui_rect(0, 0, GUI_W, 2, C_OUTLINE);
-    gui_rect(0, GUI_H - 2, GUI_W, 2, C_OUTLINE);
-    gui_rect(0, 0, 2, GUI_H, C_OUTLINE);
-    gui_rect(GUI_W - 2, 0, 2, GUI_H, C_OUTLINE);
 
     /* Hard pixel drop shadow, helmet-metal frame, night sky over the moon */
     gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
@@ -4261,7 +4252,6 @@ static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_fr
     if (g_pressed_frames > 0) g_pressed_frames--;
     spectrum_update(dec);
     memset(g_fb, 0, sizeof(uint32_t) * GUI_W * BAR_H);
-    gui_rect(0, 0, BAR_W, BAR_H, C_OUTLINE); /* opaque corners too */
 
     gui_rect(2, 0, BAR_W - 4, BAR_H, C_OUTLINE);
     gui_rect(0, 2, BAR_W, BAR_H - 4, C_OUTLINE);
@@ -4583,6 +4573,8 @@ static void x11_apply_shape(GuiWindow *win) {
     *(uint32_t *)&req[8] = win->wid;
     *(uint32_t *)&req[12] = 0;     /* x, y offset */
     x11_send(win->x11_fd, req, 16 + (size_t)n * 8);
+    req[5] = 1;                    /* ShapeClip */
+    x11_send(win->x11_fd, req, 16 + (size_t)n * 8);
     free(req);
 }
 
@@ -4599,6 +4591,8 @@ static void x11_shape_bar(GuiWindow *win) {
     *(uint32_t *)&req[12] = 0;
     rc[0] = 2; rc[1] = 0; rc[2] = BAR_W - 4; rc[3] = BAR_H;
     rc[4] = 0; rc[5] = 2; rc[6] = BAR_W;     rc[7] = BAR_H - 4;
+    x11_send(win->x11_fd, req, sizeof(req));
+    req[5] = 1;                    /* ShapeClip */
     x11_send(win->x11_fd, req, sizeof(req));
 }
 
@@ -4721,13 +4715,21 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
     }
-    /* Just under full opacity (99.98%, invisible): a fully opaque topmost window
-     * lets KWin skip drawing what is behind it, or scan it out directly, and both
-     * ignore the window shape, so the cut-away margin turned into a black box
-     * whenever the player was in front. A translucent window is always blended. */
-    uint32_t atom_opacity = x11_intern_atom(fd, "_NET_WM_WINDOW_OPACITY"), opacity = 0xFFF00000u;
-    for (int k = 0; atom_opacity && k < 2; k++)
-        x11_set_property(win, k ? win->bar_wid : win->wid, atom_opacity, 6 /* CARDINAL */, 32, &opacity, 1);
+    /* Tell the window manager about our custom frame extents so it treats the
+     * panel as the content area and does not draw its own borders, shadows, or
+     * inactive window boxes around the outer transparent bounding box. */
+    uint32_t atom_gtk_frame = x11_intern_atom(fd, "_GTK_FRAME_EXTENTS");
+    if (atom_gtk_frame) {
+        uint32_t extents[4] = { PANEL_X, GUI_W - (PANEL_X + PANEL_W), PANEL_Y, GUI_H - (PANEL_Y + PANEL_H) };
+        x11_set_property(win, win->wid, atom_gtk_frame, 6 /* CARDINAL */, 32, extents, 4);
+    }
+    uint32_t atom_type = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE");
+    uint32_t atom_type_normal = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE_NORMAL");
+    uint32_t atom_type_util = x11_intern_atom(fd, "_NET_WM_WINDOW_TYPE_UTILITY");
+    if (atom_type && atom_type_normal)
+        x11_set_property(win, win->wid, atom_type, 4 /* ATOM */, 32, &atom_type_normal, 1);
+    if (atom_type && atom_type_util)
+        x11_set_property(win, win->bar_wid, atom_type, 4 /* ATOM */, 32, &atom_type_util, 1);
     win->atom_moveresize = x11_intern_atom(fd, "_NET_WM_MOVERESIZE");
     win->atom_state      = x11_intern_atom(fd, "_NET_WM_STATE");
     win->atom_above      = x11_intern_atom(fd, "_NET_WM_STATE_ABOVE");
