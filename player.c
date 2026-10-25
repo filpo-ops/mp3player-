@@ -3,7 +3,6 @@
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
  * Compile: gcc player.c -o mp3_player -lm -O2
- * Art:     python3 make_art.py wallpaper.jpg pixel_art.h   (regenerates the sprites)
  * Run:     ./mp3_player [file.mp3]
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
@@ -13,6 +12,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <strings.h>
 #include <math.h>
 #include <time.h>
 #include <errno.h>
@@ -1054,8 +1054,8 @@ static int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const M
         for (int sb = 0; sb < 32; sb++) {
             float e = 0.0f;
             for (int k = 0; k < 18; k++) e += fabsf(xr[0][sb * 18 + k]);
-            /* -80 dB .. -10 dB of subband magnitude mapped onto the bar height */
-            float norm = (20.0f * log10f(e + 1e-6f) + 80.0f) / 70.0f;
+            /* -55 dB .. -5 dB of subband magnitude mapped onto the bar height */
+            float norm = (20.0f * log10f(e + 1e-6f) + 55.0f) / 50.0f;
             if (norm < 0.0f) norm = 0.0f;
             if (norm > 1.0f) norm = 1.0f;
             dec->subband_energy[sb] = dec->subband_energy[sb] * 0.65f + norm * 0.35f;
@@ -1178,6 +1178,12 @@ static void audio_close(RawAudioOut *ao) {
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
  * ============================================================================ */
 
+static double now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
 static uint32_t g_fb[GUI_W * GUI_H];
 /* Set for every pixel ever drawn; becomes the window's shape */
 static uint8_t g_cover[GUI_W * GUI_H];
@@ -1189,7 +1195,9 @@ static uint8_t g_cover[GUI_W * GUI_H];
 #define C_OUTLINE   0x060918
 #define C_SKY       0x14245C
 #define C_TITLEBAR  0x0B1638
+#define C_SCREEN    0x040818
 #define C_PANEL     0x0A1230
+#define C_PANEL_HOV 0x172A64
 #define C_PANEL_HI  0x2B4A8A
 #define C_PANEL_LO  0x060C24
 #define C_SEG_OFF   0x121E44
@@ -1198,10 +1206,18 @@ static uint8_t g_cover[GUI_W * GUI_H];
 #define C_WHITE     0xF2F8FF
 #define C_ICE       0xDDF3FF
 #define C_DIM       0x8FB3E8
+#define C_MUTED     0x5470B0
 #define C_CYAN      0x68D1FA
 #define C_BLUE      0x2B6BE8
+#define C_BLUE_LO   0x1A3F9A
 #define C_YELLOW    0xF3E600
+#define C_YELLOW_HI 0xFFF7A0
+#define C_YELLOW_LO 0x9C8F00
+#define C_LCD_GLOW  0x383913
+#define C_LCD_OFF   0x10183A
 #define C_PINK      0xFF6FA8
+#define C_RED       0xD02A64
+#define C_RED_LO    0x7A0F38
 #define C_LIME      0xC6F45B
 
 typedef struct { int x, y, w, h; } GuiRect;
@@ -1217,10 +1233,25 @@ static const GuiRect R_FWD   = PANEL_RECT(298, 356, 100, 48);
 static const GuiRect R_OPEN  = PANEL_RECT(406, 356, 190, 48);
 static const GuiRect R_QUIT  = PANEL_RECT(604, 356, 104, 48);
 
+/* Everything is drawn through gui_rect, clipped to g_clip */
+static const GuiRect FULL_CLIP = { 0, 0, GUI_W, GUI_H };
+static GuiRect g_clip = { 0, 0, GUI_W, GUI_H };
+
+/* Pointer position for hover effects (-1 while outside the window), and the
+ * control that was just used, drawn pushed in for a few frames */
+static int g_mouse_x = -1, g_mouse_y = -1;
+static const GuiRect *g_pressed;
+static int g_pressed_frames;
+
 static int in_rect(const GuiRect *r, int x, int y) {
     return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
 }
 
+static int gui_hover(const GuiRect *r) {
+    return in_rect(r, g_mouse_x, g_mouse_y);
+}
+
+/* Chunky 8x8 capitals for titles and headings, ASCII 32..95 */
 static const uint64_t FONT_8X8[64] = {
     0x0000000000000000ULL, 0x183C3C1818001800ULL, 0x6C6C240000000000ULL, 0x6C6CFE6C6CFE6C00ULL,
     0x183E603C067C1800ULL, 0x00C6CC183066C600ULL, 0x386C3876DCCE7600ULL, 0x1818300000000000ULL,
@@ -1240,14 +1271,62 @@ static const uint64_t FONT_8X8[64] = {
     0xC06030180C060200ULL, 0x3C0C0C0C0C0C3C00ULL, 0x10386CC600000000ULL, 0x00000000000000FFULL
 };
 
+/* Small 5x7 font with lower case and a descender row, ASCII 32..126;
+ * one byte per row, top row in the high byte, bit 4 = left column */
+static const uint64_t FONT_5X8[95] = {
+    0x0000000000000000ULL, 0x0404040404000400ULL, 0x0A0A000000000000ULL, 0x0A0A1F0A1F0A0A00ULL,
+    0x040F140E051E0400ULL, 0x1819020408130300ULL, 0x0C12140815120D00ULL, 0x0404080000000000ULL,
+    0x0204080808040200ULL, 0x0804020202040800ULL, 0x0004150E15040000ULL, 0x0004041F04040000ULL,
+    0x00000000000C0408ULL, 0x0000001F00000000ULL, 0x00000000000C0C00ULL, 0x0001020408100000ULL,
+    0x0E11131519110E00ULL, 0x040C040404040E00ULL, 0x0E11010204081F00ULL, 0x1F02040201110E00ULL,
+    0x02060A121F020200ULL, 0x1F101E0101110E00ULL, 0x0608101E11110E00ULL, 0x1F01020408080800ULL,
+    0x0E11110E11110E00ULL, 0x0E11110F01020C00ULL, 0x000C0C000C0C0000ULL, 0x000C0C000C040800ULL,
+    0x0204081008040200ULL, 0x00001F001F000000ULL, 0x0804020102040800ULL, 0x0E11010204000400ULL,
+    0x0E11010D15150E00ULL, 0x0E1111111F111100ULL, 0x1E11111E11111E00ULL, 0x0E11101010110E00ULL,
+    0x1C12111111121C00ULL, 0x1F10101E10101F00ULL, 0x1F10101E10101000ULL, 0x0E11101711110F00ULL,
+    0x1111111F11111100ULL, 0x0E04040404040E00ULL, 0x0702020202120C00ULL, 0x1112141814121100ULL,
+    0x1010101010101F00ULL, 0x111B151511111100ULL, 0x1111191513111100ULL, 0x0E11111111110E00ULL,
+    0x1E11111E10101000ULL, 0x0E11111115120D00ULL, 0x1E11111E14121100ULL, 0x0F10100E01011E00ULL,
+    0x1F04040404040400ULL, 0x1111111111110E00ULL, 0x11111111110A0400ULL, 0x1111111515150A00ULL,
+    0x11110A040A111100ULL, 0x1111110A04040400ULL, 0x1F01020408101F00ULL, 0x0E08080808080E00ULL,
+    0x0010080402010000ULL, 0x0E02020202020E00ULL, 0x040A110000000000ULL, 0x0000000000001F00ULL,
+    0x0804020000000000ULL, 0x00000E010F110F00ULL, 0x1010161911111E00ULL, 0x00000E1010110E00ULL,
+    0x01010D1311110F00ULL, 0x00000E111F100E00ULL, 0x0609081C08080800ULL, 0x00000F11110F010EULL,
+    0x1010161911111100ULL, 0x04000C0404040E00ULL, 0x020006020202120CULL, 0x1010121418141200ULL,
+    0x0C04040404040E00ULL, 0x00001A1515111100ULL, 0x0000161911111100ULL, 0x00000E1111110E00ULL,
+    0x00001E11111E1010ULL, 0x00000F11110F0101ULL, 0x0000161910101000ULL, 0x00000F100E011E00ULL,
+    0x08081C0808090600ULL, 0x0000111111130D00ULL, 0x00001111110A0400ULL, 0x0000111115150A00ULL,
+    0x0000110A040A1100ULL, 0x00001111110F010EULL, 0x00001F0204081F00ULL, 0x0204040804040200ULL,
+    0x0404040404040400ULL, 0x0804040204040800ULL, 0x0000081502000000ULL
+};
+
+#define TEXT_W(s, scale) ((int)strlen(s) * 9 * (scale) - (scale))
+#define SMALL_W(s)       ((int)strlen(s) * 6 - 1)
+
+/* Monochrome icons, '#' = ink, drawn on the 2 px art grid */
+typedef struct { int w, h; const char *rows[9]; } Icon;
+static const Icon ICON_PLAY  = { 5, 9, { "#....", "##...", "###..", "####.", "#####", "####.", "###..", "##...", "#...." } };
+static const Icon ICON_PAUSE = { 6, 9, { "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##" } };
+static const Icon ICON_BACK  = { 10, 9, { "....#....#", "...##...##", "..###..###", ".####.####", "##########",
+                                          ".####.####", "..###..###", "...##...##", "....#....#" } };
+static const Icon ICON_FWD   = { 10, 9, { "#....#....", "##...##...", "###..###..", "####.####.", "##########",
+                                          "####.####.", "###..###..", "##...##...", "#....#...." } };
+static const Icon ICON_EJECT = { 9, 8, { "....#....", "...###...", "..#####..", ".#######.", "#########",
+                                         ".........", "#########", "#########" } };
+static const Icon ICON_POWER = { 9, 9, { "....#....", ".#..#..#.", "#...#...#", "#...#...#", "#.......#",
+                                         "#.......#", "#.......#", ".#.....#.", "..#####.." } };
+static const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
+static const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
+
+static const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+
 static void gui_rect(int x, int y, int w, int h, uint32_t col) {
-    for (int py = y; py < y + h; py++) {
-        if (py < 0 || py >= GUI_H) continue;
-        for (int px = x; px < x + w; px++) {
-            if (px >= 0 && px < GUI_W) {
-                g_fb[py * GUI_W + px] = col;
-                g_cover[py * GUI_W + px] = 1;
-            }
+    int x0 = x > g_clip.x ? x : g_clip.x, x1 = x + w < g_clip.x + g_clip.w ? x + w : g_clip.x + g_clip.w;
+    int y0 = y > g_clip.y ? y : g_clip.y, y1 = y + h < g_clip.y + g_clip.h ? y + h : g_clip.y + g_clip.h;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            g_fb[py * GUI_W + px] = col;
+            g_cover[py * GUI_W + px] = 1;
         }
     }
 }
@@ -1265,6 +1344,13 @@ static void gui_panel(int x, int y, int w, int h, uint32_t fill, uint32_t border
     }
 }
 
+/* Recessed display glass: shadowed top-left edge, lit bottom-right edge */
+static void gui_screen(int x, int y, int w, int h) {
+    gui_rect(x, y, w, h, C_PANEL_HI);
+    gui_rect(x, y, w - 2, h - 2, C_OUTLINE);
+    gui_rect(x + 2, y + 2, w - 4, h - 4, C_SCREEN);
+}
+
 /* Draw a palette-indexed sprite from pixel_art.h, each art pixel scale x scale */
 static void gui_sprite(const Sprite *s, int x, int y, int scale) {
     for (int r = 0; r < s->h; r++) {
@@ -1277,9 +1363,21 @@ static void gui_sprite(const Sprite *s, int x, int y, int scale) {
     }
 }
 
+/* Draw a w x h bitmap where 0 is transparent and 0xFF000000 | rgb is opaque */
+static void gui_bitmap(const uint32_t *px, int w, int h, int x, int y, int scale) {
+    for (int r = 0; r < h; r++)
+        for (int c = 0; c < w; c++)
+            if (px[r * w + c]) gui_rect(x + c * scale, y + r * scale, scale, scale, px[r * w + c] & 0xFFFFFF);
+}
+
+static void gui_icon(const Icon *ic, int x, int y, uint32_t col, int scale) {
+    for (int r = 0; r < ic->h; r++)
+        for (int c = 0; c < ic->w; c++)
+            if (ic->rows[r][c] == '#') gui_rect(x + c * scale, y + r * scale, scale, scale, col);
+}
+
 /* Vertical gradient in 2x2 art pixels, ordered-dithered between two colors */
 static void gui_dither_vgrad(int x, int y, int w, int h, uint32_t top, uint32_t bottom) {
-    static const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
     for (int py = 0; py < h; py += 2) {
         int level = py * 17 / h;
         for (int px = 0; px < w; px += 2)
@@ -1287,21 +1385,28 @@ static void gui_dither_vgrad(int x, int y, int w, int h, uint32_t top, uint32_t 
     }
 }
 
+/* One glyph of 8 row bytes packed in a uint64, bit (bits - 1) = left column */
+static void gui_glyph(int x, int y, uint64_t glyph, int bits, uint32_t col, int scale) {
+    for (int r = 0; r < 8; r++) {
+        uint8_t row = (uint8_t)(glyph >> ((7 - r) * 8));
+        for (int c = 0; c < bits; c++)
+            if (row & (1 << (bits - 1 - c))) gui_rect(x + c * scale, y + r * scale, scale, scale, col);
+    }
+}
+
 static void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
-    while (*str) {
-        char c = *str++;
+    for (; *str; str++, x += 9 * scale) {
+        char c = *str;
         if (c >= 'a' && c <= 'z') c -= 32;
-        if (c < 32 || c > 95) c = (c == '|') ? 1 : '?';
-        uint64_t glyph = (c == 1) ? 0x1818181818181818ULL : FONT_8X8[c - 32];
-        for (int r = 0; r < 8; r++) {
-            uint8_t row = (uint8_t)((glyph >> ((7 - r) * 8)) & 0xFF);
-            for (int col_i = 0; col_i < 8; col_i++) {
-                if (row & (0x80 >> col_i)) {
-                    gui_rect(x + col_i * scale, y + r * scale, scale, scale, col);
-                }
-            }
-        }
-        x += 8 * scale + scale;
+        uint64_t glyph = (c == '|') ? 0x1818181818181818ULL : FONT_8X8[(c < 32 || c > 95) ? '?' - 32 : c - 32];
+        gui_glyph(x, y, glyph, 8, col, scale);
+    }
+}
+
+static void gui_small(int x, int y, const char *str, uint32_t col) {
+    for (; *str; str++, x += 6) {
+        char c = *str;
+        gui_glyph(x, y, FONT_5X8[(c < 32 || c > 126) ? '?' - 32 : c - 32], 5, col, 1);
     }
 }
 
@@ -1320,30 +1425,87 @@ static void gui_line(int x0, int y0, int x1, int y1, uint32_t col, int size) {
 }
 
 /* Title text with the cyan / pink chromatic split from the wallpaper */
-static void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale) {
-    gui_text(x - scale, y, str, C_CYAN, scale);
-    gui_text(x + scale, y, str, C_PINK, scale);
+static void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale, int split) {
+    gui_text(x - split, y, str, C_CYAN, scale);
+    gui_text(x + split, y, str, C_PINK, scale);
     gui_text(x, y, str, col, scale);
 }
 
-/* Pixel button: dark outline with notched corners, light top-left bevel, dark bottom-right */
-static void gui_button(const GuiRect *r, uint32_t face, uint32_t light, uint32_t dark,
-                       const char *label, uint32_t text_col) {
+typedef struct { uint32_t face, hover, light, dark, hint; } ButtonStyle;
+static const ButtonStyle BTN_DARK   = { C_PANEL, C_PANEL_HOV, C_PANEL_HI, C_PANEL_LO, C_MUTED };
+static const ButtonStyle BTN_YELLOW = { C_YELLOW, 0xFFF35A, C_YELLOW_HI, C_YELLOW_LO, C_YELLOW_LO };
+static const ButtonStyle BTN_RED    = { C_RED, 0xE8407A, C_PINK, C_RED_LO, C_RED_LO };
+
+/* Pixel button: dark outline with notched corners, light top-left bevel, dark
+ * bottom-right; brighter under the pointer, bevel flipped while pushed in.
+ * Returns how far the content shifts (2 px while pushed). */
+static int gui_button(const GuiRect *r, const ButtonStyle *st) {
     int x = r->x, y = r->y, w = r->w, h = r->h;
+    int down = (g_pressed == r && g_pressed_frames > 0);
+    uint32_t face = gui_hover(r) ? st->hover : st->face;
     gui_rect(x + 2, y, w - 4, h, C_OUTLINE);
     gui_rect(x, y + 2, w, h - 4, C_OUTLINE);
     gui_rect(x + 2, y + 2, w - 4, h - 4, face);
-    gui_rect(x + 2, y + 2, w - 4, 2, light);
-    gui_rect(x + 2, y + 2, 2, h - 4, light);
-    gui_rect(x + 2, y + h - 4, w - 4, 2, dark);
-    gui_rect(x + w - 4, y + 4, 2, h - 6, dark);
-    int tw = (int)strlen(label) * 9 - 1;
-    gui_text(x + (w - tw) / 2, y + (h - 8) / 2, label, text_col, 1);
+    gui_rect(x + 2, y + 2, w - 4, 2, down ? st->dark : st->light);
+    gui_rect(x + 2, y + 2, 2, h - 4, down ? st->dark : st->light);
+    if (!down) {
+        gui_rect(x + 2, y + h - 4, w - 4, 2, st->dark);
+        gui_rect(x + w - 4, y + 4, 2, h - 6, st->dark);
+    }
+    return down ? 2 : 0;
 }
 
-static void gui_panel_label(int x, int y, const char *label) {
-    gui_rect(x, y, 6, 6, C_YELLOW);
-    gui_text(x + 10, y - 1, label, C_CYAN, 1);
+/* Transport button: icon and label centered as a group, key hint on hover */
+static void gui_control(const GuiRect *r, const ButtonStyle *st, const Icon *ic, const char *label,
+                        uint32_t ink, const char *hint) {
+    int push = gui_button(r, st);
+    int iw = ic->w * 2, gw = iw + (label ? 10 + TEXT_W(label, 1) : 0);
+    int x = r->x + (r->w - gw) / 2 + push, cy = r->y + r->h / 2 + push;
+    gui_icon(ic, x, cy - ic->h, ink, 2);
+    if (label) gui_text(x + iw + 10, cy - 4, label, ink, 1);
+    if (gui_hover(r)) gui_small(r->x + r->w - 8 - SMALL_W(hint), r->y + 6, hint, st->hint);
+}
+
+/* Tag with notched corners, outlined or filled; returns the x after it */
+static int gui_chip(int x, int y, const char *text, uint32_t col, int filled) {
+    int w = SMALL_W(text) + 12;
+    gui_rect(x + 2, y, w - 4, 14, col);
+    gui_rect(x, y + 2, w, 10, col);
+    if (!filled) gui_rect(x + 2, y + 2, w - 4, 10, C_PANEL_LO);
+    gui_small(x + 6, y + 4, text, filled ? C_OUTLINE : col);
+    return x + w + 6;
+}
+
+/* Box heading: yellow tab, title in cyan capitals, small subtitle flush right */
+static void gui_heading(int x, int y, int w, const char *title, const char *sub) {
+    gui_rect(x, y + 1, 6, 6, C_YELLOW);
+    gui_text(x + 10, y, title, C_CYAN, 1);
+    gui_small(x + w - SMALL_W(sub), y + 1, sub, C_MUTED);
+}
+
+/* Label on the left, value flush right, dotted leader between them */
+static void gui_readout(int x, int y, int w, const char *label, const char *value, uint32_t col) {
+    int vx = x + w - SMALL_W(value);
+    gui_small(x, y, label, C_MUTED);
+    for (int dx = x + SMALL_W(label) + 4; dx < vx - 4; dx += 3) gui_rect(dx, y + 6, 1, 1, C_PANEL_HI);
+    gui_small(vx, y, value, col);
+}
+
+/* Seven-segment LCD digit, 20 x 36 px: unlit segments stay faintly visible,
+ * lit ones bloom; digit < 0 shows only the unlit segments */
+static void gui_lcd_digit(int x, int y, int digit) {
+    static const uint8_t SEGS[10] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F };
+    static const int8_t R[7][4] = { /* a b c d e f g: x, y, w, h */
+        { 4, 0, 12, 4 }, { 16, 4, 4, 12 }, { 16, 20, 4, 12 }, { 4, 32, 12, 4 },
+        { 0, 20, 4, 12 }, { 0, 4, 4, 12 }, { 4, 16, 12, 4 }
+    };
+    int on = digit < 0 ? 0 : SEGS[digit];
+    for (int s = 0; s < 7; s++)
+        if (!(on >> s & 1)) gui_rect(x + R[s][0], y + R[s][1], R[s][2], R[s][3], C_LCD_OFF);
+    for (int s = 0; s < 7; s++)
+        if (on >> s & 1) gui_rect(x + R[s][0] - 2, y + R[s][1] - 2, R[s][2] + 4, R[s][3] + 4, C_LCD_GLOW);
+    for (int s = 0; s < 7; s++)
+        if (on >> s & 1) gui_rect(x + R[s][0], y + R[s][1], R[s][2], R[s][3], C_YELLOW);
 }
 
 /* Four-point twinkle, 2px arms on the art grid */
@@ -1353,14 +1515,160 @@ static void gui_sparkle(int x, int y, int arm, uint32_t col, uint32_t core) {
     gui_rect(x - 1, y - 1, 2, 2, core);
 }
 
+/* ----------------------------------------------------------------------------
+ * Procedural pixel art in the wallpaper palette: the Earth, the moon boulder and
+ * the lunar ground, ordered-dithered. Lucy's helmet is image data in pixel_art.h.
+ * ------------------------------------------------------------------------- */
+
+#define OPAQUE(c) (0xFF000000u | (uint32_t)(c))
+#define EARTH_D   28
+#define ROCK_W    60
+#define ROCK_H    30
+#define GROUND_W  ((PANEL_W - 8) / 2)
+#define GROUND_H  12
+
+/* Moon dust from lit to deep shadow; Earth from night side to bright clouds */
+static const uint32_t MOON_RAMP[6]  = { 0xEEF4FF, 0xC4D3EE, 0x93A8D4, 0x6278AE, 0x3A4A80, 0x1E2852 };
+static const uint32_t OCEAN_RAMP[4] = { 0x0A1230, 0x0B2995, 0x1562E9, 0x378BE4 };
+static const uint32_t CLOUD_RAMP[4] = { 0x14245C, 0x5C9EE6, 0x9FD8F6, 0xE9F4FC };
+
+static uint32_t g_rock[(ROCK_W + 2) * (ROCK_H + 2)];
+static uint32_t g_ground[GROUND_W * GROUND_H];
+
+/* Quantize v in [0,1] to 0..levels-1 with 4x4 ordered dithering */
+static int dither_level(float v, int x, int y, int levels) {
+    float t = (BAYER4[y & 3][x & 3] + 0.5f) / 16.0f, q = v * (levels - 1);
+    int i = (int)q;
+    if (q - i > t) i++;
+    return i < levels - 1 ? i : levels - 1;
+}
+
+/* Copy a w x h bitmap into dst, (w + 2) x (h + 2), ringed by a 1-pixel dark outline */
+static void art_outline(const uint32_t *src, int w, int h, uint32_t *dst) {
+    memset(dst, 0, sizeof(uint32_t) * (size_t)((w + 2) * (h + 2)));
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (src[y * w + x])
+                for (int i = 0; i < 9; i++) {
+                    uint32_t *d = &dst[(y + i / 3) * (w + 2) + x + i % 3];
+                    if (!*d) *d = OPAQUE(C_OUTLINE);
+                }
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (src[y * w + x]) dst[(y + 1) * (w + 2) + x + 1] = src[y * w + x];
+}
+
+static float art_hash(int x, int y, int z) {
+    uint32_t h = (uint32_t)x * 0x8DA6B343u ^ (uint32_t)y * 0xD8163841u ^ (uint32_t)z * 0xCB1AB31Fu;
+    h ^= h >> 15; h *= 0x2C1B3C6Du;
+    h ^= h >> 12; h *= 0x297A2D39u;
+    h ^= h >> 15;
+    return (float)(h & 0xFFFFFF) / 16777215.0f;
+}
+
+/* Value noise on a 3D lattice, smoothly interpolated */
+static float art_noise(float px, float py, float pz) {
+    int ix = (int)floorf(px), iy = (int)floorf(py), iz = (int)floorf(pz);
+    float f[3] = { px - ix, py - iy, pz - iz }, s[3], total = 0.0f;
+    for (int i = 0; i < 3; i++) s[i] = f[i] * f[i] * (3 - 2 * f[i]);
+    for (int c = 0; c < 8; c++) {
+        int cx = c & 1, cy = (c >> 1) & 1, cz = c >> 2;
+        total += art_hash(ix + cx, iy + cy, iz + cz) *
+                 (cx ? s[0] : 1 - s[0]) * (cy ? s[1] : 1 - s[1]) * (cz ? s[2] : 1 - s[2]);
+    }
+    return total;
+}
+
+/* The small dithered Earth reflected in the visor. The cloud field is sampled
+ * on a sphere turned by spin radians about the vertical axis, so it rotates
+ * under fixed sunlight while its silhouette (the window shape) stays put. */
+static void art_earth(float spin, uint32_t out[(EARTH_D + 2) * (EARTH_D + 2)]) {
+    static const float L[3] = { -0.62f, -0.55f, 0.56f };
+    uint32_t spr[EARTH_D * EARTH_D];
+    float cs = cosf(spin), sn = sinf(spin), r = EARTH_D / 2.0f;
+    for (int y = 0; y < EARTH_D; y++) {
+        for (int x = 0; x < EARTH_D; x++) {
+            float nx = (x + 0.5f - r) / r, ny = (y + 0.5f - r) / r, d2 = nx * nx + ny * ny;
+            if (d2 > 1.0f) { spr[y * EARTH_D + x] = 0; continue; }
+            float nz = sqrtf(1.0f - d2);
+            float lit = fmaxf(0.0f, nx * L[0] + ny * L[1] + nz * L[2]);
+            float rx = nx * cs + nz * sn, rz = nz * cs - nx * sn;
+            float n = art_noise(rx * 3.2f + 4, ny * 3.2f + 4, rz * 3.2f + 4) * 0.65f +
+                      art_noise(rx * 7.0f + 9, ny * 7.0f + 9, rz * 7.0f + 9) * 0.35f;
+            const uint32_t *ramp = (n > 0.52f) ? CLOUD_RAMP : OCEAN_RAMP;
+            uint32_t c = ramp[dither_level(fminf(1.0f, lit * 1.25f), x, y, 4)];
+            if (d2 > 0.86f && nx + ny < -0.2f) c = C_CYAN; /* atmosphere on the sunlit rim */
+            spr[y * EARTH_D + x] = OPAQUE(c);
+        }
+    }
+    art_outline(spr, EARTH_D, EARTH_D, out);
+}
+
+/* A lumpy moon boulder lit from the upper left, flat where it meets the ground */
+static void art_rock(void) {
+    static const float BUMPS[3][3] = { { 1.1f, 0.045f, 3 }, { 4.0f, 0.03f, 5 }, { 2.6f, 0.05f, 7 } }; /* phase, amp, freq */
+    static const float CRATERS[4][4] = { { 16, 10, 5, 3 }, { 34, 7, 4, 2.5f }, { 43, 17, 6, 3.5f }, { 24, 20, 3, 2 } };
+    uint32_t spr[ROCK_W * ROCK_H];
+    float cx = ROCK_W / 2.0f, cy = ROCK_H * 0.78f, rx = ROCK_W / 2.0f - 1, ry = ROCK_H * 0.78f;
+    for (int y = 0; y < ROCK_H; y++) {
+        for (int x = 0; x < ROCK_W; x++) {
+            float nx = (x + 0.5f - cx) / rx, ny = (y + 0.5f - cy) / ry;
+            float ang = atan2f(ny, nx), d = hypotf(nx, ny), rad = 1.0f;
+            for (int i = 0; i < 3; i++) rad += BUMPS[i][1] * sinf(BUMPS[i][2] * ang + BUMPS[i][0]);
+            if (d > rad) { spr[y * ROCK_W + x] = 0; continue; }
+            float nz = sqrtf(fmaxf(0.0f, 1.0f - (d / rad) * (d / rad)));
+            float shade = 1.0f - fmaxf(0.0f, -0.6f * nx - 0.65f * ny + 0.45f * nz);
+            for (int k = 0; k < 4; k++) {
+                const float *c = CRATERS[k];
+                float cd = hypotf((x - c[0]) / c[2], (y - c[1]) / c[3]);
+                int near_wall = (x - c[0]) + (y - c[1]) < 0;
+                /* crater bowls are dark on the lit side, bright on the far wall */
+                if (cd < 1.0f) shade += near_wall ? 0.35f : -0.3f;
+                else if (cd < 1.25f && !near_wall) shade -= 0.2f;
+            }
+            spr[y * ROCK_W + x] = OPAQUE(MOON_RAMP[dither_level(fminf(1.0f, fmaxf(0.0f, shade)), x, y, 5)]);
+        }
+    }
+    art_outline(spr, ROCK_W, ROCK_H, g_rock);
+}
+
+/* The lunar horizon strip along the bottom of the panel */
+static void art_ground(void) {
+    memset(g_ground, 0, sizeof(g_ground));
+    for (int x = 0; x < GROUND_W; x++) {
+        int top = (int)lroundf(3.0f + 1.4f * sinf(x * 0.05f + 2.1f) + 0.9f * sinf(x * 0.13f + 4.7f) +
+                               0.5f * sinf(x * 0.31f + 0.8f));
+        for (int y = top < 0 ? 0 : top; y < GROUND_H; y++) {
+            float depth = (y - top) / (GROUND_H - top + 0.01f);
+            g_ground[y * GROUND_W + x] = OPAQUE(MOON_RAMP[dither_level(0.15f + depth * 0.75f, x, y, 5)]);
+        }
+        if (top >= 0 && top < GROUND_H) g_ground[top * GROUND_W + x] = OPAQUE(MOON_RAMP[0]);
+    }
+    /* scattered pebbles and small craters */
+    uint32_t seed = 5;
+    for (int i = 0; i < GROUND_W / 9; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        int px = 2 + (int)((seed >> 8) % (GROUND_W - 5));
+        seed = seed * 1664525u + 1013904223u;
+        int py = 6 + (int)((seed >> 8) % (GROUND_H - 7));
+        if (g_ground[py * GROUND_W + px] && g_ground[(py - 1) * GROUND_W + px]) {
+            g_ground[py * GROUND_W + px] = OPAQUE(MOON_RAMP[4]);
+            g_ground[(py - 1) * GROUND_W + px] = OPAQUE(MOON_RAMP[1]);
+        }
+    }
+}
+
 typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
 
 static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
                              const char *title, int cur_frame, int total_frames, int paused, int picking) {
     static GuiStar stars[110];
-    static float peak[32];
-    static unsigned tick;
-    if (tick++ == 0) {
+    static float bar[32], peak[32];
+    static int peak_hold[32];
+    static int16_t trace[3][160]; /* oscilloscope, newest first: older traces fade out */
+    static int ready;
+    if (!ready) {
+        ready = 1;
         uint32_t seed = 0x2077u;
         for (int i = 0; i < 110; i++) {
             seed = seed * 1664525u + 1013904223u;
@@ -1370,7 +1678,15 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
             stars[i].phase = (uint8_t)(seed >> 24);
             stars[i].big = (seed & 0x700) == 0;
         }
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 160; j++) trace[i][j] = (int16_t)(PANEL_Y + 191);
+        art_rock();
+        art_ground();
     }
+    /* Animations step on the wall clock, 20 ticks per second, paused or not */
+    double now = now_seconds();
+    unsigned tick = (unsigned)(now * 20.0);
+    if (g_pressed_frames > 0) g_pressed_frames--;
     const int ox = PANEL_X, oy = PANEL_Y;
     memset(g_fb, 0, sizeof(g_fb));
 
@@ -1385,125 +1701,188 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr,
         gui_rect(stars[i].x, stars[i].y, 2, 2, (t < 6) ? C_WHITE : (stars[i].phase & 1) ? C_DIM : C_PANEL_HI);
         if (stars[i].big && t < 6) gui_sparkle(stars[i].x + 1, stars[i].y + 1, 2, C_CYAN, C_WHITE);
     }
-    gui_sprite(&SPR_GROUND, ox + 4, oy + PANEL_H - 4 - SPR_GROUND.h * 2, 2);
+    gui_bitmap(g_ground, GROUND_W, GROUND_H, ox + 4, oy + PANEL_H - 4 - GROUND_H * 2, 2);
 
     /* Title bar; clicking anywhere that is not a control drags the window */
     gui_rect(ox + 4, oy + 4, PANEL_W - 8, 26, C_TITLEBAR);
     gui_rect(ox + 4, oy + 30, PANEL_W - 8, 2, C_YELLOW);
     gui_text(ox + 48, oy + 13, "MP3 PLAYER", C_WHITE, 1);
     gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
-    gui_button(&R_MIN, C_PANEL, C_PANEL_HI, C_PANEL_LO, "_", C_ICE);
-    gui_button(&R_CLOSE, 0xD02A64, C_PINK, 0x7A0F38, "X", C_WHITE);
+    for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+    int push = gui_button(&R_MIN, &BTN_DARK);
+    gui_icon(&ICON_MIN, R_MIN.x + 6 + push, R_MIN.y + 4 + push, C_ICE, 2);
+    push = gui_button(&R_CLOSE, &BTN_RED);
+    gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
 
-    /* Header: track title, stream format, transport state */
+    /* Header: "ARTIST - TITLE" splits into a big title over the artist line */
     gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
-    /* Scale-2 glyphs are 18 px wide: clip long titles to the header box */
-    char shown[40];
-    size_t max_chars = (462 - 32) / 18;
-    if (strlen(title) > max_chars) snprintf(shown, sizeof(shown), "%.*s...", (int)max_chars - 3, title);
-    else                           snprintf(shown, sizeof(shown), "%s", title);
-    gui_text_glitch(ox + 26, oy + 50, shown, C_WHITE, 2);
+    char artist[96] = "", name[96];
+    const char *dash = strstr(title, " - ");
+    if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
+    snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
 
-    char info[128];
+    /* Titles too long for the box scroll through it after a pause, wrapping seamlessly */
+    const int text_x = ox + 26, text_w = 436;
+    int name_w = TEXT_W(name, 2), span = name_w + 64, scroll = 0;
+    if (name_w > text_w) {
+        int t = (int)((tick * 2) % (unsigned)(span + 160));
+        scroll = (t < 160) ? 0 : t - 160;
+    }
+    int split = (tick % 120 < 2) ? 3 : 1; /* an occasional stronger glitch */
+    g_clip = (GuiRect){ text_x, oy + 46, text_w, 24 };
+    gui_text_glitch(text_x - scroll, oy + 50, name, C_WHITE, 2, split);
+    if (scroll) gui_text_glitch(text_x - scroll + span, oy + 50, name, C_WHITE, 2, split);
+    g_clip = (GuiRect){ text_x, oy + 72, text_w, 12 };
+    gui_text(text_x, oy + 74, artist[0] ? artist : "UNKNOWN ARTIST", artist[0] ? C_CYAN : C_MUTED, 1);
+    g_clip = FULL_CLIP;
+
+    char kbps[16], khz[16];
+    snprintf(kbps, sizeof(kbps), "%d KBPS", hdr->bitrate / 1000);
+    if (hdr->sample_rate % 1000) snprintf(khz, sizeof(khz), "%d.%d KHZ", hdr->sample_rate / 1000, hdr->sample_rate % 1000 / 100);
+    else                         snprintf(khz, sizeof(khz), "%d KHZ", hdr->sample_rate / 1000);
     const char *mode = (hdr->channels == 1) ? "MONO" : (hdr->channel_mode == 2 ? "DUAL CHANNEL" : "STEREO");
     if (hdr->channel_mode == 1)
         mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
                (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
-    snprintf(info, sizeof(info), "MPEG-1 LAYER III | %d KBPS | %d HZ", hdr->bitrate / 1000, hdr->sample_rate);
-    gui_text(ox + 26, oy + 76, info, C_DIM, 1);
-    gui_text(ox + 26, oy + 90, mode, C_PINK, 1);
-    const char *state = picking ? "> CHOOSING FILE" : paused ? "|| PAUSED" : "> NOW PLAYING";
-    gui_text(ox + 26, oy + 104, state, C_YELLOW, 1);
-    if ((tick >> 3) & 1) gui_rect(ox + 28 + (int)strlen(state) * 9, oy + 104, 8, 8, C_YELLOW);
+    int chip_x = gui_chip(text_x, oy + 96, "MPEG-1 L3", C_MUTED, 0);
+    chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
+    chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
+    gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
 
-    /* Left Panel: 32-Band Polyphase Spectrum as LED columns with peak hold */
+    /* Transport state, flush right: a live three-band meter while playing */
+    const char *state = picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
+    int state_x = text_x + text_w - SMALL_W(state) - 12;
+    if (picking) gui_chip(state_x, oy + 96, state, C_CYAN, 0);
+    else if (paused) {
+        gui_chip(state_x, oy + 96, state, C_YELLOW, 0);
+        if ((tick >> 3) & 1) gui_rect(state_x + 2, oy + 98, SMALL_W(state) + 8, 10, C_PANEL_LO);
+    } else {
+        gui_chip(state_x, oy + 96, state, C_YELLOW, 1);
+        static const int METER_BANDS[3] = { 1, 6, 14 };
+        for (int i = 0; i < 3; i++) {
+            int mh = 1 + (int)(bar[METER_BANDS[i]] * 7.0f / 22.0f);
+            gui_rect(state_x + 6 + i * 4, oy + 96 + 11 - mh, 2, mh, C_OUTLINE);
+        }
+    }
+
+    /* Left Panel: 32-Band Polyphase Spectrum as LED columns with falling peak caps */
     gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_panel_label(ox + 24, oy + 143, "STAGE 3-5: 32 POLYPHASE SUBBANDS");
-    const int segs = 23, base = oy + 300;
+    gui_heading(ox + 24, oy + 143, 320, "SPECTRUM", "32 POLYPHASE SUBBANDS");
+    gui_screen(ox + 22, oy + 158, 324, 142);
+    const int segs = 22, base = oy + 296;
     for (int sb = 0; sb < 32; sb++) {
-        int bx = ox + 24 + sb * 10;
-        int lit = (int)(dec->subband_energy[sb] * segs + 0.5f);
-        if (lit > segs) lit = segs;
-        peak[sb] = (lit >= peak[sb]) ? (float)lit : peak[sb] - 0.2f;
+        float target = dec->subband_energy[sb] * segs;
+        bar[sb] = (target > bar[sb]) ? target : fmaxf(target, bar[sb] - 0.8f);
+        if (bar[sb] >= peak[sb]) { peak[sb] = bar[sb]; peak_hold[sb] = 10; }
+        else if (peak_hold[sb] > 0) peak_hold[sb]--;
+        else peak[sb] = fmaxf(0.0f, peak[sb] - 0.4f);
+        int lit = (int)(bar[sb] + 0.5f), pk = (int)(peak[sb] + 0.5f);
+        int cap = (pk > lit) ? pk - 1 : lit;
+        int bx = ox + 25 + sb * 10;
         for (int k = 0; k < segs; k++) {
             uint32_t col = C_SEG_OFF;
-            if (k < lit) col = (k >= 20) ? C_PINK : (k >= 15) ? C_ICE : (k >= 8) ? C_CYAN : C_BLUE;
-            else if (k == (int)peak[sb] - 1) col = C_YELLOW;
+            if (k < lit) col = (k >= 18) ? C_PINK : (k >= 13) ? C_ICE : (k >= 7) ? C_CYAN : C_BLUE;
+            else if (k == cap && pk > 0) col = C_YELLOW;
             gui_rect(bx, base - k * 6 - 4, 8, 4, col);
         }
     }
 
-    /* Right Panel: IMDCT Oscilloscope, a 2px trace over a dotted graticule */
+    /* Right Panel: IMDCT oscilloscope with phosphor afterglow */
     gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
-    gui_panel_label(ox + 376, oy + 143, "STAGE 4: IMDCT PCM OSCILLOSCOPE");
-    const int cy = oy + 192;
-    for (int gx = ox + 376; gx < ox + 698; gx += 8) {
-        gui_rect(gx, cy, 2, 2, C_PANEL_HI);
-        if ((gx & 15) == 0) {
-            gui_rect(gx, cy - 24, 2, 2, C_SEG_OFF);
-            gui_rect(gx, cy + 24, 2, 2, C_SEG_OFF);
-        }
-    }
-    int wave_y[160];
+    gui_heading(ox + 376, oy + 143, 320, "WAVEFORM", "IMDCT > PCM OUT");
+    gui_screen(ox + 374, oy + 158, 324, 66);
+    const int cy = oy + 191;
+    for (int gx = ox + 376; gx < ox + 696; gx += 4) gui_rect(gx, cy, 2, 2, C_SEG_OFF);
+    for (int gx = ox + 416; gx < ox + 696; gx += 40)
+        for (int gy = oy + 163; gy < oy + 221; gy += 6) gui_rect(gx, gy, 2, 2, C_SEG_OFF);
+    /* Trigger on a rising zero crossing so steady tones stand still on the screen */
+    const int16_t *pcm = dec->pcm_out;
+    int nch = hdr->channels, start = 0;
+    for (int i = 1; i < 480; i++)
+        if (pcm[(i - 1) * nch] < 0 && pcm[i * nch] >= 0) { start = i; break; }
+    memmove(trace[1], trace[0], sizeof(trace[0]) * 2);
     for (int i = 0; i < 160; i++) {
-        int16_t s = dec->pcm_out[(i * 7) * hdr->channels];
-        int py = cy - (s / 800);
-        if (py < cy - 32) py = cy - 32;
-        if (py > cy + 30) py = cy + 30;
-        wave_y[i] = py & ~1;
+        int py = cy - pcm[(start + i * 4) * nch] / 1000;
+        if (py < cy - 28) py = cy - 28;
+        if (py > cy + 28) py = cy + 28;
+        trace[0][i] = (int16_t)(py & ~1);
+    }
+    g_clip = (GuiRect){ ox + 376, oy + 160, 320, 62 };
+    for (int i = 1; i < 160; i++) {
+        int x0 = ox + 376 + i * 2 - 2, x1 = x0 + 2;
+        gui_line(x0, trace[2][i - 1], x1, trace[2][i], C_SEG_OFF, 2);
+        gui_line(x0, trace[1][i - 1], x1, trace[1][i], C_BLUE_LO, 2);
     }
     for (int i = 1; i < 160; i++)
-        gui_line(ox + 375 + i * 2 - 2, wave_y[i - 1] - 1, ox + 375 + i * 2, wave_y[i] - 1, C_BLUE, 4);
+        gui_line(ox + 375 + i * 2 - 2, trace[0][i - 1] - 1, ox + 375 + i * 2, trace[0][i] - 1, C_BLUE, 4);
     for (int i = 1; i < 160; i++)
-        gui_line(ox + 376 + i * 2 - 2, wave_y[i - 1], ox + 376 + i * 2, wave_y[i], C_ICE, 2);
+        gui_line(ox + 376 + i * 2 - 2, trace[0][i - 1], ox + 376 + i * 2, trace[0][i], C_ICE, 2);
+    g_clip = FULL_CLIP;
 
-    /* Telemetry Box */
+    /* Clock: elapsed time on a seven-segment LCD (blinking while paused), decoder telemetry beside it */
+    int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     gui_panel(ox + 364, oy + 240, 344, 70, C_PANEL, C_PANEL_HI, 8);
-    char tele1[64], tele2[64], tele3[64];
-    snprintf(tele1, sizeof(tele1), "FRAME: %d / %d (%d B)", cur_frame, total_frames, hdr->frame_size);
-    snprintf(tele2, sizeof(tele2), "BIT RESERVOIR PTR: -%d BYTES", dec->last_main_data_begin);
-    snprintf(tele3, sizeof(tele3), "GLOBAL GAIN: %d | BLOCK TYPE: %d", dec->last_global_gain, dec->last_block_type);
-    gui_text(ox + 380, oy + 254, tele1, C_WHITE, 1);
-    gui_text(ox + 380, oy + 272, tele2, C_YELLOW, 1);
-    gui_text(ox + 380, oy + 290, tele3, C_LIME, 1);
+    gui_screen(ox + 374, oy + 250, 126, 50);
+    int show = !paused || ((tick >> 3) & 1);
+    int digits[4] = { cur_sec / 600 % 10, cur_sec / 60 % 10, cur_sec % 60 / 10, cur_sec % 10 };
+    for (int i = 0; i < 4; i++) gui_lcd_digit(ox + 382 + i * 26 + (i >= 2 ? 10 : 0), oy + 257, show ? digits[i] : -1);
+    gui_rect(ox + 434, oy + 267, 4, 4, C_YELLOW);
+    gui_rect(ox + 434, oy + 279, 4, 4, C_YELLOW);
 
-    /* Seek Bar: notched track, lit fill, yellow playhead */
+    char length[16], frames[32], reservoir[16], gain[16];
+    snprintf(length, sizeof(length), "%02d:%02d", tot_sec / 60, tot_sec % 60);
+    snprintf(frames, sizeof(frames), "%d / %d", cur_frame, total_frames);
+    snprintf(reservoir, sizeof(reservoir), "-%d B", dec->last_main_data_begin);
+    snprintf(gain, sizeof(gain), "%d / %d", dec->last_global_gain, dec->last_block_type);
+    gui_readout(ox + 512, oy + 254, 184, "LENGTH", length, C_WHITE);
+    gui_readout(ox + 512, oy + 266, 184, "FRAME", frames, C_CYAN);
+    gui_readout(ox + 512, oy + 278, 184, "BIT RESERVOIR", reservoir, C_YELLOW);
+    gui_readout(ox + 512, oy + 290, 184, "GAIN / BLOCK", gain, C_LIME);
+
+    /* Seek Bar: LED segments lit up to the playhead, brightest just behind it */
     const GuiRect *sk = &R_SEEK;
     gui_rect(sk->x + 2, sk->y, sk->w - 4, sk->h, C_OUTLINE);
     gui_rect(sk->x, sk->y + 2, sk->w, sk->h - 4, C_OUTLINE);
-    gui_rect(sk->x + 2, sk->y + 2, sk->w - 4, sk->h - 4, C_PANEL_LO);
-    for (int tx = sk->x + 8; tx < sk->x + sk->w - 4; tx += 8) gui_rect(tx, sk->y + sk->h / 2 - 1, 2, 2, C_SEG_OFF);
+    gui_rect(sk->x + 2, sk->y + 2, sk->w - 4, sk->h - 4, C_SCREEN);
     float progress = (total_frames > 0) ? ((float)cur_frame / (float)total_frames) : 0.0f;
-    int fill_w = (int)((sk->w - 4) * progress) & ~1;
-    gui_rect(sk->x + 2, sk->y + 2, fill_w, sk->h - 4, C_BLUE);
-    gui_rect(sk->x + 2, sk->y + 2, fill_w, 2, C_CYAN);
-    gui_rect(sk->x + 2, sk->y + sk->h - 4, fill_w, 2, 0x1A3F9A);
-    int kx = sk->x + 2 + fill_w;
-    gui_rect(kx - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
-    gui_rect(kx - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);
+    int head = (sk->x + 2 + (int)((sk->w - 4) * progress)) & ~1;
+    for (int sx = sk->x + 7; sx + 4 <= sk->x + sk->w - 6; sx += 6) {
+        int behind = head - sx;
+        uint32_t col = (behind < 0) ? C_SEG_OFF : (behind < 18) ? C_ICE : (behind < 60) ? C_CYAN : C_BLUE;
+        gui_rect(sx, sk->y + 6, 4, sk->h - 12, col);
+    }
+    if (gui_hover(sk)) {
+        /* Ghost playhead and the time a click would jump to */
+        int mx = g_mouse_x & ~1, hs = (int)((long)tot_sec * (g_mouse_x - sk->x) / sk->w);
+        char tip[16];
+        snprintf(tip, sizeof(tip), "%02d:%02d", hs / 60, hs % 60);
+        int tip_w = SMALL_W(tip) + 8, tip_x = mx + 6;
+        if (tip_x + tip_w > sk->x + sk->w - 4) tip_x = mx - 4 - tip_w;
+        gui_rect(mx, sk->y + 2, 2, sk->h - 4, C_DIM);
+        gui_rect(tip_x, sk->y + 5, tip_w, 16, C_OUTLINE);
+        gui_small(tip_x + 4, sk->y + 9, tip, C_WHITE);
+    }
+    gui_rect(head - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
+    gui_rect(head - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);
+    gui_rect(head - 2, sk->y - 2, 4, 2, C_YELLOW_HI);
 
-    int cur_sec = (int)((cur_frame * 1152.0f) / (hdr->sample_rate ? hdr->sample_rate : 44100));
-    int tot_sec = (int)((total_frames * 1152.0f) / (hdr->sample_rate ? hdr->sample_rate : 44100));
-    char time_str[64];
-    snprintf(time_str, sizeof(time_str), "%02d:%02d / %02d:%02d",
-             cur_sec / 60, cur_sec % 60, tot_sec / 60, tot_sec % 60);
-    int time_x = sk->x + (sk->w - ((int)strlen(time_str) * 9 - 1)) / 2;
-    gui_text(time_x + 1, sk->y + 10, time_str, C_OUTLINE, 1);
-    gui_text(time_x, sk->y + 9, time_str, C_WHITE, 1);
+    /* Bottom transport bar: the play button is the one bright control */
+    gui_control(&R_BACK, &BTN_DARK, &ICON_BACK, "5S", C_ICE, "LEFT");
+    gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
+    gui_control(&R_FWD, &BTN_DARK, &ICON_FWD, "5S", C_ICE, "RIGHT");
+    gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "CHOOSING..." : "OPEN FILE", C_CYAN, "O");
+    gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, "QUIT", C_PINK, "Q");
 
-    /* Bottom Transport Bar + [OPEN MP3] Button */
-    gui_button(&R_BACK, C_PANEL, C_PANEL_HI, C_PANEL_LO, "<< -5S", C_ICE);
-    gui_button(&R_PLAY, C_YELLOW, 0xFFF7A0, 0x9C8F00, paused ? "PLAY [SPACE]" : "PAUSE [SPACE]", C_OUTLINE);
-    gui_button(&R_FWD, C_PANEL, C_PANEL_HI, C_PANEL_LO, "+5S >>", C_ICE);
-    gui_button(&R_OPEN, 0x1E8FD8, 0x9FE3FF, 0x0B4C8C, picking ? "CHOOSING FILE..." : "OPEN MP3 [O]", C_WHITE);
-    gui_button(&R_QUIT, 0xD02A64, C_PINK, 0x7A0F38, "QUIT [Q]", C_WHITE);
-
-    /* The art breaks out of the frame: helmet over the top-right edge, Earth on the
-     * top-left corner, a moon boulder over the bottom-right, sparkles in the margin.
-     * Sparkles only change color, so the window shape taken from frame one holds. */
+    /* The art breaks out of the frame: helmet over the top-right edge, the
+     * turning Earth on the top-left corner, a moon boulder over the bottom-right,
+     * sparkles in the margin. Sparkles only change color and the Earth keeps its
+     * disc, so the window shape taken from frame one holds. */
+    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
+    art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
     gui_sprite(&SPR_HERO, ox + 480, oy + 132 - SPR_HERO.h * 2, 2);
-    gui_sprite(&SPR_EARTH, ox - 20, oy - 24, 2);
-    gui_sprite(&SPR_ROCK, ox + 626, oy + 412, 2);
+    gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, ox - 20, oy - 24, 2);
+    gui_bitmap(g_rock, ROCK_W + 2, ROCK_H + 2, ox + 626, oy + 412, 2);
     static const int16_t SPARKLES[5][2] = {
         { 64, -30 }, { 330, -40 }, { -18, 214 }, { PANEL_W + 16, 262 }, { 210, PANEL_H + 24 }
     };
@@ -1537,22 +1916,29 @@ typedef struct {
 
 static int g_gui_action = 0; /* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Minimize, >=1000=Seek */
 
+/* Fire an action and show its button pushed in for a few frames */
+static void gui_press(const GuiRect *r, int action) {
+    g_gui_action = action;
+    g_pressed = r;
+    g_pressed_frames = 4;
+}
+
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 static int handle_mouse_click(int button, int mx, int my) {
-    if (button == 4) { g_gui_action = 4; return 1; } /* wheel up */
-    if (button == 5) { g_gui_action = 3; return 1; } /* wheel down */
+    if (button == 4) { gui_press(&R_FWD, 4); return 1; }  /* wheel up */
+    if (button == 5) { gui_press(&R_BACK, 3); return 1; } /* wheel down */
     if (button != 1) return 1;
     if (in_rect(&R_SEEK, mx, my)) {
         int pct = ((mx - R_SEEK.x) * 1000) / R_SEEK.w;
         g_gui_action = 1000 + pct;
         return 1;
     }
-    if (in_rect(&R_BACK, mx, my))  { g_gui_action = 3; return 1; }
-    if (in_rect(&R_PLAY, mx, my))  { g_gui_action = 1; return 1; }
-    if (in_rect(&R_FWD, mx, my))   { g_gui_action = 4; return 1; }
-    if (in_rect(&R_OPEN, mx, my))  { g_gui_action = 6; return 1; }
+    if (in_rect(&R_BACK, mx, my))  { gui_press(&R_BACK, 3); return 1; }
+    if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
+    if (in_rect(&R_FWD, mx, my))   { gui_press(&R_FWD, 4); return 1; }
+    if (in_rect(&R_OPEN, mx, my))  { gui_press(&R_OPEN, 6); return 1; }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
-    if (in_rect(&R_MIN, mx, my))   { g_gui_action = 7; return 1; }
+    if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
     return 0;
 }
 
@@ -1810,7 +2196,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     pkt[6] = root_visual;
     pkt[7] = 0x00000802;   /* BackPixel | EventMask */
     pkt[8] = black_pixel;
-    pkt[9] = 0x00008005;   /* KeyPress | ButtonPress | Exposure */
+    pkt[9] = 0x00008065;   /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
     pkt[10] = 55 | (4 << 16);
     pkt[11] = win->gcid;
     pkt[12] = win->wid;
@@ -1877,17 +2263,19 @@ static void gui_init(GuiWindow *win) {
 
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     uint8_t code = ev[0] & 0x7F;
-    if (code == 4) {
-        int16_t mx = *(const int16_t *)&ev[24];
-        int16_t my = *(const int16_t *)&ev[26];
-        if (!handle_mouse_click(ev[1], mx, my))
+    if (code == 4 || code == 6) { /* ButtonPress, MotionNotify */
+        g_mouse_x = *(const int16_t *)&ev[24];
+        g_mouse_y = *(const int16_t *)&ev[26];
+        if (code == 4 && !handle_mouse_click(ev[1], g_mouse_x, g_mouse_y))
             x11_begin_move(win, *(const int16_t *)&ev[20], *(const int16_t *)&ev[22]);
+    } else if (code == 8) {       /* LeaveNotify */
+        g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
         uint8_t keycode = ev[1];
-        if (keycode == 65) g_gui_action = 1;      /* Space */
-        else if (keycode == 32) g_gui_action = 6; /* O = Open File */
-        else if (keycode == 113) g_gui_action = 3;/* Left */
-        else if (keycode == 114) g_gui_action = 4;/* Right */
+        if (keycode == 65) gui_press(&R_PLAY, 1);       /* Space */
+        else if (keycode == 32) gui_press(&R_OPEN, 6);  /* O = Open File */
+        else if (keycode == 113) gui_press(&R_BACK, 3); /* Left */
+        else if (keycode == 114) gui_press(&R_FWD, 4);  /* Right */
         else if (keycode == 24 || keycode == 9) g_gui_action = 5; /* Q / Esc */
     } else if (code == 33) {
         if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
@@ -2007,6 +2395,8 @@ static int load_mp3_file(const char *path, Mp3Track *trk) {
     char title[96];
     const char *slash = strrchr(path, '/');
     snprintf(title, sizeof(title), "%s", slash ? slash + 1 : path);
+    char *ext = strrchr(title, '.');
+    if (ext && ext != title && strcasecmp(ext, ".mp3") == 0) *ext = '\0';
     size_t offset = parse_id3v2(buf, file_size, title, sizeof(title));
 
     size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
@@ -2157,12 +2547,6 @@ static void on_signal(int sig) {
     g_quit = 1;
 }
 
-static double now_seconds(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
 int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
@@ -2176,7 +2560,7 @@ int main(int argc, char *argv[]) {
     memset(&trk, 0, sizeof(trk));
     Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
     trk.first_hdr = demo_hdr;
-    snprintf(trk.title, sizeof(trk.title), "SYNTH DEMO (OPEN MP3)");
+    snprintf(trk.title, sizeof(trk.title), "PRESS O TO OPEN AN MP3 - SYNTH DEMO");
 
     if (argc >= 2 && !load_mp3_file(argv[1], &trk))
         fprintf(stderr, "Could not load '%s' as an MPEG-1 Layer III file\n", argv[1]);
