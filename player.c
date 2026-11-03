@@ -4,7 +4,7 @@
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
  * Compile: gcc player.c -o mp3_player -lm -O2
- * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]
+ * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (no file: the last track, paused where it stopped)
  * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
@@ -18,9 +18,11 @@
 #include <math.h>
 #include <time.h>
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 
 #include <fcntl.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -3221,6 +3223,26 @@ static void audio_close(RawAudioOut *ao) {
     ao->pipe_fp = NULL;
 }
 
+/* Volume and playback modes, saved between runs */
+enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
+static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
+static int g_volume = 100, g_muted, g_repeat = REPEAT_OFF, g_shuffle;
+
+/* Scale a block by the volume on a cubic curve (so equal steps sound even),
+ * easing from the previous block's gain so a change does not click. Returns
+ * pcm itself at full volume, otherwise out. */
+static const int16_t *volume_apply(const int16_t *pcm, int samples, int channels, int16_t *out) {
+    static float last = 1.0f;
+    float v = g_muted ? 0.0f : g_volume / 100.0f, gain = v * v * v;
+    if (gain == 1.0f && last == 1.0f) return pcm;
+    for (int i = 0; i < samples; i++) {
+        float g = last + (gain - last) * (float)(i + 1) / (float)samples;
+        for (int c = 0; c < channels; c++) out[i * channels + c] = (int16_t)lrintf(pcm[i * channels + c] * g);
+    }
+    last = gain;
+    return out;
+}
+
 /* ============================================================================
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
  * ============================================================================ */
@@ -3267,10 +3289,14 @@ typedef struct { int x, y, w, h; } GuiRect;
 #define PANEL_RECT(x, y, w, h) { PANEL_X + (x), PANEL_Y + (y), (w), (h) }
 static const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
 static const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
-static const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 696, 26);
-static const GuiRect R_BACK  = PANEL_RECT( 12, 356,  80, 44);
-static const GuiRect R_PLAY  = PANEL_RECT(100, 356, 158, 44);
-static const GuiRect R_FWD   = PANEL_RECT(266, 356,  80, 44);
+static const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 470, 26);
+static const GuiRect R_REPEAT  = PANEL_RECT(490, 320, 40, 26);
+static const GuiRect R_SHUFFLE = PANEL_RECT(536, 320, 30, 26);
+static const GuiRect R_MUTE    = PANEL_RECT(572, 320, 30, 26);
+static const GuiRect R_VOL     = PANEL_RECT(606, 320, 102, 26);
+static const GuiRect R_PREV  = PANEL_RECT( 12, 356,  94, 44);
+static const GuiRect R_PLAY  = PANEL_RECT(114, 356, 130, 44);
+static const GuiRect R_NEXT  = PANEL_RECT(252, 356,  94, 44);
 static const GuiRect R_OPEN  = PANEL_RECT(354, 356, 130, 44);
 static const GuiRect R_CONV  = PANEL_RECT(492, 356, 150, 44);
 static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 44);
@@ -3293,10 +3319,11 @@ static const GuiRect R_CV_GO = PANEL_RECT(548, 262, 148, 30);
  * own window (window coordinates) */
 #define BAR_W 720
 #define BAR_H 44
-static const GuiRect RB_BACK    = {  42, 8, 30, 28 };
-static const GuiRect RB_PLAY    = {  76, 8, 40, 28 };
-static const GuiRect RB_FWD     = { 120, 8, 30, 28 };
-static const GuiRect RB_SEEK    = { 160, 26, 284, 12 };
+static const GuiRect RB_PREV    = {  42, 8, 34, 28 };
+static const GuiRect RB_PLAY    = {  80, 8, 40, 28 };
+static const GuiRect RB_NEXT    = { 124, 8, 34, 28 };
+static const GuiRect RB_SEEK    = { 164, 26, 280, 12 };
+static const GuiRect RB_VOL     = { 536, 6, 76, 32 };   /* the spectrum: the wheel there sets the volume */
 static const GuiRect RB_OPEN    = { 618, 8, 28, 28 };
 static const GuiRect RB_RESTORE = { 650, 8, 28, 28 };
 static const GuiRect RB_CLOSE   = { 682, 8, 30, 28 };
@@ -3376,10 +3403,10 @@ static const uint64_t FONT_5X8[95] = {
 typedef struct { int w, h; const char *rows[9]; } Icon;
 static const Icon ICON_PLAY  = { 5, 9, { "#....", "##...", "###..", "####.", "#####", "####.", "###..", "##...", "#...." } };
 static const Icon ICON_PAUSE = { 6, 9, { "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##", "##..##" } };
-static const Icon ICON_BACK  = { 10, 9, { "....#....#", "...##...##", "..###..###", ".####.####", "##########",
-                                          ".####.####", "..###..###", "...##...##", "....#....#" } };
-static const Icon ICON_FWD   = { 10, 9, { "#....#....", "##...##...", "###..###..", "####.####.", "##########",
-                                          "####.####.", "###..###..", "##...##...", "#....#...." } };
+static const Icon ICON_PREV  = { 12, 9, { "#.....#....#", "#....##...##", "#...###..###", "#..####.####", "#.##########",
+                                          "#..####.####", "#...###..###", "#....##...##", "#.....#....#" } };
+static const Icon ICON_NEXT  = { 12, 9, { "#....#.....#", "##...##....#", "###..###...#", "####.####..#", "##########.#",
+                                          "####.####..#", "###..###...#", "##...##....#", "#....#.....#" } };
 static const Icon ICON_EJECT = { 9, 8, { "....#....", "...###...", "..#####..", ".#######.", "#########",
                                          ".........", "#########", "#########" } };
 static const Icon ICON_POWER = { 9, 9, { "....#....", ".#..#..#.", "#...#...#", "#...#...#", "#.......#",
@@ -3388,6 +3415,14 @@ static const Icon ICON_CONVERT = { 9, 9, { "......#..", "......##.", "#########"
                                            ".##......", "#########", ".##......", "..#......" } };
 static const Icon ICON_RESTORE = { 9, 7, { "#########", "#########", "#.......#", "#.......#", "#.......#",
                                            "#.......#", "#########" } };
+static const Icon ICON_REPEAT  = { 10, 7, { "......#...", ".#######..", "#.....#..#", "#........#", "#..#.....#",
+                                            "..#######.", "...#......" } };
+static const Icon ICON_SHUFFLE = { 10, 7, { "........#.", "##....####", "..#..#..#.", "...##.....", "..#..#..#.",
+                                            "##....####", "........#." } };
+static const Icon ICON_SPEAKER = { 10, 7, { "...#...#..", "..##....#.", "####..#..#", "####..#..#", "####..#..#",
+                                            "..##....#.", "...#...#.." } };
+static const Icon ICON_MUTED   = { 10, 7, { "...#......", "..##.#...#", "####..#.#.", "####...#..", "####..#.#.",
+                                            "..##.#...#", "...#......" } };
 static const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
 static const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
 
@@ -3508,6 +3543,7 @@ typedef struct { uint32_t face, hover, light, dark, hint; } ButtonStyle;
 static const ButtonStyle BTN_DARK   = { C_PANEL, C_PANEL_HOV, C_PANEL_HI, C_PANEL_LO, C_MUTED };
 static const ButtonStyle BTN_YELLOW = { C_YELLOW, 0xFFF35A, C_YELLOW_HI, C_YELLOW_LO, C_YELLOW_LO };
 static const ButtonStyle BTN_RED    = { C_RED, 0xE8407A, C_PINK, C_RED_LO, C_RED_LO };
+static const ButtonStyle BTN_LIT    = { 0x173A6E, 0x214C8C, C_CYAN, C_PANEL_LO, C_DIM };
 
 /* Pixel button: dark outline with notched corners, light top-left bevel, dark
  * bottom-right; brighter under the pointer, bevel flipped while pushed in.
@@ -3856,6 +3892,90 @@ static void gui_toggle(const GuiRect *r, const char *label, int selected) {
              selected ? C_OUTLINE : C_ICE, 1);
 }
 
+/* A short notice (volume, modes) shown in place of the transport state for a moment */
+static char g_osd[32];
+static double g_osd_until;
+
+static void osd_show(const char *text) {
+    snprintf(g_osd, sizeof(g_osd), "%s", text);
+    g_osd_until = now_seconds() + 1.5;
+}
+
+static void set_volume(int v) {
+    g_volume = (v < 0) ? 0 : (v > 100) ? 100 : v;
+    g_muted = 0;
+    char text[32];
+    snprintf(text, sizeof(text), "VOLUME %d%%", g_volume);
+    osd_show(text);
+}
+
+static void toggle_mute(void) {
+    if (g_muted) set_volume(g_volume);
+    else { g_muted = 1; osd_show("MUTED"); }
+}
+
+static void cycle_repeat(void) {
+    static const char *const NAME[3] = { "REPEAT OFF", "REPEAT ALL", "REPEAT ONE" };
+    g_repeat = (g_repeat + 1) % 3;
+    osd_show(NAME[g_repeat]);
+}
+
+static void toggle_shuffle(void) {
+    g_shuffle = !g_shuffle;
+    osd_show(g_shuffle ? "SHUFFLE ON" : "SHUFFLE OFF");
+}
+
+/* The volume a click at window x on the wedge sets */
+static int volume_at(int x) {
+    int v = ((x - R_VOL.x - 6) * 100 + (R_VOL.w - 12) / 2) / (R_VOL.w - 12);
+    return (v < 0) ? 0 : (v > 100) ? 100 : v;
+}
+
+/* Small label over a control, at the pointer */
+static void gui_tip(const GuiRect *r, const char *text) {
+    int w = SMALL_W(text) + 8, x = (g_mouse_x & ~1) - w / 2;
+    if (x + w > PANEL_X + PANEL_W - 4) x = PANEL_X + PANEL_W - 4 - w;
+    gui_rect(x, r->y - 20, w, 16, C_OUTLINE);
+    gui_small(x + 4, r->y - 16, text, C_WHITE);
+}
+
+/* Beside the seek bar: repeat and shuffle, lit while on, then the speaker (mute)
+ * and the volume as a rising wedge of LED bars */
+static void gui_playback_modes(void) {
+    static const char *const TIP[3] = { "REPEAT OFF  R", "REPEAT ALL  R", "REPEAT ONE  R" };
+    /* The 20 x 14 icons sit centered; repeat one adds a "1" beside the loop */
+    int push = gui_button(&R_REPEAT, g_repeat ? &BTN_LIT : &BTN_DARK);
+    int one = (g_repeat == REPEAT_ONE) ? 6 : 0;
+    gui_icon(&ICON_REPEAT, R_REPEAT.x + 10 - one + push, R_REPEAT.y + 6 + push, g_repeat ? C_CYAN : C_MUTED, 2);
+    if (one) gui_text(R_REPEAT.x + 27 + push, R_REPEAT.y + 9 + push, "1", C_YELLOW, 1);
+    push = gui_button(&R_SHUFFLE, g_shuffle ? &BTN_LIT : &BTN_DARK);
+    gui_icon(&ICON_SHUFFLE, R_SHUFFLE.x + 5 + push, R_SHUFFLE.y + 6 + push, g_shuffle ? C_CYAN : C_MUTED, 2);
+    push = gui_button(&R_MUTE, &BTN_DARK);
+    gui_icon(g_muted ? &ICON_MUTED : &ICON_SPEAKER, R_MUTE.x + 5 + push, R_MUTE.y + 6 + push, g_muted ? C_PINK : C_ICE, 2);
+
+    const GuiRect *r = &R_VOL;
+    gui_rect(r->x + 2, r->y, r->w - 4, r->h, C_OUTLINE);
+    gui_rect(r->x, r->y + 2, r->w, r->h - 4, C_OUTLINE);
+    gui_rect(r->x + 2, r->y + 2, r->w - 4, r->h - 4, C_SCREEN);
+    int lit = (g_volume * 15 + 50) / 100;
+    for (int k = 0; k < 15; k++) {
+        int bh = (4 + k * 12 / 14) & ~1;
+        uint32_t col = (k >= lit) ? C_SEG_OFF : g_muted ? C_MUTED :
+                       (k >= 12) ? C_PINK : (k >= 8) ? C_ICE : (k >= 4) ? C_CYAN : C_BLUE;
+        gui_rect(r->x + 7 + k * 6, r->y + r->h - 5 - bh, 4, bh, col);
+    }
+
+    char tip[16];
+    if (gui_hover(&R_REPEAT)) gui_tip(&R_REPEAT, TIP[g_repeat]);
+    if (gui_hover(&R_SHUFFLE)) gui_tip(&R_SHUFFLE, g_shuffle ? "SHUFFLE ON  S" : "SHUFFLE OFF  S");
+    if (gui_hover(&R_MUTE)) gui_tip(&R_MUTE, g_muted ? "UNMUTE" : "MUTE");
+    if (gui_hover(r)) {
+        snprintf(tip, sizeof(tip), "%d%%", volume_at(g_mouse_x));
+        gui_rect(g_mouse_x & ~1, r->y + 2, 2, r->h - 4, C_DIM);
+        gui_tip(r, tip);
+    }
+}
+
 /* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
 static double conv_estimate(const Track *t, int format, int kbps) {
     double pcm = (double)t->total_samples * t->channels * (t->bits > 16 ? 3 : 2);
@@ -4110,10 +4230,12 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
     gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
 
-    /* Transport state, flush right: a live three-band meter while playing */
-    const char *state = picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
+    /* Transport state, flush right: a live three-band meter while playing, or a
+     * moment's notice after a volume or mode change */
+    const char *state = (now < g_osd_until) ? g_osd : picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
     int state_x = text_x + text_w - SMALL_W(state) - 12;
-    if (picking) gui_chip(state_x, oy + 96, state, C_CYAN, 0);
+    if (state == g_osd) gui_chip(state_x, oy + 96, state, C_CYAN, 1);
+    else if (picking) gui_chip(state_x, oy + 96, state, C_CYAN, 0);
     else if (paused) {
         gui_chip(state_x, oy + 96, state, C_YELLOW, 0);
         if ((tick >> 3) & 1) gui_rect(state_x + 2, oy + 98, SMALL_W(state) + 8, 10, C_PANEL_LO);
@@ -4210,15 +4332,15 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     }
 
     gui_seekbar(&R_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
+    gui_playback_modes();
 
     /* Bottom transport bar: the play button is the one bright control */
-    static const ButtonStyle BTN_LIT = { 0x173A6E, 0x214C8C, C_CYAN, C_PANEL_LO, C_DIM };
     char conv_label[16];
     if (g_conv.state == CONV_RUNNING) snprintf(conv_label, sizeof(conv_label), "%d%%", conv_overall(&g_conv) / 10);
     else                              snprintf(conv_label, sizeof(conv_label), "CONVERT");
-    gui_control(&R_BACK, &BTN_DARK, &ICON_BACK, "5S", C_ICE, "LEFT");
+    gui_control(&R_PREV, &BTN_DARK, &ICON_PREV, "PREV", C_ICE, "P");
     gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
-    gui_control(&R_FWD, &BTN_DARK, &ICON_FWD, "5S", C_ICE, "RIGHT");
+    gui_control(&R_NEXT, &BTN_DARK, &ICON_NEXT, "NEXT", C_ICE, "N");
     gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "..." : "OPEN", C_CYAN, "O");
     gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
     gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, NULL, C_PINK, "Q");
@@ -4262,13 +4384,14 @@ static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_fr
     art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
     gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, 7, 6, 1);
 
-    gui_control(&RB_BACK, &BTN_DARK, &ICON_BACK, NULL, C_ICE, NULL);
+    gui_control(&RB_PREV, &BTN_DARK, &ICON_PREV, NULL, C_ICE, NULL);
     gui_control(&RB_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, NULL, C_OUTLINE, NULL);
-    gui_control(&RB_FWD, &BTN_DARK, &ICON_FWD, NULL, C_ICE, NULL);
+    gui_control(&RB_NEXT, &BTN_DARK, &ICON_NEXT, NULL, C_ICE, NULL);
 
     int rate = sample_rate ? sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
-    gui_marquee(160, 9, 368, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
+    if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
+    else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
     gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
     char now_str[16], total[20];
     fmt_time(now_str, sizeof(now_str), cur_sec);
@@ -4320,29 +4443,44 @@ typedef struct {
     int orig_stdin_flags;
 } GuiWindow;
 
-/* 1=Pause, 3=Back, 4=Fwd, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
+/* 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
  * converter, 9=Converter button, 10+format=Pick output format, 20+i=Pick MP3
  * bitrate, 30=Convert the playing track, 31=Convert chosen files, 32=Choose files,
- * >=1000=Seek (per mille) */
+ * 40=Previous track, 41=Next track, >=1000=Seek (per mille) */
 static int g_gui_action = 0;
 
-/* Fire an action and show its button pushed in for a few frames */
-static void gui_press(const GuiRect *r, int action) {
-    g_gui_action = action;
+/* Show a button pushed in for a few frames */
+static void gui_push(const GuiRect *r) {
     g_pressed = r;
     g_pressed_frames = 4;
 }
 
+/* Fire an action and show its button pushed in */
+static void gui_press(const GuiRect *r, int action) {
+    g_gui_action = action;
+    gui_push(r);
+}
+
+/* Set while the left button, pressed on the volume wedge, is held down */
+static int g_vol_drag;
+
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 static int handle_mouse_click(int button, int mx, int my) {
-    if (button == 4) { gui_press(&R_FWD, 4); return 1; }  /* wheel up */
-    if (button == 5) { gui_press(&R_BACK, 3); return 1; } /* wheel down */
+    g_vol_drag = 0;
+    if (button == 4 || button == 5) {
+        /* The wheel turns the volume over the volume controls, and seeks 5 s anywhere else */
+        if (g_bar_mode ? in_rect(&RB_VOL, mx, my) : (in_rect(&R_VOL, mx, my) || in_rect(&R_MUTE, mx, my)))
+            set_volume(g_volume + (button == 4 ? 5 : -5));
+        else
+            g_gui_action = (button == 4) ? 4 : 3;
+        return 1;
+    }
     if (button != 1) return 1;
     if (g_bar_mode) {
         if (in_rect(&RB_SEEK, mx, my)) { g_gui_action = 1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w; return 1; }
-        if (in_rect(&RB_BACK, mx, my))    { gui_press(&RB_BACK, 3); return 1; }
+        if (in_rect(&RB_PREV, mx, my))    { gui_press(&RB_PREV, 40); return 1; }
         if (in_rect(&RB_PLAY, mx, my))    { gui_press(&RB_PLAY, 1); return 1; }
-        if (in_rect(&RB_FWD, mx, my))     { gui_press(&RB_FWD, 4); return 1; }
+        if (in_rect(&RB_NEXT, mx, my))    { gui_press(&RB_NEXT, 41); return 1; }
         if (in_rect(&RB_OPEN, mx, my))    { gui_press(&RB_OPEN, 6); return 1; }
         if (in_rect(&RB_RESTORE, mx, my)) { gui_press(&RB_RESTORE, 7); return 1; }
         if (in_rect(&RB_CLOSE, mx, my))   { g_gui_action = 5; return 1; }
@@ -4353,6 +4491,10 @@ static int handle_mouse_click(int button, int mx, int my) {
         g_gui_action = 1000 + pct;
         return 1;
     }
+    if (in_rect(&R_REPEAT, mx, my))  { gui_push(&R_REPEAT); cycle_repeat(); return 1; }
+    if (in_rect(&R_SHUFFLE, mx, my)) { gui_push(&R_SHUFFLE); toggle_shuffle(); return 1; }
+    if (in_rect(&R_MUTE, mx, my))    { gui_push(&R_MUTE); toggle_mute(); return 1; }
+    if (in_rect(&R_VOL, mx, my))     { set_volume(volume_at(mx)); g_vol_drag = 1; return 1; }
     if (g_conv.open) {
         if (in_rect(&R_CV_CLOSE, mx, my)) { gui_press(&R_CV_CLOSE, 8); return 1; }
         if (in_rect(&R_CV_GO, mx, my))    { gui_press(&R_CV_GO, 9); return 1; }
@@ -4365,9 +4507,9 @@ static int handle_mouse_click(int button, int mx, int my) {
             if (in_rect(&R_CV_KBPS[i], mx, my)) { gui_press(&R_CV_KBPS[i], 20 + i); return 1; }
     }
     if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }
-    if (in_rect(&R_BACK, mx, my))  { gui_press(&R_BACK, 3); return 1; }
+    if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
     if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
-    if (in_rect(&R_FWD, mx, my))   { gui_press(&R_FWD, 4); return 1; }
+    if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, 41); return 1; }
     if (in_rect(&R_OPEN, mx, my))  { gui_press(&R_OPEN, 6); return 1; }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
     if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
@@ -4805,6 +4947,11 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         g_mouse_y = *(const int16_t *)&ev[26];
         if (code == 4 && !handle_mouse_click(ev[1], g_mouse_x, g_mouse_y))
             x11_begin_move(win, *(const int16_t *)&ev[20], *(const int16_t *)&ev[22]);
+        /* Dragging along the volume wedge with the left button (state Button1Mask) */
+        if (code == 6 && g_vol_drag) {
+            if (*(const uint16_t *)&ev[28] & 0x100) set_volume(volume_at(g_mouse_x));
+            else g_vol_drag = 0;
+        }
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
@@ -4812,10 +4959,16 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         int bar = g_bar_mode;
         if (keycode == 65) gui_press(bar ? &RB_PLAY : &R_PLAY, 1);       /* Space */
         else if (keycode == 32) gui_press(bar ? &RB_OPEN : &R_OPEN, 6);  /* O = Open File */
-        else if (keycode == 113) gui_press(bar ? &RB_BACK : &R_BACK, 3); /* Left */
-        else if (keycode == 114) gui_press(bar ? &RB_FWD : &R_FWD, 4);   /* Right */
+        else if (keycode == 113) g_gui_action = 3;                       /* Left = 5 s back */
+        else if (keycode == 114) g_gui_action = 4;                       /* Right = 5 s forward */
+        else if (keycode == 33) gui_press(bar ? &RB_PREV : &R_PREV, 40); /* P = Previous track */
+        else if (keycode == 57) gui_press(bar ? &RB_NEXT : &R_NEXT, 41); /* N = Next track */
         else if (keycode == 58) gui_press(bar ? &RB_RESTORE : &R_MIN, 7); /* M = Mini bar */
         else if (keycode == 54 && !bar) gui_press(&R_CONV, 8);           /* C = Converter */
+        else if (keycode == 111 || keycode == 21 || keycode == 86) set_volume(g_volume + 5);  /* Up, =/+, keypad + */
+        else if (keycode == 116 || keycode == 20 || keycode == 82) set_volume(g_volume - 5);  /* Down, -, keypad - */
+        else if (keycode == 27) { if (!bar) gui_push(&R_REPEAT); cycle_repeat(); }            /* R = Repeat mode */
+        else if (keycode == 39) { if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); }         /* S = Shuffle */
         else if (keycode == 9 && g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8); /* Esc closes the converter */
         else if (keycode == 24 || keycode == 9) g_gui_action = 5;        /* Q / Esc */
     } else if (code == 33) {
@@ -4938,7 +5091,7 @@ static void gui_present_and_poll(GuiWindow *win) {
             }
             printf("\033[0m\n");
         }
-        printf(" [SPACE] Play/Pause  [O] Open MP3  [A/D] Seek  [Q] Quit\n");
+        printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
         fflush(stdout);
         char ch;
         while (read(STDIN_FILENO, &ch, 1) == 1) {
@@ -4946,6 +5099,12 @@ static void gui_present_and_poll(GuiWindow *win) {
             else if (ch == 'o' || ch == 'O') g_gui_action = 6;
             else if (ch == 'a' || ch == 'A') g_gui_action = 3;
             else if (ch == 'd' || ch == 'D') g_gui_action = 4;
+            else if (ch == 'p' || ch == 'P') g_gui_action = 40;
+            else if (ch == 'n' || ch == 'N') g_gui_action = 41;
+            else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
+            else if (ch == '-') set_volume(g_volume - 5);
+            else if (ch == 'r' || ch == 'R') cycle_repeat();
+            else if (ch == 's' || ch == 'S') toggle_shuffle();
             else if (ch == 'q' || ch == 'Q') g_gui_action = 5;
         }
     }
@@ -5006,6 +5165,207 @@ static int convert_cli(const char *in_path, const char *out_path, int kbps) {
                 in_st.st_size / 1048576.0, out_st.st_size / 1048576.0,
                 100.0 * out_st.st_size / (in_st.st_size ? in_st.st_size : 1), now_seconds() - t0);
     return 0;
+}
+
+/* File name order with runs of digits compared as numbers, so "2 b" comes before
+ * "10 a"; names equal that way (case, leading zeros) fall back to byte order */
+static int name_cmp(const char *a0, const char *b0) {
+    const char *a = a0, *b = b0;
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            size_t na = strspn(a, "0123456789"), nb = strspn(b, "0123456789");
+            if (na != nb) return na < nb ? -1 : 1;
+            int c = strncmp(a, b, na);
+            if (c) return c;
+            a += na;
+            b += nb;
+            continue;
+        }
+        int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : (unsigned char)*a;
+        int cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : (unsigned char)*b;
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    if (*a || *b) return (unsigned char)*a - (unsigned char)*b;
+    return strcmp(a0, b0);
+}
+
+/* The audio file just before (step -1) or after (step 1) path in its folder, in
+ * name order and wrapping around at the ends (setting *wrapped); 0 when the
+ * folder has no other */
+static int folder_neighbor(const char *path, int step, char *out, size_t out_max, int *wrapped) {
+    const char *slash = strrchr(path, '/');
+    const char *self = slash ? slash + 1 : path;
+    char dir[1024];
+    if (!slash)             snprintf(dir, sizeof(dir), ".");
+    else if (slash == path) snprintf(dir, sizeof(dir), "/");
+    else                    snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    /* One pass: the nearest name on the step side, and the far end to wrap to */
+    char near[256] = "", wrap[256] = "";
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        const char *n = e->d_name;
+        if (e->d_type == DT_DIR || format_from_path(n) < 0) continue;
+        int c = name_cmp(n, self) * step;
+        if (c == 0) continue;
+        if (c > 0 && (!near[0] || name_cmp(n, near) * step < 0)) snprintf(near, sizeof(near), "%s", n);
+        if (!wrap[0] || name_cmp(n, wrap) * step < 0) snprintf(wrap, sizeof(wrap), "%s", n);
+    }
+    closedir(d);
+    const char *pick = near[0] ? near : wrap;
+    if (!pick[0]) return 0;
+    if (slash) snprintf(out, out_max, "%.*s/%s", (int)(slash - path), path, pick);
+    else       snprintf(out, out_max, "%s", pick);
+    *wrapped = !near[0];
+    return 1;
+}
+
+/* Shuffle: the audio files of one folder in a random order, played front to back */
+static struct {
+    char prefix[1024];   /* the folder: the path up to and including its last slash */
+    char (*name)[256];
+    int n, cap, pos;     /* name[pos] is the track playing */
+} g_shuf;
+
+static uint32_t g_rng;
+
+/* Read from's folder into g_shuf in a fresh random order; 0 if it holds no audio files */
+static int shuffle_scan(const char *from) {
+    const char *slash = strrchr(from, '/');
+    int plen = slash ? (int)(slash - from) + 1 : 0;
+    snprintf(g_shuf.prefix, sizeof(g_shuf.prefix), "%.*s", plen, from);
+    g_shuf.n = 0;
+    DIR *d = opendir(plen ? g_shuf.prefix : ".");
+    if (!d) return 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_type == DT_DIR || format_from_path(e->d_name) < 0) continue;
+        if (g_shuf.n == g_shuf.cap) {
+            int cap = g_shuf.cap ? g_shuf.cap * 2 : 64;
+            char (*grown)[256] = realloc(g_shuf.name, sizeof(*grown) * (size_t)cap);
+            if (!grown) break;
+            g_shuf.name = grown;
+            g_shuf.cap = cap;
+        }
+        snprintf(g_shuf.name[g_shuf.n++], sizeof(g_shuf.name[0]), "%s", e->d_name);
+    }
+    closedir(d);
+    if (!g_rng) g_rng = (uint32_t)time(NULL) * 2654435761u | 1u;
+    for (int i = g_shuf.n - 1; i > 0; i--) { /* Fisher-Yates on a xorshift generator */
+        g_rng ^= g_rng << 13;
+        g_rng ^= g_rng >> 17;
+        g_rng ^= g_rng << 5;
+        int j = (int)(g_rng % (uint32_t)(i + 1));
+        char t[256];
+        memcpy(t, g_shuf.name[i], sizeof(t));
+        memcpy(g_shuf.name[i], g_shuf.name[j], sizeof(t));
+        memcpy(g_shuf.name[j], t, sizeof(t));
+    }
+    return g_shuf.n > 0;
+}
+
+static void shuffle_swap(int a, int b) {
+    char t[256];
+    memcpy(t, g_shuf.name[a], sizeof(t));
+    memcpy(g_shuf.name[a], g_shuf.name[b], sizeof(t));
+    memcpy(g_shuf.name[b], t, sizeof(t));
+}
+
+/* The file to play after (step 1) or before (step -1) from: the next name in its
+ * folder, or the next in the shuffled order. Past the end it wraps around (a new
+ * shuffle starts a new order), except when the track ended by itself with repeat
+ * off: then it returns 0 and playback stops. */
+static int playlist_step(const char *from, int step, int ended, char *out, size_t out_max) {
+    int stop = ended && g_repeat == REPEAT_OFF;
+    if (!g_shuffle) {
+        int wrapped = 0;
+        return folder_neighbor(from, step, out, out_max, &wrapped) && !(stop && wrapped);
+    }
+    const char *slash = strrchr(from, '/'), *self = slash ? slash + 1 : from;
+    int plen = slash ? (int)(slash - from) + 1 : 0;
+    /* A new order when from is not where the old one stands: a file opened some
+     * other way, another folder, or shuffle just switched on. From goes first, as heard. */
+    if (g_shuf.pos < 0 || g_shuf.pos >= g_shuf.n || strncmp(from, g_shuf.prefix, (size_t)plen) ||
+        g_shuf.prefix[plen] || strcmp(self, g_shuf.name[g_shuf.pos])) {
+        if (!shuffle_scan(from)) return 0;
+        g_shuf.pos = -1;
+        for (int i = 0; i < g_shuf.n; i++)
+            if (!strcmp(g_shuf.name[i], self)) { shuffle_swap(0, i); g_shuf.pos = 0; break; }
+    }
+    int pos = g_shuf.pos + step;
+    if (pos >= g_shuf.n) {
+        if (stop || !shuffle_scan(from)) return 0;
+        /* The next round must not open with the track just heard */
+        if (g_shuf.n > 1 && !strcmp(g_shuf.name[0], self)) shuffle_swap(0, g_shuf.n - 1);
+        pos = 0;
+    } else if (pos < 0) {
+        pos = g_shuf.n - 1;
+    }
+    g_shuf.pos = pos;
+    snprintf(out, out_max, "%s%s", g_shuf.prefix, g_shuf.name[pos]);
+    return 1;
+}
+
+/* The state file: $XDG_CONFIG_HOME (or ~/.config) /mp3_player/state, its folders
+ * made first when create is set; 0 without a home */
+static int state_file(char *out, size_t out_max, int create) {
+    const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    char dir[1024];
+    if (xdg && xdg[0] == '/') snprintf(dir, sizeof(dir), "%s", xdg);
+    else if (home && home[0]) snprintf(dir, sizeof(dir), "%s/.config", home);
+    else return 0;
+    if (create) mkdir(dir, 0755);
+    size_t len = strlen(dir);
+    snprintf(dir + len, sizeof(dir) - len, "/mp3_player");
+    if (create) mkdir(dir, 0755);
+    snprintf(out, out_max, "%s/state", dir);
+    return 1;
+}
+
+/* Remember the track, where it was, the volume and the modes. Written to a
+ * temporary file and renamed over the old one, so it is never half written. */
+static void state_save(const Track *trk, double position) {
+    char path[1100], tmp[1110], abs_path[PATH_MAX];
+    if (!state_file(path, sizeof(path), 1)) return;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "# MP3 player state, rewritten on every new track and when the player quits\n");
+    if (trk->path[0] && realpath(trk->path, abs_path) && !strchr(abs_path, '\n'))
+        fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
+    fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
+    if (fclose(f) == 0) rename(tmp, path);
+    else                unlink(tmp);
+}
+
+/* Restore the volume and modes, and hand back the track and position to resume */
+static void state_load(char *file, size_t file_max, double *position) {
+    char path[1100], line[1200];
+    file[0] = '\0';
+    *position = 0.0;
+    if (!state_file(path, sizeof(path), 0)) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *val = strchr(line, '=');
+        if (line[0] == '#' || !val) continue;
+        *val++ = '\0';
+        if (!strcmp(line, "file"))          snprintf(file, file_max, "%s", val);
+        else if (!strcmp(line, "position")) *position = atof(val);
+        else if (!strcmp(line, "volume"))   g_volume = (atoi(val) < 0) ? 0 : (atoi(val) > 100) ? 100 : atoi(val);
+        else if (!strcmp(line, "muted"))    g_muted = atoi(val) != 0;
+        else if (!strcmp(line, "shuffle"))  g_shuffle = atoi(val) != 0;
+        else if (!strcmp(line, "repeat"))
+            for (int i = 0; i < 3; i++)
+                if (!strcmp(val, REPEAT_KEY[i])) g_repeat = i;
+    }
+    fclose(f);
 }
 
 /* Native desktop file dialog run as a child process and polled without blocking,
@@ -5103,8 +5463,13 @@ int main(int argc, char *argv[]) {
     snprintf(trk.title, sizeof(trk.title), "PRESS O TO OPEN A FILE - SYNTH DEMO");
     snprintf(trk.kind, sizeof(trk.kind), "SYNTH DEMO");
 
+    /* Volume and modes always come back; the last track only when no file is given */
+    char resume[1024];
+    double resume_at;
+    state_load(resume, sizeof(resume), &resume_at);
     if (argc >= 2 && !load_track(argv[1], &trk))
         fprintf(stderr, "Could not load '%s' (MP3, WAV, AIFF and FLAC are supported)\n", argv[1]);
+    int resumed = argc < 2 && resume[0] && load_track(resume, &trk);
 
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
     RawAudioOut ao;
@@ -5115,6 +5480,12 @@ int main(int argc, char *argv[]) {
 
     int cur_frame = 0;
     int paused = 0;
+    if (resumed) {
+        /* Back where it stopped, paused: one press of play carries on */
+        cur_frame = seek_track(dec, &trk, (int)(resume_at * trk.sample_rate / 1152.0));
+        paused = 1;
+    }
+    static int16_t vol_pcm[1152 * 2];
     int demo_frames = 2000;
     double next_deadline = now_seconds();
     static FilePicker picker = { .fd = -1 };
@@ -5122,12 +5493,14 @@ int main(int argc, char *argv[]) {
     while (!g_quit) {
         Mp3FrameHeader hdr = trk.first_hdr;
         int active_total = (trk.total_frames > 0) ? trk.total_frames : demo_frames;
+        int ended = 0; /* the track just played to its end */
 
         if (!paused) {
             if (trk.total_frames > 0) track_play_block(&trk, dec, cur_frame, &hdr);
             else                      run_demo_dsp_frame(dec, &hdr, cur_frame);
 
-            if (!audio_write(&ao, dec->pcm_out, 1152, hdr.channels)) {
+            /* dec->pcm_out stays at full scale for the oscilloscope */
+            if (!audio_write(&ao, volume_apply(dec->pcm_out, 1152, hdr.channels, vol_pcm), 1152, hdr.channels)) {
                 /* No audio sink to block on: keep real time with the clock instead */
                 next_deadline += 1152.0 / hdr.sample_rate;
                 double wait = next_deadline - now_seconds();
@@ -5137,6 +5510,7 @@ int main(int argc, char *argv[]) {
             if (++cur_frame >= active_total) {
                 cur_frame = 0;
                 dec->res_len = 0;
+                ended = trk.total_frames > 0;
             }
         } else {
             usleep(33000);
@@ -5150,6 +5524,9 @@ int main(int argc, char *argv[]) {
         }
 
         const char *to_load = NULL;
+        /* -1 / 1: move to the previous / next file in the playlist (the track's folder).
+         * A finished track moves on unless repeating itself; repeat one just loops it. */
+        int step = (ended && g_repeat != REPEAT_ONE) ? 1 : 0;
         if (g_gui_action != 0) {
             int act = g_gui_action;
             g_gui_action = 0;
@@ -5176,6 +5553,11 @@ int main(int argc, char *argv[]) {
                 g_conv.state = CONV_IDLE;
                 g_conv.use_files = (act != 30);
                 if (act == 32 || (act == 31 && !g_conv.n_chosen)) picker_open(&picker, 1);
+            } else if (act == 40 || act == 41) {
+                /* Like a CD player, PREV first goes back to the start of a track
+                 * that has been playing for more than three seconds */
+                if (act == 40 && cur_frame * 1152.0 / hdr.sample_rate > 3.0) do_seek = 1;
+                else if (trk.path[0]) step = (act == 40) ? -1 : 1;
             } else if (act >= 1000) {
                 target = (int)(((long)active_total * (act - 1000)) / 1000);
                 do_seek = 1;
@@ -5193,7 +5575,20 @@ int main(int argc, char *argv[]) {
             else              to_load = picker.out;
         }
         g_conv.picking = (picker.pid > 0 && picker.multi);
-        if (to_load && load_track(to_load, &trk)) {
+        int loaded = to_load && load_track(to_load, &trk);
+        if (step) {
+            /* Step past files that will not load, stopping once back at the playing one */
+            char from[1024], next[1024];
+            snprintf(from, sizeof(from), "%s", trk.path);
+            for (int tries = 0; !loaded && tries < 256 && playlist_step(from, step, ended, next, sizeof(next)); tries++) {
+                if (!strcmp(next, trk.path)) break;
+                loaded = load_track(next, &trk);
+                snprintf(from, sizeof(from), "%s", next);
+            }
+            /* Repeat off and the folder (or shuffled order) is done: stop at the start of the last track */
+            if (!loaded && ended && g_repeat == REPEAT_OFF) paused = 1;
+        }
+        if (loaded) {
             cur_frame = 0;
             memset(dec, 0, sizeof(*dec));
             if (ao.sample_rate != trk.sample_rate || ao.channels != trk.channels || ao.broken) {
@@ -5202,9 +5597,11 @@ int main(int argc, char *argv[]) {
             }
             if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
             next_deadline = now_seconds();
+            state_save(&trk, 0.0);
         }
     }
 
+    state_save(&trk, (trk.sample_rate > 0) ? cur_frame * 1152.0 / trk.sample_rate : 0.0);
     picker_cancel(&picker);
     conv_cancel(&g_conv);
 
