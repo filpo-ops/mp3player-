@@ -4842,6 +4842,9 @@ typedef struct {
     struct termios orig_term;
     int orig_stdin_flags;
     int stdin_eof;
+    /* The keyboard's layout: keysyms per keycode */
+    int min_keycode, max_keycode, syms_per_key;
+    uint32_t *keymap;
 } GuiWindow;
 
 /* 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
@@ -5184,6 +5187,8 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     uint32_t root_win    = *(uint32_t *)&setup[screen_off + 0];
     uint32_t black_pixel = *(uint32_t *)&setup[screen_off + 12];
     uint32_t root_visual = *(uint32_t *)&setup[screen_off + 32];
+    win->min_keycode     = setup[26];
+    win->max_keycode     = setup[27];
     win->depth           = setup[screen_off + 38];
     win->screen_w        = *(uint16_t *)&setup[screen_off + 20];
 
@@ -5325,10 +5330,14 @@ static int x11_raw_connect(GuiWindow *win) {
     return 0;
 }
 
+static void x11_after_connect(GuiWindow *win);
+
 static void gui_init(GuiWindow *win) {
     memset(win, 0, sizeof(*win));
     win->x11_fd = -1;
-    if (!x11_raw_connect(win)) {
+    if (x11_raw_connect(win)) {
+        x11_after_connect(win);
+    } else {
         tcgetattr(STDIN_FILENO, &win->orig_term);
         struct termios raw = win->orig_term;
         raw.c_lflag &= ~(ICANON | ECHO);
@@ -5338,6 +5347,34 @@ static void gui_init(GuiWindow *win) {
         printf("\033[2J\033[?25l");
         win->mode = 3;
     }
+}
+
+/* The symbol on a key in the current layout. Layouts without Latin letters fall back
+ * to the key's place on a standard keyboard, so O still opens and Q still quits. */
+static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
+    uint32_t sym = 0;
+    if (win->keymap && keycode >= win->min_keycode && keycode <= win->max_keycode) {
+        const uint32_t *row = &win->keymap[(size_t)(keycode - win->min_keycode) * win->syms_per_key];
+        sym = (state & 1) && win->syms_per_key > 1 && row[1] ? row[1] : row[0];
+    }
+    if (sym >= 'A' && sym <= 'Z') sym += 32;
+    if (sym == 0 || (sym >= 0x100 && sym < 0xFF00)) {
+        switch (keycode) {
+        case 65: return ' ';
+        case 32: return 'o';
+        case 33: return 'p';
+        case 57: return 'n';
+        case 58: return 'm';
+        case 54: return 'c';
+        case 46: return 'l';
+        case 38: return 'a';
+        case 27: return 'r';
+        case 39: return 's';
+        case 24: return 'q';
+        default: break;
+        }
+    }
+    return sym;
 }
 
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
@@ -5358,24 +5395,35 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
-        uint8_t keycode = ev[1];
+        uint32_t key = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
         int bar = g_bar_mode;
-        if (keycode == 65) gui_press(bar ? &RB_PLAY : &R_PLAY, 1);       /* Space */
-        else if (keycode == 32) gui_press(bar ? &RB_OPEN : &R_OPEN, 6);  /* O = Open File */
-        else if (keycode == 113) g_gui_action = 3;                       /* Left = 5 s back */
-        else if (keycode == 114) g_gui_action = 4;                       /* Right = 5 s forward */
-        else if (keycode == 33) gui_press(bar ? &RB_PREV : &R_PREV, 40); /* P = Previous track */
-        else if (keycode == 57) gui_press(bar ? &RB_NEXT : &R_NEXT, 41); /* N = Next track */
-        else if (keycode == 58) gui_press(bar ? &RB_RESTORE : &R_MIN, 7); /* M = Mini bar */
-        else if (keycode == 54 && !bar) gui_press(&R_CONV, 8);           /* C = Converter */
-        else if (keycode == 111 || keycode == 21 || keycode == 86) set_volume(g_volume + 5);  /* Up, =/+, keypad + */
-        else if (keycode == 116 || keycode == 20 || keycode == 82) set_volume(g_volume - 5);  /* Down, -, keypad - */
-        else if (keycode == 27) { if (!bar) gui_push(&R_REPEAT); cycle_repeat(); }            /* R = Repeat mode */
-        else if (keycode == 39) { if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); }         /* S = Shuffle */
-        else if (keycode == 9 && g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8); /* Esc closes the converter */
-        else if (keycode == 24 || keycode == 9) g_gui_action = 5;        /* Q / Esc */
+        switch (key) {
+        case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
+        case 'o':        gui_press(bar ? &RB_OPEN : &R_OPEN, 6); break;
+        case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
+        case 0xFF53:     g_gui_action = 4; break;                         /* Right = 5 s forward */
+        case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
+        case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
+        case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
+        case 'c':        if (!bar) gui_press(&R_CONV, 8); break;
+        case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
+        case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
+        case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
+        case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
+        case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
+        case 0x1008FF16: g_gui_action = 40; break;
+        case 0x1008FF17: g_gui_action = 41; break;
+        case 0xFF1B:     /* Esc closes the converter, else quits */
+            if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
+            else g_gui_action = 5;
+            break;
+        case 'q':        g_gui_action = 5; break;
+        default: break;
+        }
     } else if (code == 33) {
         if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
+    } else if (code == 34) {      /* MappingNotify: the keyboard layout changed */
+        win->syms_per_key = -1;
     }
 }
 
@@ -5396,6 +5444,65 @@ static int x11_roundtrip(GuiWindow *win, const void *req, size_t len, uint8_t re
         if (r <= 0) return 0;
         win->inlen += (int)r;
     }
+}
+
+/* Like x11_roundtrip, for a reply longer than 32 bytes: *body gets a malloc'd copy of
+ * what follows the first 32, and *body_len its size */
+static int x11_roundtrip_long(GuiWindow *win, const void *req, size_t len, uint8_t rep[32], uint8_t **body, size_t *body_len) {
+    *body = NULL;
+    *body_len = 0;
+    if (!x11_send(win->x11_fd, req, len)) return 0;
+    for (;;) {
+        while (win->inlen >= 32) {
+            uint8_t type = win->inbuf[0];
+            if (type == 1) {
+                memcpy(rep, win->inbuf, 32);
+                size_t extra = (size_t)(*(uint32_t *)&rep[4]) * 4, have = (size_t)win->inlen - 32;
+                if (have > extra) have = extra;
+                uint8_t *b = (uint8_t *)malloc(extra + 1);
+                if (!b) return 0;
+                memcpy(b, win->inbuf + 32, have);
+                memmove(win->inbuf, win->inbuf + 32 + have, (size_t)win->inlen - 32 - have);
+                win->inlen -= (int)(32 + have);
+                if (have < extra && !x11_recv_all(win->x11_fd, b + have, extra - have)) { free(b); return 0; }
+                b[extra] = '\0';
+                *body = b;
+                *body_len = extra;
+                return 1;
+            }
+            x11_handle_event(win, win->inbuf);
+            memmove(win->inbuf, win->inbuf + 32, (size_t)win->inlen - 32);
+            win->inlen -= 32;
+            if (type == 0) return 0;
+        }
+        ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen, sizeof(win->inbuf) - (size_t)win->inlen, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        win->inlen += (int)r;
+    }
+}
+
+/* Keys are read through the server's keyboard mapping, so shortcuts follow the
+ * symbols printed on the keys rather than their positions */
+static void x11_load_keymap(GuiWindow *win) {
+    win->syms_per_key = 1;
+    int count = win->max_keycode - win->min_keycode + 1;
+    if (count <= 0) return;
+    uint32_t req[2] = { 101 | (2u << 16), (uint32_t)win->min_keycode | ((uint32_t)count << 8) }; /* GetKeyboardMapping */
+    uint8_t rep[32], *body;
+    size_t len;
+    if (!x11_roundtrip_long(win, req, sizeof(req), rep, &body, &len)) return;
+    if (rep[1] > 0 && len >= (size_t)rep[1] * count * 4) {
+        free(win->keymap);
+        win->keymap = (uint32_t *)body;
+        win->syms_per_key = rep[1];
+    } else {
+        free(body);
+    }
+}
+
+static void x11_after_connect(GuiWindow *win) {
+    x11_load_keymap(win);
 }
 
 /* Minimize: swap the full player for a slim bar at the top of the screen, kept
@@ -5507,6 +5614,7 @@ static void gui_poll(GuiWindow *win) {
             memmove(win->inbuf, win->inbuf + off, win->inlen - off);
             win->inlen -= off;
         }
+        if (win->syms_per_key < 0) x11_load_keymap(win);
     } else if (win->mode == 3) {
         char ch;
         ssize_t r;
@@ -5534,6 +5642,7 @@ static void gui_close(GuiWindow *win) {
         fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
         tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
     }
+    free(win->keymap);
 }
 
 /* ============================================================================
