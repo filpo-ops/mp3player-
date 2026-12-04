@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -3465,8 +3466,9 @@ static const GuiRect R_VOL     = PANEL_RECT(606, 320, 102, 26);
 static const GuiRect R_PREV  = PANEL_RECT( 12, 356,  94, 44);
 static const GuiRect R_PLAY  = PANEL_RECT(114, 356, 130, 44);
 static const GuiRect R_NEXT  = PANEL_RECT(252, 356,  94, 44);
-static const GuiRect R_OPEN  = PANEL_RECT(354, 356, 130, 44);
-static const GuiRect R_CONV  = PANEL_RECT(492, 356, 150, 44);
+static const GuiRect R_OPEN  = PANEL_RECT(354, 356,  64, 44);
+static const GuiRect R_LIST  = PANEL_RECT(424, 356,  64, 44);
+static const GuiRect R_CONV  = PANEL_RECT(494, 356, 150, 44);
 static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 44);
 
 /* Converter panel, drawn over the visualizers. Formats are listed lossy first. */
@@ -3591,6 +3593,7 @@ static const Icon ICON_SPEAKER = { 10, 7, { "...#...#..", "..##....#.", "####..#
                                             "..##....#.", "...#...#.." } };
 static const Icon ICON_MUTED   = { 10, 7, { "...#......", "..##.#...#", "####..#.#.", "####...#..", "####..#.#.",
                                             "..##.#...#", "...#......" } };
+static const Icon ICON_LIST  = { 9, 7, { "##.######", ".........", "##.######", ".........", "##.######", ".........", "##.######" } };
 static const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
 static const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
 
@@ -4145,11 +4148,14 @@ static void gui_playback_modes(void) {
 }
 
 /* ============================================================================
- * THE PLAYLIST
+ * THE PLAYLIST AND ITS PANEL
  * ============================================================================ */
 
 typedef struct {
     char *path;
+    char label[100];   /* the file name, then "ARTIST - TITLE" once the tags are read */
+    int secs;          /* -1 until known */
+    uint8_t probed;    /* the file has been looked into for tags and length */
     uint8_t bad;       /* it would not load: playback steps over it */
 } PlItem;
 
@@ -4159,8 +4165,10 @@ static struct {
     int cur, gap;      /* the playing item; -1 once it was removed, with gap where it stood */
     int *order;        /* shuffle: every index in a random order, walked from pos */
     int order_n, pos;
+    int scroll;
 } g_pl = { .cur = -1 };
 
+static int g_pl_open;  /* the panel is showing */
 static uint32_t g_rng;
 static int engine_jump(int idx, int dir);
 
@@ -4178,6 +4186,7 @@ static void pl_clear(void) {
     g_pl.cur = -1;
     g_pl.gap = 0;
     g_pl.order_n = 0;
+    g_pl.scroll = 0;
 }
 
 static int pl_append(const char *path) {
@@ -4194,6 +4203,13 @@ static int pl_append(const char *path) {
     memset(it, 0, sizeof(*it));
     it->path = strdup(path);
     if (!it->path) return 0;
+    it->secs = -1;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    const char *dot = strrchr(base, '.');
+    size_t len = strlen(base);
+    if (dot && dot != base && strlen(dot) <= 5) len = (size_t)(dot - base);
+    text_utf8((const uint8_t *)base, len, it->label, sizeof(it->label));
     g_pl.n++;
     g_pl.order_n = 0;
     return 1;
@@ -4363,6 +4379,25 @@ static int pl_walk(int step, int ended, int commit) {
     return -1;
 }
 
+/* Make item i the current one, wherever it stands in the shuffled order */
+static void pl_set_cur(int i) {
+    g_pl.cur = i;
+    if (g_shuffle && g_pl.order_n == g_pl.n)
+        for (int p = 0; p < g_pl.n; p++)
+            if (g_pl.order[p] == i) g_pl.pos = p;
+}
+
+static void pl_remove(int i) {
+    if (i < 0 || i >= g_pl.n) return;
+    free(g_pl.it[i].path);
+    memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
+    g_pl.n--;
+    g_pl.order_n = 0;
+    if (g_pl.cur == i) { g_pl.cur = -1; g_pl.gap = i; }
+    else if (g_pl.cur > i) g_pl.cur--;
+    else if (g_pl.cur < 0 && g_pl.gap > i) g_pl.gap--;
+}
+
 /* The whole folder of file, as the list, with file as the current item */
 static void pl_set_folder(const char *file) {
     char abs_path[1024], dir[1024];
@@ -4374,6 +4409,168 @@ static void pl_set_folder(const char *file) {
     int i = pl_find(abs_path);
     if (i < 0 && pl_append(abs_path)) i = g_pl.n - 1; /* some file of an unlisted type, or a moved one */
     g_pl.cur = i;
+}
+
+/* Keep the current track in view */
+static void pl_show_current(void) {
+    if (g_pl.cur >= 0 && (g_pl.cur < g_pl.scroll || g_pl.cur >= g_pl.scroll + 10)) g_pl.scroll = g_pl.cur - 4;
+}
+
+
+/* Fill in an item's tags and length without reading the whole file: mapping it
+ * brings in only the pages that are touched */
+static void pl_probe(PlItem *it) {
+    it->probed = 1;
+    int fd = open(it->path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    void *map = (fstat(fd, &st) == 0 && st.st_size >= 16)
+        ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (map == MAP_FAILED) return;
+    static Track t;
+    memset(&t, 0, sizeof(t));
+    t.buf = (uint8_t *)map;
+    t.size = (size_t)st.st_size;
+    const uint8_t *b = t.buf;
+    size_t size = t.size;
+    long seconds = -1;
+    if (wav_open(&t) || aiff_open(&t)) {
+        seconds = t.total_samples / t.sample_rate;
+    } else {
+        size_t pos = 0;
+        if (!memcmp(b, "ID3", 3)) {
+            pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song));
+        }
+        if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
+            pos += 4;
+            for (int last = 0; !last && pos + 4 <= size; ) {
+                const uint8_t *m = b + pos;
+                size_t len = be24(m + 1);
+                last = m[0] >> 7;
+                if (len > size - pos - 4) break;
+                if ((m[0] & 0x7F) == 0 && len >= 34) {
+                    const uint8_t *d = m + 4;
+                    long rate = (long)(be24(d + 10) >> 4);
+                    double samples = (double)(d[13] & 15) * 4294967296.0 + (double)be32(d + 14);
+                    if (rate > 0 && samples > 0) seconds = (long)(samples / (double)rate);
+                } else if ((m[0] & 0x7F) == 4) {
+                    flac_comments(&t, m + 4, len);
+                }
+                pos += 4 + len;
+            }
+        } else if (format_from_path(it->path) == FMT_MP3) {
+            /* The first frame: a Xing tag gives the exact length, its bitrate a good guess */
+            size_t lim = (size - pos > 262144) ? pos + 262144 : size;
+            Mp3FrameHeader h;
+            for (; pos + 4 <= lim; pos++) {
+                if (!parse_frame_header(b + pos, &h)) continue;
+                size_t off = pos + 4 + (h.crc_protected ? 2 : 0) + (size_t)h.side_info_size;
+                if (off + 12 <= size && (!memcmp(b + off, "Xing", 4) || !memcmp(b + off, "Info", 4)) && (be32(b + off + 4) & 1))
+                    seconds = (long)((double)be32(b + off + 8) * 1152.0 / h.sample_rate);
+                else
+                    seconds = (long)((double)(size - pos) * 8.0 / h.bitrate);
+                break;
+            }
+        }
+    }
+    if (seconds >= 0) it->secs = (int)seconds;
+    if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
+    else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+    munmap(map, size);
+}
+
+/* The panel's list area in window coordinates, 10 rows of 14 px */
+#define PL_ROWS 10
+#define PL_ROW_H 14
+static const GuiRect R_PL_PANEL = PANEL_RECT(12, 132, 696, 178);
+static const GuiRect R_PL_LIST  = PANEL_RECT(26, 160, 652, PL_ROWS * PL_ROW_H);
+static const GuiRect R_PL_BAR   = PANEL_RECT(682, 160, 12, PL_ROWS * PL_ROW_H);
+static const GuiRect R_PL_ADD   = PANEL_RECT(560, 136, 46, 16);
+static const GuiRect R_PL_CLEAR = PANEL_RECT(612, 136, 58, 16);
+static const GuiRect R_PL_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
+static void pl_clamp_scroll(void) {
+    int top = g_pl.n - PL_ROWS;
+    if (g_pl.scroll > top) g_pl.scroll = top;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
+}
+
+static void gui_playlist(int cur_sec) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    char sub[80], len[16], num[12];
+    long total = 0;
+    int unknown = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.it[i].secs >= 0) total += g_pl.it[i].secs;
+        else unknown = 1;
+    }
+    fmt_time(len, sizeof(len), (int)total);
+    if (g_pl.n == 0) snprintf(sub, sizeof(sub), "EMPTY");
+    else snprintf(sub, sizeof(sub), "%d TRACK%s  %s%s", g_pl.n, g_pl.n == 1 ? "" : "S", unknown ? "~" : "", len);
+
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 520, "PLAYLIST", sub);
+    int push = gui_button(&R_PL_ADD, &BTN_DARK);
+    gui_text(R_PL_ADD.x + (R_PL_ADD.w - TEXT_W("ADD", 1)) / 2 + push, R_PL_ADD.y + 4 + push, "ADD", C_CYAN, 1);
+    push = gui_button(&R_PL_CLEAR, &BTN_DARK);
+    gui_text(R_PL_CLEAR.x + (R_PL_CLEAR.w - TEXT_W("CLEAR", 1)) / 2 + push, R_PL_CLEAR.y + 4 + push, "CLEAR", C_PINK, 1);
+    push = gui_button(&R_PL_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_PL_CLOSE.x + 7 + push, R_PL_CLOSE.y + 3 + push, C_ICE, 2);
+
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    if (g_pl.n == 0) {
+        const char *hint = "PRESS ADD TO PICK SOME FILES";
+        gui_text(R_PL_LIST.x + (R_PL_LIST.w - TEXT_W(hint, 1)) / 2, R_PL_LIST.y + 64, hint, C_MUTED, 1);
+        return;
+    }
+    for (int r = 0; r < PL_ROWS && g_pl.scroll + r < g_pl.n; r++) {
+        int i = g_pl.scroll + r, y = R_PL_LIST.y + r * PL_ROW_H;
+        const PlItem *it = &g_pl.it[i];
+        GuiRect row = { R_PL_LIST.x, y, R_PL_LIST.w, PL_ROW_H };
+        int here = gui_hover(&row), cur = (i == g_pl.cur);
+        if (cur) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
+        else if (here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
+        uint32_t ink = it->bad ? C_RED : cur ? C_YELLOW : here ? C_WHITE : C_ICE;
+
+        snprintf(num, sizeof(num), "%d", i + 1);
+        if (cur) {
+            gui_rect(row.x + 20, y + 3, 4, 8, C_YELLOW);
+            gui_rect(row.x + 24, y + 5, 2, 4, C_YELLOW);
+        } else {
+            gui_small(row.x + 30 - SMALL_W(num), y + 4, num, C_MUTED);
+        }
+
+        /* Length flush right; the playing track counts up; under the pointer, X removes */
+        int right = row.x + row.w - 4;
+        if (here) {
+            gui_icon(&ICON_CLOSE, right - 10, y + 2, C_PINK, 2);
+            right -= 16;
+        }
+        char time_text[48] = "";
+        if (it->bad) snprintf(time_text, sizeof(time_text), "UNREADABLE");
+        else if (cur) {
+            char now[16];
+            fmt_time(now, sizeof(now), cur_sec);
+            if (it->secs >= 0) { fmt_time(len, sizeof(len), it->secs); snprintf(time_text, sizeof(time_text), "%s / %s", now, len); }
+            else snprintf(time_text, sizeof(time_text), "%s", now);
+        } else if (it->secs >= 0) fmt_time(time_text, sizeof(time_text), it->secs);
+        else snprintf(time_text, sizeof(time_text), "--:--");
+        gui_small(right - SMALL_W(time_text), y + 4, time_text, it->bad ? C_RED : cur ? C_YELLOW : C_DIM);
+
+        g_clip = (GuiRect){ row.x + 38, y, right - SMALL_W(time_text) - 10 - (row.x + 38), PL_ROW_H };
+        gui_text(row.x + 38, y + 3, it->label, ink, 1);
+        g_clip = FULL_CLIP;
+    }
+    /* Scroll bar, only when there is more than fits */
+    if (g_pl.n > PL_ROWS) {
+        const GuiRect *b = &R_PL_BAR;
+        gui_rect(b->x + 4, b->y, 4, b->h, C_SEG_OFF);
+        int th = b->h * PL_ROWS / g_pl.n;
+        if (th < 10) th = 10;
+        int ty = b->y + (b->h - th) * g_pl.scroll / (g_pl.n - PL_ROWS);
+        gui_rect(b->x + 2, ty & ~1, 8, th, gui_hover(b) ? C_ICE : C_CYAN);
+    }
 }
 
 /* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
@@ -4652,6 +4849,8 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     if (g_conv.open) {
         gui_converter(trk, tick);
+    } else if (g_pl_open) {
+        gui_playlist(cur_sec);
     } else {
         /* Left Panel: 32-Band Polyphase Spectrum as LED columns with falling peak caps */
         gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
@@ -4742,6 +4941,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
     gui_control(&R_NEXT, &BTN_DARK, &ICON_NEXT, "NEXT", C_ICE, "N");
     gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "..." : "OPEN", C_CYAN, "O");
+    gui_control(&R_LIST, g_pl_open ? &BTN_LIT : &BTN_DARK, &ICON_LIST, "LIST", C_YELLOW, "L");
     gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
     gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, NULL, C_PINK, "Q");
 
@@ -4850,7 +5050,9 @@ typedef struct {
 /* 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
  * converter, 9=Converter button, 10+format=Pick output format, 20+i=Pick MP3
  * bitrate, 30=Convert the playing track, 31=Convert chosen files, 32=Choose files,
- * 40=Previous track, 41=Next track, >=1000=Seek (per mille) */
+ * 40=Previous track, 41=Next track, 50=Toggle the playlist, 51=Clear it, 52=Add files to it,
+ * 1000..1999=Seek (per mille), >=2000=Play list item (n - 2000),
+ * <0=Remove list item (-n - 1) */
 static int g_gui_action = 0;
 static int g_input_seen;         /* the user did something: draw the next frame soon */
 
@@ -4873,11 +5075,21 @@ static int g_vol_drag;
 static int handle_mouse_click(int button, int mx, int my) {
     g_vol_drag = 0;
     if (button == 4 || button == 5) {
+        if (!g_bar_mode && g_pl_open && in_rect(&R_PL_PANEL, mx, my)) {
+            g_pl.scroll += (button == 4) ? -3 : 3;
+            pl_clamp_scroll();
+            return 1;
+        }
         /* The wheel turns the volume over the volume controls, and seeks 5 s anywhere else */
         if (g_bar_mode ? in_rect(&RB_VOL, mx, my) : (in_rect(&R_VOL, mx, my) || in_rect(&R_MUTE, mx, my)))
             set_volume(g_volume + (button == 4 ? 5 : -5));
         else
             g_gui_action = (button == 4) ? 4 : 3;
+        return 1;
+    }
+    if (button == 3 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
+        int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+        if (row < g_pl.n) g_gui_action = -row - 1;
         return 1;
     }
     if (button != 1) return 1;
@@ -4900,6 +5112,20 @@ static int handle_mouse_click(int button, int mx, int my) {
     if (in_rect(&R_SHUFFLE, mx, my)) { gui_push(&R_SHUFFLE); toggle_shuffle(); return 1; }
     if (in_rect(&R_MUTE, mx, my))    { gui_push(&R_MUTE); toggle_mute(); return 1; }
     if (in_rect(&R_VOL, mx, my))     { set_volume(volume_at(mx)); g_vol_drag = 1; return 1; }
+    if (g_pl_open) {
+        if (in_rect(&R_PL_CLOSE, mx, my)) { gui_press(&R_PL_CLOSE, 50); return 1; }
+        if (in_rect(&R_PL_ADD, mx, my))   { gui_press(&R_PL_ADD, 52); return 1; }
+        if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, 51); return 1; }
+        if (in_rect(&R_PL_LIST, mx, my)) {
+            int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+            if (row < g_pl.n) g_gui_action = (mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -row - 1 : 2000 + row;
+            return 1;
+        }
+        if (in_rect(&R_PL_BAR, mx, my) && g_pl.n > PL_ROWS) {
+            g_pl.scroll = (my - R_PL_BAR.y) * (g_pl.n - PL_ROWS) / (R_PL_BAR.h - 1);
+            return 1;
+        }
+    }
     if (g_conv.open) {
         if (in_rect(&R_CV_CLOSE, mx, my)) { gui_press(&R_CV_CLOSE, 8); return 1; }
         if (in_rect(&R_CV_GO, mx, my))    { gui_press(&R_CV_GO, 9); return 1; }
@@ -4912,6 +5138,7 @@ static int handle_mouse_click(int button, int mx, int my) {
             if (in_rect(&R_CV_KBPS[i], mx, my)) { gui_press(&R_CV_KBPS[i], 20 + i); return 1; }
     }
     if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }
+    if (in_rect(&R_LIST, mx, my))  { gui_press(&R_LIST, 50); return 1; }
     if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
     if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
     if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, 41); return 1; }
@@ -5406,15 +5633,25 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
         case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
         case 'c':        if (!bar) gui_press(&R_CONV, 8); break;
+        case 'l':        if (!bar) gui_press(&R_LIST, 50); break;
         case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
         case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
         case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
         case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
+        case 0xFF55:     if (g_pl_open) { g_pl.scroll -= PL_ROWS; pl_clamp_scroll(); } break; /* Page Up */
+        case 0xFF56:     if (g_pl_open) { g_pl.scroll += PL_ROWS; pl_clamp_scroll(); } break; /* Page Down */
+        case 0xFFFF:     /* Delete: the list row under the pointer */
+            if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
+                int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+                if (row < g_pl.n) g_gui_action = -row - 1;
+            }
+            break;
         case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
         case 0x1008FF16: g_gui_action = 40; break;
         case 0x1008FF17: g_gui_action = 41; break;
-        case 0xFF1B:     /* Esc closes the converter, else quits */
+        case 0xFF1B:     /* Esc closes a panel, else quits */
             if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
+            else if (g_pl_open && !bar) gui_press(&R_PL_CLOSE, 50);
             else g_gui_action = 5;
             break;
         case 'q':        g_gui_action = 5; break;
@@ -5783,14 +6020,16 @@ static void state_load(char *file, size_t file_max, double *position) {
 /* Native desktop file dialog run as a child process and polled without blocking,
  * so playback and the window keep running while the dialog is open. With multi
  * set it allows several files, printed one per line. */
+enum { PICK_OPEN, PICK_CONVERT, PICK_ADD };
 typedef struct {
     pid_t pid;
-    int fd, len, multi;
+    int fd, len, multi, purpose;
     char out[65536];
 } FilePicker;
 
-static void picker_open(FilePicker *pk, int multi) {
+static void picker_open(FilePicker *pk, int multi, int purpose) {
     if (pk->pid > 0) return;
+    pk->purpose = purpose;
     int fds[2];
     if (pipe(fds) < 0) return;
     pid_t pid = fork();
@@ -5958,7 +6197,7 @@ int main(int argc, char *argv[]) {
     static Mp3Decoder view;       /* what the window draws: the decoder as of this frame */
     static FilePicker picker = { .fd = -1 };
     unsigned seen_serial = g_eng.serial;
-    int first_pass = 1;
+    int first_pass = 1, probe_at = 0;
     double next_frame = 0.0, last_frame = 0.0;
 
     pthread_mutex_lock(&g_lock);
@@ -5998,9 +6237,9 @@ int main(int argc, char *argv[]) {
             if (act == 1) g_eng.paused = !g_eng.paused;
             else if (act == 3) { target = g_eng.cur_frame - skip; do_seek = 1; }
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
-            else if (act == 6) picker_open(&picker, 0);
+            else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
-            else if (act == 8) g_conv.open = !g_conv.open;
+            else if (act == 8) { g_conv.open = !g_conv.open; g_pl_open = 0; }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
                 else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
@@ -6014,13 +6253,30 @@ int main(int argc, char *argv[]) {
             } else if (act >= 30 && act <= 32 && g_conv.state != CONV_RUNNING) {
                 g_conv.state = CONV_IDLE;
                 g_conv.use_files = (act != 30);
-                if (act == 32 || (act == 31 && !g_conv.n_chosen)) picker_open(&picker, 1);
+                if (act == 32 || (act == 31 && !g_conv.n_chosen)) picker_open(&picker, 1, PICK_CONVERT);
             } else if (act == 40 || act == 41) {
                 /* Like a CD player, PREV first goes back to the start of a track
                  * that has been playing for more than three seconds */
                 if (act == 40 && g_eng.cur_frame * 1152.0 / rate > 3.0) do_seek = 1;
                 else step = (act == 40) ? -1 : 1;
-            } else if (act >= 1000) {
+            } else if (act == 50) {
+                g_pl_open = !g_pl_open;
+                g_conv.open = 0;
+                pl_show_current();
+            } else if (act == 51) {
+                pl_clear();
+            } else if (act == 52) {
+                picker_open(&picker, 1, PICK_ADD);
+            } else if (act >= 2000 && act - 2000 < g_pl.n) {
+                int i = act - 2000;
+                g_pl.it[i].bad = 0; /* asked for by name: worth another try */
+                pl_set_cur(i);
+                if (engine_jump(i, 0)) g_eng.paused = 0;
+                else osd_show("CANNOT READ THAT FILE");
+            } else if (act < 0) {
+                pl_remove(-act - 1);
+                pl_clamp_scroll();
+            } else if (act >= 1000 && act < 2000) {
                 target = (int)(((long)total * (act - 1000)) / 1000);
                 do_seek = 1;
             }
@@ -6034,10 +6290,29 @@ int main(int argc, char *argv[]) {
 
         conv_poll(&g_conv);
         if (picker_poll(&picker)) {
-            if (picker.multi) conv_choose(&g_conv, picker.out);
-            else              to_load = picker.out;
+            if (picker.purpose == PICK_CONVERT) {
+                conv_choose(&g_conv, picker.out);
+            } else if (picker.purpose == PICK_OPEN) {
+                to_load = picker.out;
+            } else {
+                /* Add: the files chosen, one per line, onto the end of the list */
+                int before = g_pl.n, added = 0;
+                for (char *p = picker.out; *p; ) {
+                    size_t len = strcspn(p, "\r\n");
+                    char one = p[len];
+                    p[len] = '\0';
+                    added += pl_add_path(p, 1, 0, 0);
+                    p[len] = one;
+                    p += len;
+                    while (*p == '\r' || *p == '\n') p++;
+                }
+                char note[32];
+                snprintf(note, sizeof(note), "%d ADDED", added);
+                osd_show(note);
+                if (added && !trk->path[0]) { pl_set_cur(before); engine_jump(before, 1); g_eng.paused = 0; }
+            }
         }
-        g_conv.picking = (picker.pid > 0 && picker.multi);
+        g_conv.picking = (picker.pid > 0 && picker.purpose == PICK_CONVERT);
 
         if (to_load) {
             char path[1024];
@@ -6076,6 +6351,11 @@ int main(int argc, char *argv[]) {
             if (!first_pass) state_save(trk, 0.0);
             first_pass = 0;
             if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
+            if (g_pl.cur >= 0 && trk->path[0]) {
+                PlItem *it = &g_pl.it[g_pl.cur];
+                if (trk->sample_rate > 0) it->secs = (int)(trk->total_samples / trk->sample_rate);
+            }
+            pl_show_current();
         }
 
         /* Read the next track ahead of time, so the two join without a gap */
@@ -6101,6 +6381,16 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        /* One more list item's tags and length each time around */
+        if (probe_at >= g_pl.n) probe_at = 0;
+        for (int tries = 0; tries < 64 && probe_at < g_pl.n; tries++, probe_at++) {
+            if (g_pl.it[probe_at].probed) continue;
+            pthread_mutex_unlock(&g_lock);
+            pl_probe(&g_pl.it[probe_at]);
+            pthread_mutex_lock(&g_lock);
+            break;
+        }
+
         pthread_cond_signal(&g_cond);
 
         now = now_seconds();
@@ -6109,7 +6399,7 @@ int main(int argc, char *argv[]) {
             Mp3FrameHeader hdr = g_eng.hdr;
             memcpy(&view, dec, sizeof(view));
             if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
-            else            render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0);
+            else            render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
             last_frame = now;
             next_frame = now + (g_eng.paused ? 0.1 : 0.05);
             pthread_mutex_unlock(&g_lock);
