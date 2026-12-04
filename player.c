@@ -1272,6 +1272,8 @@ typedef struct {
     FlacSeek *seek;
     int32_t *work;               /* every channel of one frame */
     int32_t *cache;              /* that frame, interleaved, 24-bit */
+    /* MP3: samples of the encoder's delay and padding to cut, from the LAME tag */
+    long skip_start;
 } Track;
 
 static int wav_open(Track *t) {
@@ -1698,13 +1700,27 @@ static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     return n;
 }
 
-/* A Xing/Info/VBRI frame carries encoder metadata, not audio */
-static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr) {
+/* Every decoder of this kind lags its encoder by this many samples */
+#define MP3_DECODER_DELAY 529
+
+/* A Xing/Info/VBRI frame carries encoder metadata, not audio. When it also holds
+ * a LAME tag, *delay and *padding get the samples the encoder added at each end
+ * (otherwise they are left alone). */
+static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *delay, int *padding) {
     if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
     /* Encoders disagree on whether the tag sits after the CRC word, so try both */
     for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
         const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
-        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) return 1;
+        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) {
+            uint32_t flags = be32(p + 4);
+            size_t off = 8 + ((flags & 1) ? 4 : 0) + ((flags & 2) ? 4 : 0) + ((flags & 4) ? 100 : 0) + ((flags & 8) ? 4 : 0);
+            const uint8_t *e = p + off, *end = frame + hdr->frame_size;
+            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4))) {
+                *delay = (e[21] << 4) | (e[22] >> 4);
+                *padding = ((e[22] & 0x0F) << 8) | e[23];
+            }
+            return 1;
+        }
     }
     return !memcmp(frame + 36, "VBRI", 4);
 }
@@ -1717,7 +1733,8 @@ static int mp3_open(Track *t) {
     size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song));
     size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
     if (!offs) return 0;
-    int count = 0, in_sync = 0;
+    int count = 0, in_sync = 0, delay = -1, padding = -1;
+    double audio_bytes = 0.0;
     Mp3FrameHeader first = { 0 };
     while (offset + 4 <= file_size) {
         Mp3FrameHeader hdr, next;
@@ -1734,11 +1751,12 @@ static int mp3_open(Track *t) {
             continue;
         }
         in_sync = 1;
-        if (count == 0 && is_info_frame(&buf[offset], &hdr)) {
+        if (count == 0 && is_info_frame(&buf[offset], &hdr, &delay, &padding)) {
             offset = next_off;
             continue;
         }
         if (count == 0) first = hdr;
+        audio_bytes += hdr.frame_size;
         offs[count++] = offset;
         offset = next_off;
     }
@@ -1750,8 +1768,19 @@ static int mp3_open(Track *t) {
     t->sample_rate = first.sample_rate;
     t->file_channels = first.channels;
     t->bits = 16;
-    t->kbps = first.bitrate / 1000;
+    /* The average, so a variable bitrate file is not described by its first frame */
+    t->kbps = (int)(audio_bytes * 8.0 * first.sample_rate / ((double)count * 1152.0) / 1000.0 + 0.5);
     t->total_samples = (long)count * 1152;
+    /* Cut what the encoder added, so tracks join without a gap. Padding shorter
+     * than the decoder's delay leaves that much at the end uncut. */
+    if (delay >= 0) {
+        long start = (long)delay + MP3_DECODER_DELAY;
+        long end = (padding > MP3_DECODER_DELAY) ? (long)padding - MP3_DECODER_DELAY : 0;
+        if (start + end < t->total_samples) {
+            t->skip_start = start;
+            t->total_samples -= start + end;
+        }
+    }
     return 1;
 }
 
@@ -1838,22 +1867,38 @@ static int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
     return target;
 }
 
-/* Block idx of any track as 24-bit samples; returns the samples per channel */
+/* The part of block idx that belongs to the track: *from is its first sample in
+ * the block, and the count is returned. Only the ends of a track are ever cut: the
+ * encoder's additions in an MP3, and the unfilled rest of any format's last block. */
+static int track_block_span(const Track *t, int idx, int *from) {
+    long start = (long)idx * 1152, end = start + 1152;
+    long first = t->skip_start, last = t->skip_start + t->total_samples;
+    if (start < first) start = first;
+    if (end > last) end = last;
+    *from = (int)(start - (long)idx * 1152);
+    return (end > start) ? (int)(end - start) : 0;
+}
+
+/* Block idx of any track as 24-bit samples; returns the samples per channel, which
+ * can be 0 at the ends of a track, or -1 past them */
 static int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) {
-    if (idx < 0 || idx >= t->total_frames) return 0;
+    if (idx < 0 || idx >= t->total_frames) return -1;
     if (t->format != FMT_MP3) return pcm_block(t, idx, out);
     Mp3FrameHeader hdr;
     decode_track_frame(dec, t, idx, &hdr);
-    for (int i = 0; i < 1152 * t->channels; i++) out[i] = dec->pcm_out[i] * 256;
-    return 1152;
+    int from, n = track_block_span(t, idx, &from);
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm_out[(from + i) * t->channels + c] * 256;
+    return n;
 }
 
 /* Block idx for playback: 16-bit PCM in dec->pcm_out, the spectrum in
- * dec->subband_energy, and a header describing the stream for the GUI */
-static void track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr) {
+ * dec->subband_energy, and a header describing the stream for the GUI. Returns
+ * how many samples to play, starting at sample *from of the block. */
+static int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from) {
     if (t->format == FMT_MP3) {
         decode_track_frame(dec, t, idx, hdr);
-        return;
+        return track_block_span(t, idx, from);
     }
     static Analysis vis;
     static int32_t blk[1152 * 2];
@@ -1877,6 +1922,7 @@ static void track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader 
     hdr->channels = ch;
     hdr->channel_mode = (ch == 1) ? 3 : 0;
     hdr->bitrate = t->kbps * 1000;
+    return track_block_span(t, idx, from);
 }
 
 /* ============================================================================
@@ -2973,8 +3019,8 @@ static int convert_file(const char *in_path, const char *out_path, int format, i
     static int32_t blk[1152 * 2];
     for (int i = 0; i < t.total_frames; i++) {
         int n = track_read_block(&t, dec, i, blk);
-        if (n <= 0) break;
-        writer_push(&w, blk, n);
+        if (n < 0) break;
+        if (n > 0) writer_push(&w, blk, n);
         if (progress_fd >= 0 && (i & 63) == 0) dprintf(progress_fd, "P %d\n", (int)(i * 1000L / t.total_frames));
     }
     int ok = writer_close(&w);
@@ -3270,12 +3316,15 @@ static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 
 static struct {
     Track trk;           /* playing */
+    Track next;          /* read ahead of time, so the join between tracks has no gap */
     Mp3Decoder dec;
     RawAudioOut ao;
     Mp3FrameHeader hdr;  /* the block just played */
     int cur_frame, paused, stop, demo_frames;
-    int ended;           /* the track is over: the window thread decides what comes next */
+    int next_ready;      /* next holds the track to go on to */
+    int ended;           /* the track is over with nothing to go on to: the window thread decides */
     unsigned serial;     /* counts every change of trk */
+    unsigned swaps;      /* changes the engine made by itself, not yet noticed by the window thread */
     int wake_fd[2];      /* a byte here wakes the window thread */
 } g_eng = { .wake_fd = { -1, -1 } };
 
@@ -3308,6 +3357,17 @@ static void *engine_main(void *arg) {
             } else if (g_repeat == REPEAT_ONE) {
                 g_eng.cur_frame = 0;
                 memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+            } else if (g_eng.next_ready) {
+                track_free(t);
+                *t = g_eng.next;
+                memset(&g_eng.next, 0, sizeof(g_eng.next));
+                g_eng.next_ready = 0;
+                g_eng.cur_frame = 0;
+                g_eng.hdr = t->first_hdr;
+                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+                g_eng.serial++;
+                g_eng.swaps++;
+                engine_wake_ui();
             } else {
                 g_eng.ended = 1;
                 engine_wake_ui();
@@ -3327,13 +3387,14 @@ static void *engine_main(void *arg) {
         }
 
         Mp3FrameHeader hdr = t->first_hdr;
-        int n = 1152;
-        if (t->total_frames > 0) track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr);
+        int from = 0, n = 1152;
+        if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
         else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
         if (hdr.valid) g_eng.hdr = hdr;
         g_eng.cur_frame++;
+        if (n <= 0) continue;
         /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
-        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[i];
+        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
         volume_apply_block(vol_pcm, n, ch);
 
         pthread_mutex_unlock(&g_lock);
@@ -4557,7 +4618,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     g_clip = FULL_CLIP;
 
     char kbps[16], khz[16];
-    snprintf(kbps, sizeof(kbps), "%d KBPS", hdr->bitrate / 1000);
+    snprintf(kbps, sizeof(kbps), "%d KBPS", trk->path[0] ? trk->kbps : hdr->bitrate / 1000);
     if (hdr->sample_rate % 1000) snprintf(khz, sizeof(khz), "%d.%d KHZ", hdr->sample_rate / 1000, hdr->sample_rate % 1000 / 100);
     else                         snprintf(khz, sizeof(khz), "%d KHZ", hdr->sample_rate / 1000);
     const char *mode = (hdr->channels == 1) ? "MONO" : (hdr->channel_mode == 2 ? "DUAL CHANNEL" : "STEREO");
@@ -5809,6 +5870,12 @@ int main(int argc, char *argv[]) {
         if (g_input_seen && last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
         g_input_seen = 0;
 
+        /* The engine moved on to the track read ahead: the list follows */
+        if (g_eng.swaps) {
+            g_eng.swaps = 0;
+            pl_walk(1, 1, 1);
+        }
+
         const char *to_load = NULL;   /* a file to open, its folder becoming the list */
         int step = 0;                 /* -1 / 1: to the previous / next list item */
         int act = g_gui_action;
@@ -5873,20 +5940,24 @@ int main(int argc, char *argv[]) {
 
         if (step) engine_jump(pl_walk(step, 0, 1), step);
 
-        /* The track is over: on to the next list item */
+        /* The track is over and nothing was read ahead for it */
         if (g_eng.ended) {
-            int was = g_pl.cur, i = pl_walk(1, 1, 1);
-            if (i >= 0 && i == was) {
-                /* Repeating a list of one */
-                g_eng.cur_frame = 0;
-                g_eng.ended = 0;
-                memset(dec, 0, sizeof(*dec));
-            } else if (i < 0 || !engine_jump(i, 1)) {
-                /* Repeat off and the list is done: stop at the start of the last track */
-                g_eng.cur_frame = 0;
-                g_eng.ended = 0;
-                g_eng.paused = 1;
-                memset(dec, 0, sizeof(*dec));
+            if (g_eng.next_ready) {
+                g_eng.ended = 0; /* it arrived just now: the engine takes it */
+            } else {
+                int was = g_pl.cur, i = pl_walk(1, 1, 1);
+                if (i >= 0 && i == was) {
+                    /* Repeating a list of one */
+                    g_eng.cur_frame = 0;
+                    g_eng.ended = 0;
+                    memset(dec, 0, sizeof(*dec));
+                } else if (i < 0 || !engine_jump(i, 1)) {
+                    /* Repeat off and the list is done: stop at the start of the last track */
+                    g_eng.cur_frame = 0;
+                    g_eng.ended = 0;
+                    g_eng.paused = 1;
+                    memset(dec, 0, sizeof(*dec));
+                }
             }
         }
 
@@ -5896,6 +5967,29 @@ int main(int argc, char *argv[]) {
             if (!first_pass) state_save(trk, 0.0);
             first_pass = 0;
             if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
+        }
+
+        /* Read the next track ahead of time, so the two join without a gap */
+        int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
+        if (g_eng.next_ready && (upcoming < 0 || strcmp(g_eng.next.path, g_pl.it[upcoming].path))) {
+            track_free(&g_eng.next);
+            g_eng.next_ready = 0;
+        }
+        if (!g_eng.next_ready && upcoming >= 0 && upcoming != g_pl.cur && trk->sample_rate > 0 &&
+            (trk->total_frames - g_eng.cur_frame) * 1152.0 / trk->sample_rate < 8.0) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s", g_pl.it[upcoming].path);
+            static Track ahead;
+            memset(&ahead, 0, sizeof(ahead));
+            pthread_mutex_unlock(&g_lock);
+            int ok = load_track(path, &ahead);
+            pthread_mutex_lock(&g_lock);
+            if (ok) {
+                g_eng.next = ahead;
+                g_eng.next_ready = 1;
+            } else {
+                g_pl.it[upcoming].bad = 1;
+            }
         }
 
         pthread_cond_signal(&g_cond);
@@ -5928,5 +6022,6 @@ int main(int argc, char *argv[]) {
     gui_close(&gui);
     audio_close(&g_eng.ao);
     track_free(trk);
+    track_free(&g_eng.next);
     return 0;
 }
