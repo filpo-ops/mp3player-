@@ -711,6 +711,8 @@ static void id3_text(const uint8_t *p, size_t len, char *out, size_t out_max) {
 typedef struct {
     char title[256], artist[256], album[256];
     int track_no;
+    float replay_gain;
+    int has_replay_gain;
     const uint8_t *art;
     size_t art_len;
     int art_front;   /* the picture is marked as the front cover */
@@ -823,6 +825,34 @@ static size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t
             char num[16];
             id3_text(body, fsize, num, sizeof(num));
             x->track_no = atoi(num);
+        }
+        if (!memcmp(&data[pos], ver == 2 ? "TXX" : "TXXX", id_len) && fsize >= 2) {
+            uint8_t enc = body[0];
+            if (enc == 0 || enc == 3) {
+                const char *desc = (const char *)body + 1;
+                size_t dlen = 0;
+                while (1 + dlen < fsize && desc[dlen]) dlen++;
+                if (1 + dlen + 1 < fsize) {
+                    const char *val = desc + dlen + 1;
+                    if (!strcasecmp(desc, "replaygain_track_gain") || !strcasecmp(desc, "REPLAYGAIN_TRACK_GAIN")) {
+                        x->replay_gain = (float)atof(val);
+                        x->has_replay_gain = 1;
+                    }
+                }
+            }
+        }
+        if (!memcmp(&data[pos], "RVA2", id_len) && fsize >= 5) {
+            const uint8_t *p = body;
+            size_t rem = fsize;
+            while (rem > 0 && *p != 0) { p++; rem--; }
+            if (rem >= 4 && *p == 0) {
+                p++; rem--;
+                if (p[0] == 1) {
+                    int16_t adj = (int16_t)(((uint16_t)p[1] << 8) | p[2]);
+                    x->replay_gain = (float)adj / 512.0f;
+                    x->has_replay_gain = 1;
+                }
+            }
         }
         if (!memcmp(&data[pos], ver == 2 ? "PIC" : "APIC", id_len)) id3_picture(body, fsize, ver == 2, x);
         pos += hdr_len + fsize;
@@ -1378,6 +1408,8 @@ typedef struct {
     int32_t *cache;              /* that frame, interleaved, 24-bit */
     /* MP3: samples of the encoder's delay and padding to cut, from the LAME tag */
     long skip_start;
+    float replay_gain;
+    int has_replay_gain;
     ExtraTags tags;
 } Track;
 
@@ -1710,6 +1742,12 @@ static void flac_comments(Track *t, const uint8_t *d, size_t len) {
             text_utf8(d + p + 12, cl - 12, num, sizeof(num));
             t->tags.track_no = atoi(num);
         }
+        if (cl > 22 && !strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22)) {
+            char num[32];
+            text_utf8(d + p + 22, cl - 22, num, sizeof(num));
+            t->tags.replay_gain = (float)atof(num);
+            t->tags.has_replay_gain = 1;
+        }
         p += cl;
     }
 }
@@ -1978,6 +2016,10 @@ static int load_track(const char *path, Track *out) {
         size_t len = strlen(name);
         if (dot && dot != name && strlen(dot) <= 5) len = (size_t)(dot - name);
         text_utf8((const uint8_t *)name, len, t.title, sizeof(t.title));
+    }
+    if (t.tags.has_replay_gain) {
+        t.replay_gain = t.tags.replay_gain;
+        t.has_replay_gain = 1;
     }
     track_free(out);
     *out = t;
@@ -3421,13 +3463,13 @@ static void audio_close(RawAudioOut *ao) {
 enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
 static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
 static int g_volume = 100, g_muted, g_repeat = REPEAT_OFF, g_shuffle;
+static int g_replay_gain = 1;
 
-/* Scale a block in place by the volume on a cubic curve (so equal steps sound
- * even), easing from the previous block's gain so a change does not click */
-static void volume_apply_block(int16_t *pcm, int samples, int channels) {
+/* Scale a block by volume and ReplayGain, with soft easing */
+static void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale) {
     static float last = 1.0f;
     float v = g_muted ? 0.0f : (float)g_volume / 100.0f;
-    float gain = v * v * v;
+    float gain = v * v * v * rg_scale;
     for (int i = 0; i < samples; i++) {
         float g = last + (gain - last) * (float)(i + 1) / (float)samples;
         for (int c = 0; c < channels; c++) {
@@ -3531,7 +3573,9 @@ static void *engine_main(void *arg) {
         if (n <= 0) continue;
         /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
         for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
-        volume_apply_block(vol_pcm, n, ch);
+        float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
+        if (rg_scale > 2.0f) rg_scale = 2.0f;
+        volume_apply_block(vol_pcm, n, ch, rg_scale);
 
         pthread_mutex_unlock(&g_lock);
         if (!audio_write(&g_eng.ao, vol_pcm, n, ch)) {
@@ -5872,7 +5916,12 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     int chip_x = gui_chip(text_x, oy + 96, trk->kind, C_MUTED, 0);
     chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
-    gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
+    chip_x = gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
+    if (trk->has_replay_gain && g_replay_gain) {
+        char rg_buf[16];
+        snprintf(rg_buf, sizeof(rg_buf), "RG %+.1fDB", trk->replay_gain);
+        chip_x = gui_chip(chip_x, oy + 96, rg_buf, C_CYAN, 0);
+    }
 
     /* Transport state, flush right: a live three-band meter while playing, or a
      * moment's notice after a volume or mode change */
@@ -7230,6 +7279,7 @@ static void state_save(const Track *trk, double position) {
     if (trk->path[0] && !strchr(abs_path, '\n'))
         fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
+    fprintf(f, "replaygain=%d\n", g_replay_gain);
     if (fclose(f) == 0) rename(tmp, path);
     else                unlink(tmp);
 
@@ -7281,6 +7331,7 @@ static void state_load(char *file, size_t file_max, double *position) {
         else if (!strcmp(line, "volume"))   g_volume = (atoi(val) < 0) ? 0 : (atoi(val) > 100) ? 100 : atoi(val);
         else if (!strcmp(line, "muted"))    g_muted = atoi(val) != 0;
         else if (!strcmp(line, "shuffle"))  g_shuffle = atoi(val) != 0;
+        else if (!strcmp(line, "replaygain")) g_replay_gain = atoi(val) != 0;
         else if (!strcmp(line, "repeat"))
             for (int i = 0; i < 3; i++)
                 if (!strcmp(val, REPEAT_KEY[i])) g_repeat = i;
