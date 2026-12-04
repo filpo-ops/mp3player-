@@ -3479,6 +3479,101 @@ static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
 static int g_volume = 100, g_muted, g_repeat = REPEAT_OFF, g_shuffle;
 static int g_replay_gain = 1;
 
+/* 5-Band Graphic Equalizer */
+#define EQ_BANDS 5
+static const float EQ_FREQS[EQ_BANDS] = { 60.0f, 250.0f, 1000.0f, 4000.0f, 12000.0f };
+static const char *const EQ_LABELS[EQ_BANDS] = { "60 HZ", "250 HZ", "1 KHZ", "4 KHZ", "12 KHZ" };
+
+typedef struct {
+    float b0, b1, b2, a1, a2;
+    float d1[2], d2[2];
+} EqBiquad;
+
+typedef struct {
+    int enabled;
+    int gain_db[EQ_BANDS]; /* -12 to +12 dB */
+    EqBiquad filters[EQ_BANDS];
+    int last_rate;
+    int dirty;
+} EqState;
+
+static EqState g_eq = {
+    .enabled = 1,
+    .gain_db = { 0, 0, 0, 0, 0 },
+    .last_rate = 0,
+    .dirty = 1
+};
+static int g_eq_open = 0;
+static int g_eq_sel_band = 0;
+static int g_eq_drag = -1;
+
+static void eq_reset(void) {
+    for (int b = 0; b < EQ_BANDS; b++) {
+        g_eq.filters[b].d1[0] = g_eq.filters[b].d1[1] = 0.0f;
+        g_eq.filters[b].d2[0] = g_eq.filters[b].d2[1] = 0.0f;
+    }
+}
+
+static void eq_update_coeffs(int sample_rate) {
+    if (sample_rate <= 0) sample_rate = 44100;
+    if (sample_rate == g_eq.last_rate && !g_eq.dirty) return;
+    g_eq.last_rate = sample_rate;
+    g_eq.dirty = 0;
+    for (int b = 0; b < EQ_BANDS; b++) {
+        EqBiquad *eq = &g_eq.filters[b];
+        int gain = g_eq.gain_db[b];
+        if (gain == 0) {
+            eq->b0 = 1.0f; eq->b1 = 0.0f; eq->b2 = 0.0f;
+            eq->a1 = 0.0f; eq->a2 = 0.0f;
+            continue;
+        }
+        float f0 = EQ_FREQS[b];
+        if (f0 >= (float)sample_rate * 0.48f) f0 = (float)sample_rate * 0.48f;
+        float w0 = 2.0f * (float)M_PI * f0 / (float)sample_rate;
+        float cos_w = cosf(w0);
+        float sin_w = sinf(w0);
+        float A = powf(10.0f, (float)gain / 40.0f);
+        float Q = 1.2f;
+        float alpha = sin_w / (2.0f * Q);
+
+        float b0 = 1.0f + alpha * A;
+        float b1 = -2.0f * cos_w;
+        float b2 = 1.0f - alpha * A;
+        float a0 = 1.0f + alpha / A;
+        float a1 = -2.0f * cos_w;
+        float a2 = 1.0f - alpha / A;
+
+        eq->b0 = b0 / a0;
+        eq->b1 = b1 / a0;
+        eq->b2 = b2 / a0;
+        eq->a1 = a1 / a0;
+        eq->a2 = a2 / a0;
+    }
+}
+
+static void eq_process(int16_t *pcm, int samples, int channels, int sample_rate) {
+    if (!g_eq.enabled) return;
+    int active = 0;
+    for (int b = 0; b < EQ_BANDS; b++) if (g_eq.gain_db[b] != 0) { active = 1; break; }
+    if (!active) return;
+    eq_update_coeffs(sample_rate);
+    for (int i = 0; i < samples; i++) {
+        for (int c = 0; c < channels; c++) {
+            float x = (float)pcm[i * channels + c];
+            for (int b = 0; b < EQ_BANDS; b++) {
+                if (g_eq.gain_db[b] == 0) continue;
+                EqBiquad *eq = &g_eq.filters[b];
+                float y = eq->b0 * x + eq->d1[c];
+                eq->d1[c] = eq->b1 * x - eq->a1 * y + eq->d2[c];
+                eq->d2[c] = eq->b2 * x - eq->a2 * y;
+                x = y;
+            }
+            int32_t val = (int32_t)lrintf(x);
+            pcm[i * channels + c] = (int16_t)(val > 32767 ? 32767 : val < -32768 ? -32768 : val);
+        }
+    }
+}
+
 /* Scale a block by volume and ReplayGain, with soft easing and seek fade-in */
 static void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
     static float last = 1.0f;
@@ -3565,6 +3660,7 @@ static void *engine_main(void *arg) {
                 g_eng.hdr = t->first_hdr;
                 memset(&g_eng.dec, 0, sizeof(g_eng.dec));
                 g_eng.seek_fade = 256;
+                eq_reset();
                 g_eng.serial++;
                 g_eng.swaps++;
                 engine_wake_ui();
@@ -3595,6 +3691,7 @@ static void *engine_main(void *arg) {
         if (n <= 0) continue;
         /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
         for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
+        eq_process(vol_pcm, n, ch, rate > 0 ? rate : 44100);
         float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
         if (rg_scale > 2.0f) rg_scale = 2.0f;
         volume_apply_block(vol_pcm, n, ch, rg_scale, &g_eng.seek_fade);
@@ -3669,9 +3766,22 @@ static const GuiRect R_PLAY  = PANEL_RECT(114, 356, 130, 44);
 static const GuiRect R_NEXT  = PANEL_RECT(252, 356,  94, 44);
 static const GuiRect R_OPEN  = PANEL_RECT(354, 356,  64, 44);
 static const GuiRect R_LIST  = PANEL_RECT(424, 356,  64, 44);
-static const GuiRect R_CONV  = PANEL_RECT(494, 356, 150, 44);
+static const GuiRect R_EQ    = PANEL_RECT(494, 356,  64, 44);
+static const GuiRect R_CONV  = PANEL_RECT(564, 356,  80, 44);
 static const GuiRect R_ART   = PANEL_RECT( 20,  47,  68, 68);
 static const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 44);
+
+/* Equalizer panel, drawn over the visualizers */
+static const GuiRect R_EQ_PANEL  = PANEL_RECT(12, 132, 696, 178);
+static const GuiRect R_EQ_BYPASS = PANEL_RECT(360, 136, 68, 16);
+static const GuiRect R_EQ_FLAT   = PANEL_RECT(434, 136, 44, 16);
+static const GuiRect R_EQ_PRESET[4] = {
+    PANEL_RECT(484, 136, 44, 16),
+    PANEL_RECT(532, 136, 44, 16),
+    PANEL_RECT(580, 136, 48, 16),
+    PANEL_RECT(632, 136, 38, 16)
+};
+static const GuiRect R_EQ_CLOSE  = PANEL_RECT(676, 136, 24, 16);
 
 /* Converter panel, drawn over the visualizers. Formats are listed lossy first. */
 static const int FMT_ORDER[FMT_COUNT] = { FMT_MP3, FMT_FLAC, FMT_WAV, FMT_AIFF };
@@ -3797,6 +3907,7 @@ static const Icon ICON_SPEAKER = { 10, 7, { "...#...#..", "..##....#.", "####..#
 static const Icon ICON_MUTED   = { 10, 7, { "...#......", "..##.#...#", "####..#.#.", "####...#..", "####..#.#.",
                                             "..##.#...#", "...#......" } };
 static const Icon ICON_LIST  = { 9, 7, { "##.######", ".........", "##.######", ".........", "##.######", ".........", "##.######" } };
+static const Icon ICON_EQ    = { 9, 7, { ".#..#..#.", ".#..#..#.", "###.#..#.", ".#.###.#.", ".#..#.###", ".#..#..#.", ".#..#..#." } };
 static const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
 static const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
 
@@ -5605,6 +5716,62 @@ static void gui_playlist(int cur_sec) {
     }
 }
 
+static void gui_equalizer(void) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "5-BAND ACTIVE" : "BYPASSED");
+
+    int push = gui_button(&R_EQ_BYPASS, g_eq.enabled ? &BTN_LIT : &BTN_DARK);
+    gui_text(R_EQ_BYPASS.x + 8 + push, R_EQ_BYPASS.y + 4 + push, g_eq.enabled ? "EQ: ON" : "BYPASS", g_eq.enabled ? C_YELLOW : C_MUTED, 1);
+
+    push = gui_button(&R_EQ_FLAT, &BTN_DARK);
+    gui_text(R_EQ_FLAT.x + 8 + push, R_EQ_FLAT.y + 4 + push, "FLAT", C_ICE, 1);
+
+    static const char *const PRESET_NAMES[4] = { "BASS", "ROCK", "VOCAL", "ELEC" };
+    for (int p = 0; p < 4; p++) {
+        push = gui_button(&R_EQ_PRESET[p], &BTN_DARK);
+        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(PRESET_NAMES[p], 1)) / 2 + push,
+                 R_EQ_PRESET[p].y + 4 + push, PRESET_NAMES[p], C_CYAN, 1);
+    }
+
+    push = gui_button(&R_EQ_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_EQ_CLOSE.x + 7 + push, R_EQ_CLOSE.y + 3 + push, C_ICE, 2);
+
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    gui_line(ox + 30, oy + 222, ox + 690, oy + 222, C_SEG_OFF, 2);
+
+    for (int b = 0; b < EQ_BANDS; b++) {
+        int cx = ox + 76 + b * 135;
+        GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+        int hover = gui_hover(&hit) || (g_eq_drag == b) || (g_eq_sel_band == b);
+
+        gui_rect(cx - 2, oy + 172, 4, 100, C_OUTLINE);
+        gui_rect(cx - 1, oy + 173, 2, 98, C_SEG_OFF);
+        gui_rect(cx - 6, oy + 221, 12, 2, C_MUTED);
+
+        char val_str[16];
+        int gain = g_eq.gain_db[b];
+        if (gain > 0) snprintf(val_str, sizeof(val_str), "+%d DB", gain);
+        else if (gain < 0) snprintf(val_str, sizeof(val_str), "%d DB", gain);
+        else snprintf(val_str, sizeof(val_str), " 0 DB");
+        uint32_t val_col = !g_eq.enabled ? C_MUTED : (gain > 0) ? C_PINK : (gain < 0) ? C_CYAN : C_ICE;
+        gui_small(cx - SMALL_W(val_str) / 2, oy + 160, val_str, val_col);
+
+        int hy = oy + 222 - (gain * 44 / 12) - 6;
+        uint32_t handle_col = !g_eq.enabled ? C_PANEL_LO : hover ? C_PANEL_HOV : C_PANEL;
+        uint32_t handle_rim = !g_eq.enabled ? C_SEG_OFF : hover ? C_YELLOW : C_RIM;
+        gui_rect(cx - 16, hy, 32, 12, C_OUTLINE);
+        gui_rect(cx - 15, hy + 1, 30, 10, handle_col);
+        gui_rect(cx - 15, hy + 1, 30, 1, handle_rim);
+        gui_rect(cx - 15, hy + 10, 30, 1, C_SHADOW);
+        gui_rect(cx - 8, hy + 3, 2, 6, handle_rim);
+        gui_rect(cx - 2, hy + 3, 4, 6, hover ? C_YELLOW : C_ICE);
+        gui_rect(cx + 6, hy + 3, 2, 6, handle_rim);
+
+        gui_text(cx - TEXT_W(EQ_LABELS[b], 1) / 2, oy + 284, EQ_LABELS[b], hover ? C_YELLOW : C_DIM, 1);
+    }
+}
+
 /* Left panel, usual view: 32-band polyphase spectrum as LED columns with falling peak caps */
 static void gui_spectrum_panel(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
@@ -5969,6 +6136,8 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
         gui_converter(trk, tick);
     } else if (g_pl_open) {
         gui_playlist(cur_sec);
+    } else if (g_eq_open) {
+        gui_equalizer();
     } else {
         /* Left Panel: the spectrum, or the cover at its biggest */
         if (g_albumart.ok && g_albumart.show_big) gui_cover_panel(trk);
@@ -6047,6 +6216,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     gui_control(&R_NEXT, &BTN_DARK, &ICON_NEXT, "NEXT", C_ICE, "N");
     gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "..." : "OPEN", C_CYAN, "O");
     gui_control(&R_LIST, g_pl_open ? &BTN_LIT : &BTN_DARK, &ICON_LIST, "LIST", C_YELLOW, "L");
+    gui_control(&R_EQ, g_eq_open ? &BTN_LIT : &BTN_DARK, &ICON_EQ, "EQ", C_CYAN, "E");
     gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
     gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, NULL, C_PINK, "Q");
 
@@ -6265,6 +6435,41 @@ static int handle_mouse_click(int button, int mx, int my) {
             return 1;
         }
     }
+    if (g_eq_open) {
+        if (in_rect(&R_EQ_CLOSE, mx, my))  { g_eq_open = 0; return 1; }
+        if (in_rect(&R_EQ_BYPASS, mx, my)) { g_eq.enabled = !g_eq.enabled; return 1; }
+        if (in_rect(&R_EQ_FLAT, mx, my)) {
+            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
+            g_eq.dirty = 1;
+            return 1;
+        }
+        for (int p = 0; p < 4; p++) {
+            if (in_rect(&R_EQ_PRESET[p], mx, my)) {
+                static const int PRESETS[4][5] = {
+                    { 6, 3, 0, 0, 1 },    /* Bass */
+                    { 4, 2, -1, 2, 5 },   /* Rock */
+                    { -2, 1, 4, 2, -1 },  /* Vocal */
+                    { 5, 3, -1, 2, 4 }    /* Elec */
+                };
+                for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = PRESETS[p][b];
+                g_eq.dirty = 1;
+                return 1;
+            }
+        }
+        for (int b = 0; b < EQ_BANDS; b++) {
+            GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+            if (in_rect(&hit, mx, my)) {
+                int gain = (PANEL_Y + 222 - my) * 12 / 44;
+                if (gain > 12) gain = 12;
+                if (gain < -12) gain = -12;
+                g_eq.gain_db[b] = gain;
+                g_eq.dirty = 1;
+                g_eq_drag = b;
+                g_eq_sel_band = b;
+                return 1;
+            }
+        }
+    }
     if (g_conv.open) {
         if (in_rect(&R_CV_CLOSE, mx, my)) { gui_press(&R_CV_CLOSE, 8); return 1; }
         if (in_rect(&R_CV_GO, mx, my))    { gui_press(&R_CV_GO, 9); return 1; }
@@ -6276,8 +6481,24 @@ static int handle_mouse_click(int button, int mx, int my) {
         for (int i = 0; i < 7 && g_conv.format == FMT_MP3; i++)
             if (in_rect(&R_CV_KBPS[i], mx, my)) { gui_press(&R_CV_KBPS[i], 20 + i); return 1; }
     }
-    if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }
-    if (in_rect(&R_LIST, mx, my))  { gui_press(&R_LIST, 50); return 1; }
+    if (in_rect(&R_CONV, mx, my))  {
+        gui_press(&R_CONV, 8);
+        if (g_conv.open) g_pl_open = g_eq_open = 0;
+        return 1;
+    }
+    if (in_rect(&R_LIST, mx, my))  {
+        g_pl_open = !g_pl_open;
+        if (g_pl_open) {
+            g_conv.open = g_eq_open = 0;
+            pl_show_current();
+        }
+        return 1;
+    }
+    if (in_rect(&R_EQ, mx, my))    {
+        g_eq_open = !g_eq_open;
+        if (g_eq_open) g_pl_open = g_conv.open = 0;
+        return 1;
+    }
     if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
     if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
     if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, 41); return 1; }
@@ -6829,21 +7050,76 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
             if (*(const uint16_t *)&ev[28] & 0x100) set_volume(volume_at(g_mouse_x));
             else g_vol_drag = 0;
         }
+        if (code == 6 && g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
+            if (*(const uint16_t *)&ev[28] & 0x100) {
+                int gain = (PANEL_Y + 222 - g_mouse_y) * 12 / 44;
+                if (gain > 12) gain = 12;
+                if (gain < -12) gain = -12;
+                g_eq.gain_db[g_eq_drag] = gain;
+                g_eq.dirty = 1;
+            } else {
+                g_eq_drag = -1;
+            }
+        }
+    } else if (code == 5) {       /* ButtonRelease */
+        g_vol_drag = 0;
+        g_eq_drag = -1;
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
         uint32_t key = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
         int bar = g_bar_mode;
+
+        if (g_eq_open && !bar) {
+            if (key == 0xFF1B) { /* Esc */
+                g_eq_open = 0;
+                return;
+            }
+            if (key == 0xFF51) { /* Left */
+                if (g_eq_sel_band > 0) g_eq_sel_band--;
+                return;
+            }
+            if (key == 0xFF53) { /* Right */
+                if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++;
+                return;
+            }
+            if (key == 0xFF52) { /* Up */
+                if (g_eq.gain_db[g_eq_sel_band] < 12) {
+                    g_eq.gain_db[g_eq_sel_band]++;
+                    g_eq.dirty = 1;
+                }
+                return;
+            }
+            if (key == 0xFF54) { /* Down */
+                if (g_eq.gain_db[g_eq_sel_band] > -12) {
+                    g_eq.gain_db[g_eq_sel_band]--;
+                    g_eq.dirty = 1;
+                }
+                return;
+            }
+            if (key == 'f' || key == 'F') {
+                for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
+                g_eq.dirty = 1;
+                return;
+            }
+        }
+
         switch (key) {
         case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
         case 'o':        gui_press(bar ? &RB_OPEN : &R_OPEN, 6); break;
+        case 'e':
+            if (!bar) {
+                g_eq_open = !g_eq_open;
+                if (g_eq_open) g_pl_open = g_conv.open = 0;
+            }
+            break;
         case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
         case 0xFF53:     g_gui_action = 4; break;                         /* Right = 5 s forward */
         case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
         case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
         case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-        case 'c':        if (!bar) gui_press(&R_CONV, 8); break;
-        case 'l':        if (!bar) gui_press(&R_LIST, 50); break;
+        case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = 0; } break;
+        case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = 0; } break;
         case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
         case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
         case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
@@ -6863,6 +7139,7 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 0xFF1B:     /* Esc closes a panel, else quits */
             if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
             else if (g_pl_open && !bar) gui_press(&R_PL_CLOSE, 50);
+            else if (g_eq_open && !bar) g_eq_open = 0;
             else g_gui_action = 5;
             break;
         case 'q':        g_gui_action = 5; break;
@@ -7301,7 +7578,8 @@ static void state_save(const Track *trk, double position) {
     if (trk->path[0] && !strchr(abs_path, '\n'))
         fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
-    fprintf(f, "replaygain=%d\n", g_replay_gain);
+    fprintf(f, "eq_on=%d\neq_bands=%d,%d,%d,%d,%d\nreplaygain=%d\n",
+            g_eq.enabled, g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2], g_eq.gain_db[3], g_eq.gain_db[4], g_replay_gain);
     if (fclose(f) == 0) rename(tmp, path);
     else                unlink(tmp);
 
@@ -7353,7 +7631,16 @@ static void state_load(char *file, size_t file_max, double *position) {
         else if (!strcmp(line, "volume"))   g_volume = (atoi(val) < 0) ? 0 : (atoi(val) > 100) ? 100 : atoi(val);
         else if (!strcmp(line, "muted"))    g_muted = atoi(val) != 0;
         else if (!strcmp(line, "shuffle"))  g_shuffle = atoi(val) != 0;
+        else if (!strcmp(line, "eq_on"))    g_eq.enabled = atoi(val) != 0;
         else if (!strcmp(line, "replaygain")) g_replay_gain = atoi(val) != 0;
+        else if (!strcmp(line, "eq_bands")) {
+            sscanf(val, "%d,%d,%d,%d,%d", &g_eq.gain_db[0], &g_eq.gain_db[1], &g_eq.gain_db[2], &g_eq.gain_db[3], &g_eq.gain_db[4]);
+            for (int b = 0; b < EQ_BANDS; b++) {
+                if (g_eq.gain_db[b] < -12) g_eq.gain_db[b] = -12;
+                if (g_eq.gain_db[b] > 12)  g_eq.gain_db[b] = 12;
+            }
+            g_eq.dirty = 1;
+        }
         else if (!strcmp(line, "repeat"))
             for (int i = 0; i < 3; i++)
                 if (!strcmp(val, REPEAT_KEY[i])) g_repeat = i;
@@ -8079,6 +8366,7 @@ static int engine_jump(int idx, int dir) {
             g_eng.hdr = tmp.first_hdr;
             memset(&g_eng.dec, 0, sizeof(g_eng.dec));
             g_eng.seek_fade = 256;
+            eq_reset();
             g_eng.serial++;
             return 1;
         }
@@ -8325,6 +8613,7 @@ int main(int argc, char *argv[]) {
         g_seek_to = -1.0;
         if (did_seek) {
             g_eng.seek_fade = 256;
+            eq_reset();
             mpris_seeked();
         }
         if (g_open_uri_path[0]) to_load = g_open_uri_path;
