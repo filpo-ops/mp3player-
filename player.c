@@ -5633,8 +5633,36 @@ static const GuiRect R_PL_ADD   = PANEL_RECT(560, 136, 46, 16);
 static const GuiRect R_PL_CLEAR = PANEL_RECT(612, 136, 58, 16);
 static const GuiRect R_PL_CLOSE = PANEL_RECT(676, 136, 24, 16);
 
+/* Playlist search / fuzzy filter */
+static char g_pl_filter[64] = "";
+static int g_pl_filtering = 0;
+static int *g_pl_matches = NULL;
+static int g_pl_matched_n = 0;
+
+static void pl_update_filter(void) {
+    if (!g_pl_matches || g_pl.cap > 0) {
+        int cap = g_pl.cap ? g_pl.cap : 128;
+        int *grown = (int *)realloc(g_pl_matches, sizeof(int) * (size_t)cap);
+        if (grown) g_pl_matches = grown;
+    }
+    g_pl_matched_n = 0;
+    if (!g_pl_matches) return;
+    if (!g_pl_filter[0]) {
+        for (int i = 0; i < g_pl.n; i++) g_pl_matches[g_pl_matched_n++] = i;
+    } else {
+        for (int i = 0; i < g_pl.n; i++) {
+            if (strcasestr(g_pl.it[i].label, g_pl_filter) || strcasestr(g_pl.it[i].path, g_pl_filter)) {
+                g_pl_matches[g_pl_matched_n++] = i;
+            }
+        }
+    }
+    int top = g_pl_matched_n - PL_ROWS;
+    if (g_pl.scroll > top) g_pl.scroll = top;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
+}
+
 static void pl_clamp_scroll(void) {
-    int top = g_pl.n - PL_ROWS;
+    int top = (g_pl_filtering || g_pl_filter[0] ? g_pl_matched_n : g_pl.n) - PL_ROWS;
     if (g_pl.scroll > top) g_pl.scroll = top;
     if (g_pl.scroll < 0) g_pl.scroll = 0;
 }
@@ -5649,8 +5677,16 @@ static void gui_playlist(int cur_sec) {
         else unknown = 1;
     }
     fmt_time(len, sizeof(len), (int)total);
-    if (g_pl.n == 0) snprintf(sub, sizeof(sub), "EMPTY");
-    else snprintf(sub, sizeof(sub), "%d TRACK%s  %s%s", g_pl.n, g_pl.n == 1 ? "" : "S", unknown ? "~" : "", len);
+    pl_update_filter();
+
+    if (g_pl_filtering || g_pl_filter[0]) {
+        double now = now_seconds();
+        unsigned tick = (unsigned)(now * 20.0);
+        snprintf(sub, sizeof(sub), "FIND: %s%s (%d / %d)", g_pl_filter, (tick % 20 < 10) ? "_" : " ", g_pl_matched_n, g_pl.n);
+    } else {
+        if (g_pl.n == 0) snprintf(sub, sizeof(sub), "EMPTY");
+        else snprintf(sub, sizeof(sub), "%d TRACK%s  %s%s", g_pl.n, g_pl.n == 1 ? "" : "S", unknown ? "~" : "", len);
+    }
 
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
     gui_heading(ox + 24, oy + 140, 520, "PLAYLIST", sub);
@@ -5662,13 +5698,13 @@ static void gui_playlist(int cur_sec) {
     gui_icon(&ICON_CLOSE, R_PL_CLOSE.x + 7 + push, R_PL_CLOSE.y + 3 + push, C_ICE, 2);
 
     gui_screen(ox + 22, oy + 156, 676, 148);
-    if (g_pl.n == 0) {
-        const char *hint = "DROP FILES OR FOLDERS HERE, OR PRESS ADD";
+    if (g_pl_matched_n == 0) {
+        const char *hint = g_pl_filter[0] ? "NO MATCHING TRACKS FOUND [ESC] CLEAR" : "DROP FILES OR FOLDERS HERE, OR PRESS ADD";
         gui_text(R_PL_LIST.x + (R_PL_LIST.w - TEXT_W(hint, 1)) / 2, R_PL_LIST.y + 64, hint, C_MUTED, 1);
         return;
     }
-    for (int r = 0; r < PL_ROWS && g_pl.scroll + r < g_pl.n; r++) {
-        int i = g_pl.scroll + r, y = R_PL_LIST.y + r * PL_ROW_H;
+    for (int r = 0; r < PL_ROWS && g_pl.scroll + r < g_pl_matched_n; r++) {
+        int i = g_pl_matches[g_pl.scroll + r], y = R_PL_LIST.y + r * PL_ROW_H;
         const PlItem *it = &g_pl.it[i];
         GuiRect row = { R_PL_LIST.x, y, R_PL_LIST.w, PL_ROW_H };
         int here = gui_hover(&row), cur = (i == g_pl.cur);
@@ -5706,12 +5742,12 @@ static void gui_playlist(int cur_sec) {
         g_clip = FULL_CLIP;
     }
     /* Scroll bar, only when there is more than fits */
-    if (g_pl.n > PL_ROWS) {
+    if (g_pl_matched_n > PL_ROWS) {
         const GuiRect *b = &R_PL_BAR;
         gui_rect(b->x + 4, b->y, 4, b->h, C_SEG_OFF);
-        int th = b->h * PL_ROWS / g_pl.n;
+        int th = b->h * PL_ROWS / g_pl_matched_n;
         if (th < 10) th = 10;
-        int ty = b->y + (b->h - th) * g_pl.scroll / (g_pl.n - PL_ROWS);
+        int ty = b->y + (b->h - th) * g_pl.scroll / (g_pl_matched_n - PL_ROWS);
         gui_rect(b->x + 2, ty & ~1, 8, th, gui_hover(b) ? C_ICE : C_CYAN);
     }
 }
@@ -6397,7 +6433,7 @@ static int handle_mouse_click(int button, int mx, int my) {
     }
     if (button == 3 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
         int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-        if (row < g_pl.n) g_gui_action = -row - 1;
+        if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
         return 1;
     }
     if (button != 1) return 1;
@@ -6427,11 +6463,14 @@ static int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, 51); return 1; }
         if (in_rect(&R_PL_LIST, mx, my)) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-            if (row < g_pl.n) g_gui_action = (mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -row - 1 : 2000 + row;
+            if (row < g_pl_matched_n) {
+                int real_idx = g_pl_matches[row];
+                g_gui_action = (mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -real_idx - 1 : 2000 + real_idx;
+            }
             return 1;
         }
-        if (in_rect(&R_PL_BAR, mx, my) && g_pl.n > PL_ROWS) {
-            g_pl.scroll = (my - R_PL_BAR.y) * (g_pl.n - PL_ROWS) / (R_PL_BAR.h - 1);
+        if (in_rect(&R_PL_BAR, mx, my) && g_pl_matched_n > PL_ROWS) {
+            g_pl.scroll = (my - R_PL_BAR.y) * (g_pl_matched_n - PL_ROWS) / (R_PL_BAR.h - 1);
             return 1;
         }
     }
@@ -7070,6 +7109,52 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         uint32_t key = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
         int bar = g_bar_mode;
 
+        if (g_pl_filtering && !bar) {
+            if (key == 0xFF1B) { /* Esc */
+                g_pl_filtering = 0;
+                g_pl_filter[0] = '\0';
+                pl_update_filter();
+                return;
+            }
+            if (key == 0xFF08) { /* Backspace */
+                size_t flen = strlen(g_pl_filter);
+                if (flen > 0) {
+                    g_pl_filter[flen - 1] = '\0';
+                    pl_update_filter();
+                }
+                return;
+            }
+            if (key == 0xFF0D) { /* Enter */
+                if (g_pl_matched_n > 0) {
+                    int real_idx = g_pl_matches[0];
+                    pl_set_cur(real_idx);
+                    if (engine_jump(real_idx, 0)) g_eng.paused = 0;
+                }
+                g_pl_filtering = 0;
+                return;
+            }
+            if (key == 0xFF52) { /* Up */
+                if (g_pl.scroll > 0) g_pl.scroll--;
+                return;
+            }
+            if (key == 0xFF54) { /* Down */
+                int top = g_pl_matched_n - PL_ROWS;
+                if (g_pl.scroll < top) g_pl.scroll++;
+                return;
+            }
+            if (key >= 32 && key <= 126) {
+                size_t flen = strlen(g_pl_filter);
+                if (flen + 1 < sizeof(g_pl_filter)) {
+                    g_pl_filter[flen] = (char)key;
+                    g_pl_filter[flen + 1] = '\0';
+                    g_pl.scroll = 0;
+                    pl_update_filter();
+                }
+                return;
+            }
+            return;
+        }
+
         if (g_eq_open && !bar) {
             if (key == 0xFF1B) { /* Esc */
                 g_eq_open = 0;
@@ -7107,6 +7192,14 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         switch (key) {
         case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
         case 'o':        gui_press(bar ? &RB_OPEN : &R_OPEN, 6); break;
+        case '/':
+            if (!bar) {
+                if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = 0; }
+                g_pl_filtering = 1;
+                g_pl_filter[0] = '\0';
+                pl_update_filter();
+            }
+            break;
         case 'e':
             if (!bar) {
                 g_eq_open = !g_eq_open;
@@ -7130,7 +7223,7 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 0xFFFF:     /* Delete: the list row under the pointer */
             if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
                 int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-                if (row < g_pl.n) g_gui_action = -row - 1;
+                if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
             }
             break;
         case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
@@ -7138,8 +7231,15 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 0x1008FF17: g_gui_action = 41; break;
         case 0xFF1B:     /* Esc closes a panel, else quits */
             if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
-            else if (g_pl_open && !bar) gui_press(&R_PL_CLOSE, 50);
-            else if (g_eq_open && !bar) g_eq_open = 0;
+            else if (g_pl_open && !bar) {
+                if (g_pl_filtering || g_pl_filter[0]) {
+                    g_pl_filtering = 0;
+                    g_pl_filter[0] = '\0';
+                    pl_update_filter();
+                } else {
+                    gui_press(&R_PL_CLOSE, 50);
+                }
+            } else if (g_eq_open && !bar) g_eq_open = 0;
             else g_gui_action = 5;
             break;
         case 'q':        g_gui_action = 5; break;
@@ -8478,6 +8578,7 @@ int main(int argc, char *argv[]) {
     g_eng.hdr = trk->first_hdr;
     audio_init(&g_eng.ao, trk->sample_rate, trk->channels);
     gui_init(&gui);
+    pl_update_filter();
     mpris_init();
 
     if (resumed) {
