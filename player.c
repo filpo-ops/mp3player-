@@ -3783,6 +3783,15 @@ static const GuiRect R_EQ_PRESET[4] = {
 };
 static const GuiRect R_EQ_CLOSE  = PANEL_RECT(676, 136, 24, 16);
 
+/* File browser panel, drawn over the visualizers */
+static const GuiRect R_FB_PANEL = PANEL_RECT(12, 132, 696, 178);
+static const GuiRect R_FB_LIST  = PANEL_RECT(26, 160, 652, 10 * 14);
+static const GuiRect R_FB_BAR   = PANEL_RECT(682, 160, 12, 10 * 14);
+static const GuiRect R_FB_UP    = PANEL_RECT(440, 136, 42, 16);
+static const GuiRect R_FB_HOME  = PANEL_RECT(488, 136, 46, 16);
+static const GuiRect R_FB_ALL   = PANEL_RECT(540, 136, 76, 16);
+static const GuiRect R_FB_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
 /* Converter panel, drawn over the visualizers. Formats are listed lossy first. */
 static const int FMT_ORDER[FMT_COUNT] = { FMT_MP3, FMT_FLAC, FMT_WAV, FMT_AIFF };
 static const GuiRect R_CV_CLOSE  = PANEL_RECT(676, 136, 24, 16);
@@ -5752,6 +5761,248 @@ static void gui_playlist(int cur_sec) {
     }
 }
 
+/* Built-in File Browser State and Methods */
+typedef struct {
+    char name[128];
+    char path[1024];
+    uint8_t is_dir;
+    uint8_t format;
+    long size;
+} FBEntry;
+
+static struct {
+    int open;
+    int purpose; /* 0 = OPEN & PLAY, 1 = ADD TO PLAYLIST */
+    char dir[1024];
+    FBEntry *entries;
+    int n, cap;
+    int scroll;
+    int sel;
+} g_fbrowse = { .dir = "" };
+
+static void fb_clamp_scroll(void) {
+    int top = g_fbrowse.n - PL_ROWS;
+    if (g_fbrowse.scroll > top) g_fbrowse.scroll = top;
+    if (g_fbrowse.scroll < 0) g_fbrowse.scroll = 0;
+}
+
+static void fbrowse_free(void) {
+    free(g_fbrowse.entries);
+    g_fbrowse.entries = NULL;
+    g_fbrowse.n = g_fbrowse.cap = 0;
+    g_fbrowse.scroll = g_fbrowse.sel = 0;
+}
+
+static void fbrowse_add(const char *name, const char *path, int is_dir, int fmt, long size) {
+    if (g_fbrowse.n == g_fbrowse.cap) {
+        int cap = g_fbrowse.cap ? g_fbrowse.cap * 2 : 128;
+        FBEntry *grown = (FBEntry *)realloc(g_fbrowse.entries, sizeof(FBEntry) * (size_t)cap);
+        if (!grown) return;
+        g_fbrowse.entries = grown;
+        g_fbrowse.cap = cap;
+    }
+    FBEntry *e = &g_fbrowse.entries[g_fbrowse.n++];
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    snprintf(e->path, sizeof(e->path), "%s", path);
+    e->is_dir = (uint8_t)is_dir;
+    e->format = (uint8_t)fmt;
+    e->size = size;
+}
+
+static int fb_entry_cmp(const void *a, const void *b) {
+    const FBEntry *ea = (const FBEntry *)a, *eb = (const FBEntry *)b;
+    if (!strcmp(ea->name, "..")) return -1;
+    if (!strcmp(eb->name, "..")) return 1;
+    if (ea->is_dir != eb->is_dir) return ea->is_dir ? -1 : 1;
+    return name_cmp(ea->name, eb->name);
+}
+
+static void fbrowse_scan(const char *dir) {
+    fbrowse_free();
+    char resolved[1024];
+    if (realpath(dir, resolved)) snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", resolved);
+    else snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", dir);
+
+    DIR *d = opendir(g_fbrowse.dir);
+    if (!d) return;
+
+    if (strcmp(g_fbrowse.dir, "/") != 0) {
+        char parent[1024];
+        snprintf(parent, sizeof(parent), "%s/..", g_fbrowse.dir);
+        fbrowse_add("..", parent, 1, 0, 0);
+    }
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (de->d_name[0] == '.') continue;
+
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", g_fbrowse.dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            fbrowse_add(de->d_name, full, 1, 0, 0);
+        } else if (S_ISREG(st.st_mode)) {
+            int fmt = format_from_path(de->d_name);
+            if (fmt >= 0) fbrowse_add(de->d_name, full, 0, fmt, st.st_size);
+        }
+    }
+    closedir(d);
+
+    if (g_fbrowse.n > 1) {
+        qsort(g_fbrowse.entries, (size_t)g_fbrowse.n, sizeof(FBEntry), fb_entry_cmp);
+    }
+}
+
+static void fbrowse_go_parent(void) {
+    char parent[1024];
+    snprintf(parent, sizeof(parent), "%s/..", g_fbrowse.dir);
+    fbrowse_scan(parent);
+    g_fbrowse.scroll = 0;
+    g_fbrowse.sel = 0;
+}
+
+static void fbrowse_go_home(void) {
+    const char *home = getenv("HOME");
+    fbrowse_scan(home ? home : ".");
+    g_fbrowse.scroll = 0;
+    g_fbrowse.sel = 0;
+}
+
+static void fbrowse_activate(int idx) {
+    if (idx < 0 || idx >= g_fbrowse.n) return;
+    FBEntry *e = &g_fbrowse.entries[idx];
+    if (e->is_dir) {
+        fbrowse_scan(e->path);
+        g_fbrowse.scroll = 0;
+        g_fbrowse.sel = 0;
+    } else {
+        if (g_fbrowse.purpose == 0) {
+            char chosen[1024];
+            snprintf(chosen, sizeof(chosen), "%s", e->path);
+            g_fbrowse.open = 0;
+            pl_set_folder(chosen);
+            if (g_pl.cur >= 0 && engine_jump(g_pl.cur, 0)) g_eng.paused = 0;
+        } else if (g_fbrowse.purpose == 1) {
+            pl_append(e->path);
+            pl_update_filter();
+            char note[64];
+            snprintf(note, sizeof(note), "ADDED 1 TRACK");
+            osd_show(note);
+        }
+    }
+}
+
+static void fbrowse_all(void) {
+    int added = 0;
+    int first_added = -1;
+    for (int i = 0; i < g_fbrowse.n; i++) {
+        if (!g_fbrowse.entries[i].is_dir) {
+            if (first_added < 0) first_added = g_pl.n;
+            if (pl_append(g_fbrowse.entries[i].path)) added++;
+        }
+    }
+    pl_update_filter();
+    if (added > 0) {
+        char note[64];
+        snprintf(note, sizeof(note), "%d ADDED", added);
+        osd_show(note);
+        if (g_fbrowse.purpose == 0 && first_added >= 0) {
+            g_fbrowse.open = 0;
+            pl_set_cur(first_added);
+            if (engine_jump(first_added, 1)) g_eng.paused = 0;
+        }
+    }
+}
+
+static void fbrowse_init(void) {
+    if (g_fbrowse.dir[0]) return;
+    const char *home = getenv("HOME");
+    snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", home ? home : ".");
+}
+
+static void gui_file_browser(void) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    fb_clamp_scroll();
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+
+    char heading[128];
+    snprintf(heading, sizeof(heading), "%s", g_fbrowse.dir);
+    if (strlen(heading) > 42) {
+        snprintf(heading, sizeof(heading), "...%s", g_fbrowse.dir + strlen(g_fbrowse.dir) - 39);
+    }
+    gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
+
+    int push = gui_button(&R_FB_UP, &BTN_DARK);
+    gui_text(R_FB_UP.x + 8 + push, R_FB_UP.y + 4 + push, "UP", C_CYAN, 1);
+
+    push = gui_button(&R_FB_HOME, &BTN_DARK);
+    gui_text(R_FB_HOME.x + 6 + push, R_FB_HOME.y + 4 + push, "HOME", C_ICE, 1);
+
+    const char *all_label = (g_fbrowse.purpose == 1) ? "ADD ALL" : "PLAY ALL";
+    push = gui_button(&R_FB_ALL, &BTN_DARK);
+    gui_text(R_FB_ALL.x + (R_FB_ALL.w - TEXT_W(all_label, 1)) / 2 + push, R_FB_ALL.y + 4 + push, all_label, C_YELLOW, 1);
+
+    push = gui_button(&R_FB_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_FB_CLOSE.x + 7 + push, R_FB_CLOSE.y + 3 + push, C_ICE, 2);
+
+    gui_screen(ox + 22, oy + 156, 676, 148);
+
+    if (g_fbrowse.n == 0) {
+        const char *empty_msg = "NO AUDIO FILES FOUND IN THIS DIRECTORY";
+        gui_text(R_FB_LIST.x + (R_FB_LIST.w - TEXT_W(empty_msg, 1)) / 2, R_FB_LIST.y + 64, empty_msg, C_MUTED, 1);
+        return;
+    }
+
+    for (int r = 0; r < PL_ROWS && g_fbrowse.scroll + r < g_fbrowse.n; r++) {
+        int idx = g_fbrowse.scroll + r;
+        int y = R_FB_LIST.y + r * PL_ROW_H;
+        const FBEntry *e = &g_fbrowse.entries[idx];
+        GuiRect row = { R_FB_LIST.x, y, R_FB_LIST.w, PL_ROW_H };
+        int here = gui_hover(&row), sel = (idx == g_fbrowse.sel);
+
+        if (sel) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
+        else if (here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
+
+        if (sel) {
+            gui_rect(row.x + 4, y + 3, 4, 8, C_YELLOW);
+            gui_rect(row.x + 8, y + 5, 2, 4, C_YELLOW);
+        }
+
+        int chip_x = row.x + 16;
+        if (e->is_dir) {
+            gui_chip(chip_x, y + 1, "DIR", C_CYAN, 0);
+        } else {
+            gui_chip(chip_x, y + 1, FMT_NAME[e->format], e->format == FMT_FLAC ? C_LIME : e->format == FMT_MP3 ? C_PINK : C_ICE, 0);
+        }
+
+        char sz_str[24] = "";
+        int right = row.x + row.w - 4;
+        if (!e->is_dir && e->size > 0) {
+            fmt_size(sz_str, sizeof(sz_str), (double)e->size);
+            gui_small(right - SMALL_W(sz_str), y + 4, sz_str, C_DIM);
+            right -= SMALL_W(sz_str) + 8;
+        }
+
+        int name_x = chip_x + 44;
+        g_clip = (GuiRect){ name_x, y, right - name_x, PL_ROW_H };
+        uint32_t name_col = e->is_dir ? (sel ? C_YELLOW : here ? C_WHITE : C_CYAN) : (sel ? C_YELLOW : here ? C_WHITE : C_ICE);
+        gui_text(name_x, y + 3, e->name, name_col, 1);
+        g_clip = FULL_CLIP;
+    }
+
+    if (g_fbrowse.n > PL_ROWS) {
+        const GuiRect *b = &R_FB_BAR;
+        gui_rect(b->x + 4, b->y, 4, b->h, C_SEG_OFF);
+        int th = b->h * PL_ROWS / g_fbrowse.n;
+        if (th < 10) th = 10;
+        int ty = b->y + (b->h - th) * g_fbrowse.scroll / (g_fbrowse.n - PL_ROWS);
+        gui_rect(b->x + 2, ty & ~1, 8, th, gui_hover(b) ? C_ICE : C_CYAN);
+    }
+}
+
 static void gui_equalizer(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
@@ -6172,6 +6423,8 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
         gui_converter(trk, tick);
     } else if (g_pl_open) {
         gui_playlist(cur_sec);
+    } else if (g_fbrowse.open) {
+        gui_file_browser();
     } else if (g_eq_open) {
         gui_equalizer();
     } else {
@@ -6250,7 +6503,7 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
     gui_control(&R_PREV, &BTN_DARK, &ICON_PREV, "PREV", C_ICE, "P");
     gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
     gui_control(&R_NEXT, &BTN_DARK, &ICON_NEXT, "NEXT", C_ICE, "N");
-    gui_control(&R_OPEN, &BTN_DARK, &ICON_EJECT, picking ? "..." : "OPEN", C_CYAN, "O");
+    gui_control(&R_OPEN, g_fbrowse.open ? &BTN_LIT : &BTN_DARK, &ICON_EJECT, "OPEN", C_CYAN, "O");
     gui_control(&R_LIST, g_pl_open ? &BTN_LIT : &BTN_DARK, &ICON_LIST, "LIST", C_YELLOW, "L");
     gui_control(&R_EQ, g_eq_open ? &BTN_LIT : &BTN_DARK, &ICON_EQ, "EQ", C_CYAN, "E");
     gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
@@ -6424,6 +6677,11 @@ static int handle_mouse_click(int button, int mx, int my) {
             pl_clamp_scroll();
             return 1;
         }
+        if (!g_bar_mode && g_fbrowse.open && in_rect(&R_FB_PANEL, mx, my)) {
+            g_fbrowse.scroll += (button == 4) ? -3 : 3;
+            fb_clamp_scroll();
+            return 1;
+        }
         /* The wheel turns the volume over the volume controls, and seeks 5 s anywhere else */
         if (g_bar_mode ? in_rect(&RB_VOL, mx, my) : (in_rect(&R_VOL, mx, my) || in_rect(&R_MUTE, mx, my)))
             set_volume(g_volume + (button == 4 ? 5 : -5));
@@ -6459,7 +6717,13 @@ static int handle_mouse_click(int button, int mx, int my) {
     if (g_albumart.ok && in_rect(&R_ART, mx, my)) { g_gui_action = 53; return 1; }
     if (g_pl_open) {
         if (in_rect(&R_PL_CLOSE, mx, my)) { gui_press(&R_PL_CLOSE, 50); return 1; }
-        if (in_rect(&R_PL_ADD, mx, my))   { gui_press(&R_PL_ADD, 52); return 1; }
+        if (in_rect(&R_PL_ADD, mx, my))   {
+            g_fbrowse.open = 1;
+            g_fbrowse.purpose = 1;
+            g_pl_open = g_conv.open = g_eq_open = 0;
+            if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+            return 1;
+        }
         if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, 51); return 1; }
         if (in_rect(&R_PL_LIST, mx, my)) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
@@ -6471,6 +6735,23 @@ static int handle_mouse_click(int button, int mx, int my) {
         }
         if (in_rect(&R_PL_BAR, mx, my) && g_pl_matched_n > PL_ROWS) {
             g_pl.scroll = (my - R_PL_BAR.y) * (g_pl_matched_n - PL_ROWS) / (R_PL_BAR.h - 1);
+            return 1;
+        }
+    }
+    if (g_fbrowse.open) {
+        if (in_rect(&R_FB_CLOSE, mx, my)) { g_fbrowse.open = 0; return 1; }
+        if (in_rect(&R_FB_UP, mx, my))    { fbrowse_go_parent(); return 1; }
+        if (in_rect(&R_FB_HOME, mx, my))  { fbrowse_go_home(); return 1; }
+        if (in_rect(&R_FB_ALL, mx, my))   { fbrowse_all(); return 1; }
+        if (in_rect(&R_FB_LIST, mx, my)) {
+            int row = (my - R_FB_LIST.y) / PL_ROW_H + g_fbrowse.scroll;
+            if (row >= 0 && row < g_fbrowse.n) {
+                fbrowse_activate(row);
+                return 1;
+            }
+        }
+        if (in_rect(&R_FB_BAR, mx, my) && g_fbrowse.n > PL_ROWS) {
+            g_fbrowse.scroll = (my - R_FB_BAR.y) * (g_fbrowse.n - PL_ROWS) / (R_FB_BAR.h - 1);
             return 1;
         }
     }
@@ -6522,26 +6803,34 @@ static int handle_mouse_click(int button, int mx, int my) {
     }
     if (in_rect(&R_CONV, mx, my))  {
         gui_press(&R_CONV, 8);
-        if (g_conv.open) g_pl_open = g_eq_open = 0;
+        if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0;
         return 1;
     }
     if (in_rect(&R_LIST, mx, my))  {
         g_pl_open = !g_pl_open;
         if (g_pl_open) {
-            g_conv.open = g_eq_open = 0;
+            g_conv.open = g_eq_open = g_fbrowse.open = 0;
             pl_show_current();
         }
         return 1;
     }
     if (in_rect(&R_EQ, mx, my))    {
         g_eq_open = !g_eq_open;
-        if (g_eq_open) g_pl_open = g_conv.open = 0;
+        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
         return 1;
     }
     if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
     if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
     if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, 41); return 1; }
-    if (in_rect(&R_OPEN, mx, my))  { gui_press(&R_OPEN, 6); return 1; }
+    if (in_rect(&R_OPEN, mx, my))  {
+        g_fbrowse.open = !g_fbrowse.open;
+        g_fbrowse.purpose = 0;
+        if (g_fbrowse.open) {
+            g_pl_open = g_conv.open = g_eq_open = 0;
+            if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+        }
+        return 1;
+    }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
     if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
     return 0;
@@ -7155,6 +7444,49 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
             return;
         }
 
+        if (g_fbrowse.open && !bar) {
+            if (key == 0xFF1B) { /* Esc */
+                g_fbrowse.open = 0;
+                return;
+            }
+            if (key == 0xFF08) { /* Backspace */
+                fbrowse_go_parent();
+                return;
+            }
+            if (key == 0xFF52) { /* Up */
+                if (g_fbrowse.sel > 0) {
+                    g_fbrowse.sel--;
+                    if (g_fbrowse.sel < g_fbrowse.scroll) g_fbrowse.scroll = g_fbrowse.sel;
+                }
+                return;
+            }
+            if (key == 0xFF54) { /* Down */
+                if (g_fbrowse.sel + 1 < g_fbrowse.n) {
+                    g_fbrowse.sel++;
+                    if (g_fbrowse.sel >= g_fbrowse.scroll + PL_ROWS) g_fbrowse.scroll = g_fbrowse.sel - PL_ROWS + 1;
+                }
+                return;
+            }
+            if (key == 0xFF55) { /* PageUp */
+                g_fbrowse.scroll -= PL_ROWS;
+                if (g_fbrowse.scroll < 0) g_fbrowse.scroll = 0;
+                g_fbrowse.sel = g_fbrowse.scroll;
+                return;
+            }
+            if (key == 0xFF56) { /* PageDown */
+                int top = g_fbrowse.n - PL_ROWS;
+                if (top < 0) top = 0;
+                g_fbrowse.scroll += PL_ROWS;
+                if (g_fbrowse.scroll > top) g_fbrowse.scroll = top;
+                g_fbrowse.sel = g_fbrowse.scroll;
+                return;
+            }
+            if (key == 0xFF0D) { /* Enter */
+                fbrowse_activate(g_fbrowse.sel);
+                return;
+            }
+        }
+
         if (g_eq_open && !bar) {
             if (key == 0xFF1B) { /* Esc */
                 g_eq_open = 0;
@@ -7191,10 +7523,20 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
 
         switch (key) {
         case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
-        case 'o':        gui_press(bar ? &RB_OPEN : &R_OPEN, 6); break;
+        case 'o':
+            if (bar) gui_press(&RB_OPEN, 6);
+            else {
+                g_fbrowse.open = !g_fbrowse.open;
+                g_fbrowse.purpose = 0;
+                if (g_fbrowse.open) {
+                    g_pl_open = g_conv.open = g_eq_open = 0;
+                    if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+                }
+            }
+            break;
         case '/':
             if (!bar) {
-                if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = 0; }
+                if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = 0; }
                 g_pl_filtering = 1;
                 g_pl_filter[0] = '\0';
                 pl_update_filter();
@@ -7203,7 +7545,7 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 'e':
             if (!bar) {
                 g_eq_open = !g_eq_open;
-                if (g_eq_open) g_pl_open = g_conv.open = 0;
+                if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
             }
             break;
         case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
@@ -7211,8 +7553,8 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
         case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
         case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-        case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = 0; } break;
-        case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = 0; } break;
+        case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0; } break;
+        case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = 0; } break;
         case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
         case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
         case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
@@ -7239,7 +7581,8 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
                 } else {
                     gui_press(&R_PL_CLOSE, 50);
                 }
-            } else if (g_eq_open && !bar) g_eq_open = 0;
+            } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
+            else if (g_eq_open && !bar) g_eq_open = 0;
             else g_gui_action = 5;
             break;
         case 'q':        g_gui_action = 5; break;
@@ -8578,6 +8921,7 @@ int main(int argc, char *argv[]) {
     g_eng.hdr = trk->first_hdr;
     audio_init(&g_eng.ao, trk->sample_rate, trk->channels);
     gui_init(&gui);
+    fbrowse_init();
     pl_update_filter();
     mpris_init();
 
