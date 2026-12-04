@@ -3500,6 +3500,7 @@ static const GuiRect RB_OPEN    = { 618, 8, 28, 28 };
 static const GuiRect RB_RESTORE = { 650, 8, 28, 28 };
 static const GuiRect RB_CLOSE   = { 682, 8, 30, 28 };
 static int g_bar_mode;
+static int g_dnd_over;   /* something is being dragged over the window */
 
 /* Everything is drawn through gui_rect, clipped to g_clip */
 static const GuiRect FULL_CLIP = { 0, 0, GUI_W, GUI_H };
@@ -4247,6 +4248,24 @@ static int name_qsort(const void *a, const void *b) {
     return name_cmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* A file:// URL back to a path; 0 for anything else */
+static int url_to_path(const char *url, size_t url_len, char *out, size_t max) {
+    if (url_len < 8 || strncmp(url, "file://", 7)) return 0;
+    const char *p = url + 7, *end = url + url_len;
+    while (p < end && *p != '/') p++; /* the host part, normally empty */
+    size_t n = 0;
+    for (; p < end && n + 1 < max; p++) {
+        if (*p == '%' && end - p >= 3) {
+            char hex[3] = { p[1], p[2], 0 }, *stop;
+            long v = strtol(hex, &stop, 16);
+            if (*stop == '\0' && v > 0) { out[n++] = (char)v; p += 2; continue; }
+        }
+        out[n++] = *p;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
+
 /* Relative paths become absolute, so the list still means the same files later */
 static void pl_absolute(const char *path, char *out, size_t out_max) {
     char cwd[PATH_MAX];
@@ -4522,7 +4541,7 @@ static void gui_playlist(int cur_sec) {
 
     gui_screen(ox + 22, oy + 156, 676, 148);
     if (g_pl.n == 0) {
-        const char *hint = "PRESS ADD TO PICK SOME FILES";
+        const char *hint = "DROP FILES OR FOLDERS HERE, OR PRESS ADD";
         gui_text(R_PL_LIST.x + (R_PL_LIST.w - TEXT_W(hint, 1)) / 2, R_PL_LIST.y + 64, hint, C_MUTED, 1);
         return;
     }
@@ -4965,6 +4984,21 @@ static void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, c
         int t = (int)((tick / 4 + i * 5) % 12);
         gui_sparkle(ox + SPARKLES[i][0], oy + SPARKLES[i][1], 4, t < 6 ? C_WHITE : C_CYAN, t < 3 ? C_PINK : C_WHITE);
     }
+
+    /* A drag over the window: what letting go will do */
+    if (g_dnd_over) {
+        const char *text = g_pl_open ? "DROP TO ADD TO THE LIST" : "DROP TO PLAY";
+        int w = TEXT_W(text, 2) + 28, x = ox + (PANEL_W - w) / 2, y = oy + 190;
+        for (int i = 0; i < 2; i++) {
+            gui_rect(ox + 6 + i * 2, oy + 6 + i * 2, PANEL_W - 12 - i * 4, 2, C_YELLOW);
+            gui_rect(ox + 6 + i * 2, oy + PANEL_H - 8 - i * 2, PANEL_W - 12 - i * 4, 2, C_YELLOW);
+            gui_rect(ox + 6 + i * 2, oy + 6 + i * 2, 2, PANEL_H - 12 - i * 4, C_YELLOW);
+            gui_rect(ox + PANEL_W - 8 - i * 2, oy + 6 + i * 2, 2, PANEL_H - 12 - i * 4, C_YELLOW);
+        }
+        gui_rect(x, y, w, 36, C_OUTLINE);
+        gui_rect(x + 2, y + 2, w - 4, 32, C_YELLOW);
+        gui_text(x + 14, y + 11, text, C_OUTLINE, 2);
+    }
 }
 
 /* The minimized player, a single row: transport, title, seek bar, time, a small
@@ -5016,6 +5050,10 @@ static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_fr
     gui_control(&RB_OPEN, &BTN_DARK, &ICON_EJECT, NULL, C_CYAN, NULL);
     gui_control(&RB_RESTORE, &BTN_DARK, &ICON_RESTORE, NULL, C_ICE, NULL);
     gui_control(&RB_CLOSE, &BTN_RED, &ICON_CLOSE, NULL, C_WHITE, NULL);
+    if (g_dnd_over) {
+        gui_rect(2, 2, BAR_W - 4, 2, C_YELLOW);
+        gui_rect(2, BAR_H - 4, BAR_W - 4, 2, C_YELLOW);
+    }
 }
 
 /* ============================================================================
@@ -5054,6 +5092,11 @@ typedef struct {
     /* The keyboard's layout: keysyms per keycode */
     int min_keycode, max_keycode, syms_per_key;
     uint32_t *keymap;
+    /* Drag and drop (XDND) */
+    uint32_t xdnd_enter, xdnd_position, xdnd_status, xdnd_leave, xdnd_drop, xdnd_finished;
+    uint32_t xdnd_selection, xdnd_copy, xdnd_uri_list, xdnd_prop;
+    uint32_t dnd_source;
+    int dnd_fetch;      /* the dropped data has arrived and waits to be read */
 } GuiWindow;
 
 /* 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
@@ -5525,6 +5568,23 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->shape_opcode    = x11_query_extension(fd, "SHAPE");
     x11_shape_bar(win);
 
+    /* Files can be dragged onto either window */
+    uint32_t xdnd_aware = x11_intern_atom(fd, "XdndAware"), xdnd_version = 5;
+    win->xdnd_enter      = x11_intern_atom(fd, "XdndEnter");
+    win->xdnd_position   = x11_intern_atom(fd, "XdndPosition");
+    win->xdnd_status     = x11_intern_atom(fd, "XdndStatus");
+    win->xdnd_leave      = x11_intern_atom(fd, "XdndLeave");
+    win->xdnd_drop       = x11_intern_atom(fd, "XdndDrop");
+    win->xdnd_finished   = x11_intern_atom(fd, "XdndFinished");
+    win->xdnd_selection  = x11_intern_atom(fd, "XdndSelection");
+    win->xdnd_copy       = x11_intern_atom(fd, "XdndActionCopy");
+    win->xdnd_uri_list   = x11_intern_atom(fd, "text/uri-list");
+    win->xdnd_prop       = x11_intern_atom(fd, "MP3_PLAYER_DROP");
+    if (xdnd_aware) {
+        x11_set_property(win, win->wid, xdnd_aware, 4 /* ATOM */, 32, &xdnd_version, 1);
+        x11_set_property(win, win->bar_wid, xdnd_aware, 4 /* ATOM */, 32, &xdnd_version, 1);
+    }
+
     /* Monitor rectangles (RandR 1.5 GetMonitors), so the top bar goes to the top
      * of the monitor the player is on rather than the top of the whole desktop */
     uint8_t randr = x11_query_extension(fd, "RANDR");
@@ -5615,6 +5675,54 @@ static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
     return sym;
 }
 
+/* A 32-byte ClientMessage to another window */
+static void x11_send_client(GuiWindow *win, uint32_t dest, uint32_t type, const uint32_t data[5]) {
+    uint8_t pkt[44];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 25; /* SendEvent, no propagation, empty event mask */
+    *(uint16_t *)&pkt[2] = 11;
+    *(uint32_t *)&pkt[4] = dest;
+    uint8_t *ev = &pkt[12];
+    ev[0] = 33;
+    ev[1] = 32;
+    *(uint32_t *)&ev[4] = dest;
+    *(uint32_t *)&ev[8] = type;
+    memcpy(&ev[12], data, 20);
+    x11_send(win->x11_fd, pkt, sizeof(pkt));
+}
+
+/* The other half of a drop: tell the source it can let go of its data */
+static void x11_dnd_finish(GuiWindow *win, int accepted) {
+    if (!win->dnd_source) return;
+    uint32_t data[5] = { gui_active_wid(win), accepted ? 1u : 0u, accepted ? win->xdnd_copy : 0u, 0, 0 };
+    x11_send_client(win, win->dnd_source, win->xdnd_finished, data);
+    win->dnd_source = 0;
+}
+
+static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
+    uint32_t type = *(const uint32_t *)&ev[8];
+    const uint32_t *d = (const uint32_t *)&ev[12];
+    if (type && type == win->xdnd_enter) {
+        win->dnd_source = d[0];
+        g_dnd_over = 1;
+    } else if (type && type == win->xdnd_position) {
+        uint32_t reply[5] = { gui_active_wid(win), 1 /* accepted */, 0, 0, win->xdnd_copy };
+        win->dnd_source = d[0];
+        g_dnd_over = 1;
+        x11_send_client(win, d[0], win->xdnd_status, reply);
+    } else if (type && type == win->xdnd_leave) {
+        win->dnd_source = 0;
+        g_dnd_over = 0;
+    } else if (type && type == win->xdnd_drop) {
+        win->dnd_source = d[0];
+        g_dnd_over = 0;
+        uint32_t req[6] = { 24 | (6u << 16), gui_active_wid(win), win->xdnd_selection, win->xdnd_uri_list, win->xdnd_prop, d[2] }; /* ConvertSelection */
+        x11_send(win->x11_fd, req, sizeof(req));
+    } else if (win->atom_delete && d[0] == win->atom_delete) {
+        g_gui_action = 5;
+    }
+}
+
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     uint8_t code = ev[0] & 0x7F;
     if (win->shm_event && code == win->shm_event) { /* ShmCompletion */
@@ -5674,8 +5782,11 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         }
     } else if (code == 12) {      /* Expose */
         g_full_repaint = 1;
+    } else if (code == 31) {      /* SelectionNotify: the dropped data, as promised */
+        if (*(const uint32_t *)&ev[20] == win->xdnd_prop) win->dnd_fetch = 1;
+        else x11_dnd_finish(win, 0);
     } else if (code == 33) {
-        if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
+        x11_handle_client_message(win, ev);
     } else if (code == 34) {      /* MappingNotify: the keyboard layout changed */
         win->syms_per_key = -1;
     }
@@ -5784,6 +5895,42 @@ static void x11_shm_setup(GuiWindow *win) {
 static void x11_after_connect(GuiWindow *win) {
     x11_shm_setup(win);
     x11_load_keymap(win);
+}
+
+/* Fetch the data of a drop, once it has arrived: a malloc'd newline-separated list
+ * of the local paths, or NULL. Never called from inside event handling, as reading
+ * the long reply moves the event buffer. */
+static char *x11_dnd_fetch(GuiWindow *win) {
+    if (!win->dnd_fetch) return NULL;
+    win->dnd_fetch = 0;
+    uint32_t req[6] = { 20 | (1u << 8) | (6u << 16), gui_active_wid(win), win->xdnd_prop, 0 /* any type */, 0, 1u << 22 }; /* GetProperty, delete */
+    uint8_t rep[32], *body;
+    size_t len;
+    char *list = NULL;
+    if (x11_roundtrip_long(win, req, sizeof(req), rep, &body, &len)) {
+        size_t bytes = *(uint32_t *)&rep[16];
+        if (rep[1] == 8 && bytes <= len && (list = (char *)malloc(bytes + 1))) {
+            /* text/uri-list: one URL per line, CRLF, comments start with '#' */
+            size_t n = 0;
+            for (size_t i = 0; i < bytes; ) {
+                size_t e = i;
+                while (e < bytes && body[e] != '\r' && body[e] != '\n') e++;
+                char path[1024];
+                if (e > i && body[i] != '#' && url_to_path((const char *)body + i, e - i, path, sizeof(path)) && n + strlen(path) + 2 <= bytes + 1) {
+                    memcpy(list + n, path, strlen(path));
+                    n += strlen(path);
+                    list[n++] = '\n';
+                }
+                i = e;
+                while (i < bytes && (body[i] == '\r' || body[i] == '\n')) i++;
+            }
+            list[n] = '\0';
+            if (!n) { free(list); list = NULL; }
+        }
+        free(body);
+    }
+    x11_dnd_finish(win, list != NULL);
+    return list;
 }
 
 /* Minimize: swap the full player for a slim bar at the top of the screen, kept
@@ -6324,6 +6471,7 @@ int main(int argc, char *argv[]) {
         gui_poll(&gui);
         if (g_input_seen && last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
         g_input_seen = 0;
+        char *dropped = x11_dnd_fetch(&gui);
 
         /* The engine moved on to the track read ahead: the list follows */
         if (g_eng.swaps) {
@@ -6420,6 +6568,37 @@ int main(int argc, char *argv[]) {
             }
         }
         g_conv.picking = (picker.pid > 0 && picker.purpose == PICK_CONVERT);
+
+        /* A drop: onto the open list it adds; anywhere else it becomes the list and plays */
+        if (dropped) {
+            int found = 0;
+            for (char *p = dropped; *p; ) {
+                char *nl = strchr(p, '\n');
+                if (nl) *nl = '\0';
+                found += pl_add_path(p, 1, 1, 0);
+                if (nl) { *nl = '\n'; p = nl + 1; } else break;
+            }
+            if (!found) {
+                osd_show("NOTHING TO PLAY THERE");
+            } else {
+                int adding = g_pl_open, before = adding ? g_pl.n : 0;
+                if (!adding) pl_clear();
+                for (char *p = dropped; *p; ) {
+                    char *nl = strchr(p, '\n');
+                    if (nl) *nl = '\0';
+                    pl_add_path(p, 1, 0, 0);
+                    if (nl) p = nl + 1; else break;
+                }
+                char note[32];
+                snprintf(note, sizeof(note), "%d ADDED", found);
+                osd_show(note);
+                if (!adding || !trk->path[0]) {
+                    pl_set_cur(before);
+                    if (engine_jump(before, 1)) g_eng.paused = 0;
+                }
+            }
+            free(dropped);
+        }
 
         if (to_load) {
             char path[1024];
