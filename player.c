@@ -28,7 +28,9 @@
 #include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/ipc.h>
 #include <sys/mman.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -5042,6 +5044,13 @@ typedef struct {
     struct termios orig_term;
     int orig_stdin_flags;
     int stdin_eof;
+    uint32_t res_base;
+    /* Frames through shared memory (MIT-SHM) when the server offers it */
+    uint8_t shm_opcode, shm_event;
+    int shm_on, shm_busy;
+    uint32_t shm_seg;
+    uint32_t *shm_mem;
+    double shm_sent;
     /* The keyboard's layout: keysyms per keycode */
     int min_keycode, max_keycode, syms_per_key;
     uint32_t *keymap;
@@ -5054,6 +5063,7 @@ typedef struct {
  * 1000..1999=Seek (per mille), >=2000=Play list item (n - 2000),
  * <0=Remove list item (-n - 1) */
 static int g_gui_action = 0;
+static int g_full_repaint = 1;   /* the next frame sends every pixel */
 static int g_input_seen;         /* the user did something: draw the next frame soon */
 
 /* Show a button pushed in for a few frames */
@@ -5414,6 +5424,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     uint32_t root_win    = *(uint32_t *)&setup[screen_off + 0];
     uint32_t black_pixel = *(uint32_t *)&setup[screen_off + 12];
     uint32_t root_visual = *(uint32_t *)&setup[screen_off + 32];
+    win->res_base        = res_base;
     win->min_keycode     = setup[26];
     win->max_keycode     = setup[27];
     win->depth           = setup[screen_off + 38];
@@ -5606,6 +5617,10 @@ static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
 
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     uint8_t code = ev[0] & 0x7F;
+    if (win->shm_event && code == win->shm_event) { /* ShmCompletion */
+        win->shm_busy = 0;
+        return;
+    }
     g_input_seen = 1;
     if (code == 0) {              /* Error */
         fprintf(stderr, "X11 error %d on request %d.%d\n", ev[1], ev[10], *(const uint16_t *)&ev[8]);
@@ -5657,6 +5672,8 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         case 'q':        g_gui_action = 5; break;
         default: break;
         }
+    } else if (code == 12) {      /* Expose */
+        g_full_repaint = 1;
     } else if (code == 33) {
         if (win->atom_delete && *(const uint32_t *)&ev[12] == win->atom_delete) g_gui_action = 5;
     } else if (code == 34) {      /* MappingNotify: the keyboard layout changed */
@@ -5738,7 +5755,34 @@ static void x11_load_keymap(GuiWindow *win) {
     }
 }
 
+/* MIT-SHM: frames go through memory shared with the server instead of through the
+ * socket. Anything going wrong (a remote server, say) just leaves it off. */
+static void x11_shm_setup(GuiWindow *win) {
+    uint8_t rep[32];
+    if (!x11_named_request(win->x11_fd, 98, "MIT-SHM", rep) || !rep[8]) return;
+    int id = shmget(IPC_PRIVATE, sizeof(g_fb), IPC_CREAT | 0600);
+    if (id < 0) return;
+    void *mem = shmat(id, NULL, 0);
+    if (mem == (void *)-1) { shmctl(id, IPC_RMID, NULL); return; }
+    win->shm_opcode = rep[9];
+    win->shm_event = rep[10];
+    win->shm_seg = win->res_base | 5;
+    uint32_t attach[4] = { (uint32_t)win->shm_opcode | (1u << 8) | (4u << 16), win->shm_seg, (uint32_t)id, 1 /* read only */ };
+    uint32_t sync[1] = { 43 | (1u << 16) }; /* GetInputFocus: its reply follows any error from the attach */
+    int ok = x11_send(win->x11_fd, attach, sizeof(attach)) && x11_roundtrip(win, sync, sizeof(sync), rep);
+    if (!ok) x11_roundtrip(win, sync, 0, rep); /* the error came first: the reply is still on its way */
+    shmctl(id, IPC_RMID, NULL); /* goes away by itself once both sides detach, even after a crash */
+    if (ok) {
+        win->shm_mem = (uint32_t *)mem;
+        win->shm_on = 1;
+    } else {
+        shmdt(mem);
+        win->shm_event = 0;
+    }
+}
+
 static void x11_after_connect(GuiWindow *win) {
+    x11_shm_setup(win);
     x11_load_keymap(win);
 }
 
@@ -5787,6 +5831,49 @@ static void gui_set_bar(GuiWindow *win, int on) {
         x11_send(fd, map, sizeof(map));
     }
     g_bar_mode = on;
+    g_full_repaint = 1;
+}
+
+/* The rectangles of the window that changed since the last frame: a 64 x 16 grid,
+ * with neighbouring cells in a row joined. Only those go to the server, so a still
+ * window costs nothing and the compositor redraws no more than it must. */
+#define PRESENT_CELL_W 64
+#define PRESENT_CELL_H 16
+static uint32_t g_shown[GUI_W * GUI_H];
+
+static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int last) {
+    for (int r = 0; r < h; r++) {
+        memcpy(&g_shown[(y + r) * GUI_W + x], &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+        if (win->shm_on) memcpy(&win->shm_mem[(y + r) * GUI_W + x], &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+    }
+    if (win->shm_on) {
+        uint32_t req[10];
+        req[0] = (uint32_t)win->shm_opcode | (3u << 8) | (10u << 16); /* ShmPutImage */
+        req[1] = gui_active_wid(win);
+        req[2] = win->gcid;
+        req[3] = (uint32_t)GUI_W | ((uint32_t)GUI_H << 16);
+        req[4] = (uint32_t)x | ((uint32_t)y << 16);
+        req[5] = (uint32_t)w | ((uint32_t)h << 16);
+        req[6] = (uint32_t)x | ((uint32_t)y << 16);
+        req[7] = (uint32_t)win->depth | (2u << 8) | ((last ? 1u : 0u) << 16); /* ZPixmap; send a completion event */
+        req[8] = win->shm_seg;
+        req[9] = 0;
+        if (!x11_send(win->x11_fd, req, sizeof(req))) g_gui_action = 5; /* lost the X server */
+        return;
+    }
+    uint8_t hdr[24];
+    hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
+    *(uint16_t *)&hdr[2]  = (uint16_t)(6 + w * h);
+    *(uint32_t *)&hdr[4]  = gui_active_wid(win);
+    *(uint32_t *)&hdr[8]  = win->gcid;
+    *(uint16_t *)&hdr[12] = (uint16_t)w;
+    *(uint16_t *)&hdr[14] = (uint16_t)h;
+    *(int16_t  *)&hdr[16] = (int16_t)x;
+    *(int16_t  *)&hdr[18] = (int16_t)y;
+    hdr[20] = 0; hdr[21] = win->depth; hdr[22] = 0; hdr[23] = 0;
+    int ok = x11_send(win->x11_fd, hdr, 24);
+    for (int r = 0; ok && r < h; r++) ok = x11_send(win->x11_fd, &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+    if (!ok) g_gui_action = 5; /* lost the X server */
 }
 
 static void gui_present(GuiWindow *win) {
@@ -5796,26 +5883,45 @@ static void gui_present(GuiWindow *win) {
             uint32_t map[2] = { 8 | (2 << 16), win->wid };
             x11_send(win->x11_fd, map, sizeof(map));
             win->mapped = 1;
+            g_full_repaint = 1;
         }
-        uint8_t hdr[24];
-        int rows = g_bar_mode ? BAR_H : GUI_H; /* strips wider than the bar are clipped by the server */
-        for (int y = 0; y < rows; y += 50) {
-            int strip_h = (rows - y < 50) ? rows - y : 50;
-            uint16_t words = (uint16_t)(6 + (GUI_W * strip_h));
-            hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
-            *(uint16_t *)&hdr[2]  = words;
-            *(uint32_t *)&hdr[4]  = gui_active_wid(win);
-            *(uint32_t *)&hdr[8]  = win->gcid;
-            *(uint16_t *)&hdr[12] = GUI_W;
-            *(uint16_t *)&hdr[14] = strip_h;
-            *(int16_t  *)&hdr[16] = 0;
-            *(int16_t  *)&hdr[18] = (int16_t)y;
-            hdr[20] = 0; hdr[21] = win->depth; hdr[22] = 0; hdr[23] = 0;
-            if (!x11_send(win->x11_fd, hdr, 24) ||
-                !x11_send(win->x11_fd, &g_fb[y * GUI_W], GUI_W * strip_h * 4)) {
-                g_gui_action = 5; /* lost the X server */
-                return;
+        /* The server still reading the last frame (it is slow, or hidden): skip this one.
+         * Never wait on it for long, in case the completion event got lost. */
+        if (win->shm_on && win->shm_busy && now_seconds() - win->shm_sent < 0.5) return;
+        win->shm_busy = 0;
+
+        int rows = g_bar_mode ? BAR_H : GUI_H, cols = g_bar_mode ? BAR_W : GUI_W;
+        static struct { int16_t x, y, w, h; } rects[(GUI_W / PRESENT_CELL_W + 1) * (GUI_H / PRESENT_CELL_H + 1)];
+        int n_rects = 0;
+        for (int cy = 0; cy < rows; cy += PRESENT_CELL_H) {
+            int ch = (rows - cy < PRESENT_CELL_H) ? rows - cy : PRESENT_CELL_H, run_x = -1;
+            for (int cx = 0; ; cx += PRESENT_CELL_W) {
+                int dirty = 0;
+                if (cx < cols) {
+                    int cw = (cols - cx < PRESENT_CELL_W) ? cols - cx : PRESENT_CELL_W;
+                    dirty = g_full_repaint;
+                    for (int r = 0; !dirty && r < ch; r++)
+                        dirty = memcmp(&g_fb[(cy + r) * GUI_W + cx], &g_shown[(cy + r) * GUI_W + cx], (size_t)cw * 4) != 0;
+                }
+                if (dirty && run_x < 0) run_x = cx;
+                if (!dirty && run_x >= 0) {
+                    int end = (cx < cols) ? cx : cols;
+                    rects[n_rects].x = (int16_t)run_x;
+                    rects[n_rects].y = (int16_t)cy;
+                    rects[n_rects].w = (int16_t)(end - run_x);
+                    rects[n_rects].h = (int16_t)ch;
+                    n_rects++;
+                    run_x = -1;
+                }
+                if (cx >= cols) break;
             }
+        }
+        g_full_repaint = 0;
+        for (int i = 0; i < n_rects; i++)
+            gui_present_rect(win, rects[i].x, rects[i].y, rects[i].w, rects[i].h, i == n_rects - 1);
+        if (n_rects && win->shm_on) {
+            win->shm_busy = 1;
+            win->shm_sent = now_seconds();
         }
     } else if (win->mode == 3) {
         printf("\033[H");
@@ -5879,6 +5985,7 @@ static void gui_close(GuiWindow *win) {
         fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
         tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
     }
+    if (win->shm_mem) shmdt(win->shm_mem);
     free(win->keymap);
 }
 
