@@ -1,0 +1,92 @@
+# MP3 Player
+
+A music player and audio converter for Linux written from scratch in plain C. It
+has no third-party libraries: it uses only libc, libm and pthreads. The MP3
+decoder, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG decoders, the
+X11 client and the D-Bus client are all part of `player.c`.
+
+The window is a frameless pixel-art player drawn by the program itself, with a
+32-band spectrum, an oscilloscope, a seven-segment clock and procedurally drawn art.
+
+## Features
+
+- **Playback:** MP3 (MPEG-1 Layer III), FLAC, WAV and AIFF, with gapless joins
+  between tracks (LAME / Lavc encoder delay and padding are trimmed).
+- **Playlist:** open a file and its folder becomes the list, or pass several files
+  and folders. The list has shuffle, repeat (off / all / one) and search, and it
+  is saved between runs, along with the playing position.
+- **Converter:** convert the playing track or a batch of files to MP3, FLAC,
+  WAV or AIFF. The output is saved next to the source and the original is never
+  changed.
+- **Sound:** volume on a cubic curve, ReplayGain, a 5-band equalizer with presets,
+  TPDF dither for high-resolution sources and a short fade-in after seeks.
+- **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
+  `folder.png` beside the track, redrawn as pixel art in the theme's palette.
+- **Desktop integration:** media keys and the desktop media widget through MPRIS,
+  drag and drop from the file manager (XDND), and a mini always-on-top bar mode.
+- **Fallbacks:** without an X server the player runs in the terminal; without a
+  sound server it keeps time with the clock.
+
+## Building
+
+You need a C compiler and the Linux headers; there are no other dependencies.
+
+```sh
+make
+# or by hand:
+gcc player.c -o mp3_player -lm -O2 -pthread
+```
+
+## Running
+
+```sh
+./mp3_player                          # the last track, paused where it stopped
+./mp3_player song.flac                # that file, with its folder as the playlist
+./mp3_player a.mp3 b.flac some/folder # a playlist of exactly these
+./mp3_player --convert in.flac out.mp3 [kbps]   # output format from the extension
+./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
+```
+
+At run time the player needs:
+
+- an X server (Xorg, or XWayland under a Wayland desktop) for the window;
+  otherwise it falls back to a terminal view;
+- `pw-cat`, `pacat` or `aplay` for sound (OSS `/dev/dsp` also works);
+- optionally `kdialog` or `zenity`, for the converter's file chooser and the
+  OPEN button of the mini bar;
+- optionally a D-Bus session bus, for media keys and the desktop media widget.
+
+The volume, modes, equalizer, last track and playlist are saved in
+`$XDG_CONFIG_HOME/mp3_player/` (normally `~/.config/mp3_player/`).
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Space | Play / pause |
+| Left / Right | Seek 5 s back / forward |
+| P / N | Previous / next track (P first goes back to the start of the track) |
+| Up / Down, + / - | Volume |
+| R / S | Repeat mode / shuffle |
+| O | Open the file browser |
+| L | Playlist (Page Up / Down scroll, Delete removes the row under the pointer) |
+| / | Search the playlist (Enter plays the first match, Esc clears) |
+| E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
+| C | Converter |
+| A | Big cover view |
+| M | Switch between the player and the mini bar |
+| Esc | Close the open panel, or quit |
+| Q | Quit |
+
+With the mouse you can click a playlist row to play it. Right-click a row, or
+click its X, to remove it. The wheel scrolls lists, changes the volume over the
+volume control and seeks anywhere else. Drag the window by any empty spot.
+
+In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S and Q.
+
+## Limitations
+
+- MP3 means MPEG-1 Layer III. MPEG-2 / 2.5 "LSF" files (low sample rates) and
+  Ogg are not supported.
+- The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
+  at the same bitrate it sounds worse than LAME.
