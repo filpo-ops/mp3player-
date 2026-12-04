@@ -3,8 +3,9 @@
  * Plays and converts MP3, WAV, AIFF and FLAC: every decoder and encoder (MP3 included) is here
  * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
  *
- * Compile: gcc player.c -o mp3_player -lm -O2
- * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (no file: the last track, paused where it stopped)
+ * Compile: gcc player.c -o mp3_player -lm -O2 -pthread
+ * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
+ *          ./mp3_player a.flac b.mp3 some/folder ...  (a playlist of exactly these)
  * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
@@ -20,9 +21,11 @@
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
+#include <pthread.h>
 
 #include <fcntl.h>
 #include <dirent.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -1788,6 +1791,12 @@ static int load_track(const char *path, Track *out) {
         t.total_frames = (int)((t.total_samples + 1151) / 1152);
         if (t.format == FMT_FLAC) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
         else                      t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
+        /* The stream description the GUI shows until the first block plays */
+        t.first_hdr.valid = 1;
+        t.first_hdr.sample_rate = t.sample_rate;
+        t.first_hdr.channels = t.channels;
+        t.first_hdr.channel_mode = (t.channels == 1) ? 3 : 0;
+        t.first_hdr.bitrate = t.kbps * 1000;
         if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {
@@ -3061,7 +3070,10 @@ static void conv_start(Converter *cv, const Track *t) {
     if (pid == 0) {
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
-        close(fds[0]);
+        /* Nothing of the parent's stays open here: holding its sound pipe, say, would
+         * keep the sound server waiting on this child */
+        for (int fd = 3; fd < 1024; fd++)
+            if (fd != fds[1]) close(fd);
         for (int i = 0; *list; i++) {
             size_t len = strcspn(list, "\n");
             char in[1024], out[1024], err[96] = "";
@@ -3193,7 +3205,7 @@ static void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
              "pacat --format=s16le --channels=%d --rate=%d 2>/dev/null || "
              "aplay -q -f S16_LE -c %d -r %d - 2>/dev/null",
              channels, sample_rate, channels, sample_rate, channels, sample_rate);
-    ao->pipe_fp = popen(cmd, "w");
+    ao->pipe_fp = popen(cmd, "we"); /* not inherited by file dialogs */
     if (ao->pipe_fp) {
         /* A small pipe keeps the GUI and the speakers within ~100 ms of each other */
         fcntl(fileno(ao->pipe_fp), F_SETPIPE_SZ, 16384);
@@ -3228,19 +3240,114 @@ enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
 static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
 static int g_volume = 100, g_muted, g_repeat = REPEAT_OFF, g_shuffle;
 
-/* Scale a block by the volume on a cubic curve (so equal steps sound even),
- * easing from the previous block's gain so a change does not click. Returns
- * pcm itself at full volume, otherwise out. */
-static const int16_t *volume_apply(const int16_t *pcm, int samples, int channels, int16_t *out) {
+/* Scale a block in place by the volume on a cubic curve (so equal steps sound
+ * even), easing from the previous block's gain so a change does not click */
+static void volume_apply_block(int16_t *pcm, int samples, int channels) {
     static float last = 1.0f;
-    float v = g_muted ? 0.0f : g_volume / 100.0f, gain = v * v * v;
-    if (gain == 1.0f && last == 1.0f) return pcm;
+    float v = g_muted ? 0.0f : (float)g_volume / 100.0f;
+    float gain = v * v * v;
     for (int i = 0; i < samples; i++) {
         float g = last + (gain - last) * (float)(i + 1) / (float)samples;
-        for (int c = 0; c < channels; c++) out[i * channels + c] = (int16_t)lrintf(pcm[i * channels + c] * g);
+        for (int c = 0; c < channels; c++) {
+            int32_t val = (int32_t)lrintf((float)pcm[i * channels + c] * g);
+            pcm[i * channels + c] = (int16_t)(val > 32767 ? 32767 : val < -32768 ? -32768 : val);
+        }
     }
     last = gain;
-    return out;
+}
+
+
+/* ============================================================================
+ * PLAYBACK ENGINE: DECODING AND THE SOUND OUTPUT ON THEIR OWN THREAD
+ * ============================================================================
+ * One lock guards all of this. The window thread holds it while it works and lets
+ * go only to sleep, to read a file or to talk to the X server; the engine lets go
+ * only to write to the sound device. So neither a slow X server nor a slow disk can
+ * interrupt the music. */
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+
+static struct {
+    Track trk;           /* playing */
+    Mp3Decoder dec;
+    RawAudioOut ao;
+    Mp3FrameHeader hdr;  /* the block just played */
+    int cur_frame, paused, stop, demo_frames;
+    int ended;           /* the track is over: the window thread decides what comes next */
+    unsigned serial;     /* counts every change of trk */
+    int wake_fd[2];      /* a byte here wakes the window thread */
+} g_eng = { .wake_fd = { -1, -1 } };
+
+static void engine_wake_ui(void) {
+    char c = 1;
+    if (g_eng.wake_fd[1] >= 0 && write(g_eng.wake_fd[1], &c, 1) < 0) { /* the pipe is already full of wake-ups */ }
+}
+
+static void *engine_main(void *arg) {
+    (void)arg;
+    static int16_t vol_pcm[1152 * 2];
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
+    double deadline = now_seconds();
+    unsigned sink_serial = g_eng.serial;
+
+    pthread_mutex_lock(&g_lock);
+    while (!g_eng.stop) {
+        Track *t = &g_eng.trk;
+        if (g_eng.paused || g_eng.ended) {
+            pthread_cond_wait(&g_cond, &g_lock);
+            deadline = now_seconds();
+            continue;
+        }
+        int total = (t->total_frames > 0) ? t->total_frames : g_eng.demo_frames;
+        if (g_eng.cur_frame >= total) {
+            if (t->total_frames <= 0) {
+                g_eng.cur_frame = 0;
+            } else if (g_repeat == REPEAT_ONE) {
+                g_eng.cur_frame = 0;
+                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+            } else {
+                g_eng.ended = 1;
+                engine_wake_ui();
+                continue;
+            }
+        }
+
+        /* The sound device must suit the track; a failed one gets a new try on each new track */
+        int rate = t->sample_rate, ch = t->channels;
+        if (g_eng.ao.sample_rate != rate || g_eng.ao.channels != ch || (g_eng.ao.broken && sink_serial != g_eng.serial)) {
+            sink_serial = g_eng.serial;
+            pthread_mutex_unlock(&g_lock);
+            audio_close(&g_eng.ao); /* lets what is already buffered play out */
+            audio_init(&g_eng.ao, rate, ch);
+            pthread_mutex_lock(&g_lock);
+            continue;
+        }
+
+        Mp3FrameHeader hdr = t->first_hdr;
+        int n = 1152;
+        if (t->total_frames > 0) track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr);
+        else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
+        if (hdr.valid) g_eng.hdr = hdr;
+        g_eng.cur_frame++;
+        /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
+        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[i];
+        volume_apply_block(vol_pcm, n, ch);
+
+        pthread_mutex_unlock(&g_lock);
+        if (!audio_write(&g_eng.ao, vol_pcm, n, ch)) {
+            /* No audio sink to block on: keep real time with the clock instead */
+            deadline += (double)n / rate;
+            double wait = deadline - now_seconds();
+            if (wait > 0) usleep((useconds_t)(wait * 1e6));
+            else deadline = now_seconds();
+        }
+        pthread_mutex_lock(&g_lock);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return NULL;
 }
 
 /* ============================================================================
@@ -3976,6 +4083,238 @@ static void gui_playback_modes(void) {
     }
 }
 
+/* ============================================================================
+ * THE PLAYLIST
+ * ============================================================================ */
+
+typedef struct {
+    char *path;
+    uint8_t bad;       /* it would not load: playback steps over it */
+} PlItem;
+
+static struct {
+    PlItem *it;
+    int n, cap;
+    int cur, gap;      /* the playing item; -1 once it was removed, with gap where it stood */
+    int *order;        /* shuffle: every index in a random order, walked from pos */
+    int order_n, pos;
+} g_pl = { .cur = -1 };
+
+static uint32_t g_rng;
+static int engine_jump(int idx, int dir);
+
+static uint32_t pl_random(void) {
+    if (!g_rng) g_rng = (uint32_t)time(NULL) * 2654435761u | 1u;
+    g_rng ^= g_rng << 13; /* xorshift */
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return g_rng;
+}
+
+static void pl_clear(void) {
+    for (int i = 0; i < g_pl.n; i++) free(g_pl.it[i].path);
+    g_pl.n = 0;
+    g_pl.cur = -1;
+    g_pl.gap = 0;
+    g_pl.order_n = 0;
+}
+
+static int pl_append(const char *path) {
+    if (g_pl.n == g_pl.cap) {
+        int cap = g_pl.cap ? g_pl.cap * 2 : 128;
+        PlItem *grown = (PlItem *)realloc(g_pl.it, sizeof(PlItem) * (size_t)cap);
+        int *order = (int *)realloc(g_pl.order, sizeof(int) * (size_t)cap);
+        if (grown) g_pl.it = grown;
+        if (order) g_pl.order = order;
+        if (!grown || !order) return 0;
+        g_pl.cap = cap;
+    }
+    PlItem *it = &g_pl.it[g_pl.n];
+    memset(it, 0, sizeof(*it));
+    it->path = strdup(path);
+    if (!it->path) return 0;
+    g_pl.n++;
+    g_pl.order_n = 0;
+    return 1;
+}
+
+/* File name order with runs of digits compared as numbers, so "2 b" comes before
+ * "10 a"; names equal that way (case, leading zeros) fall back to byte order */
+static int name_cmp(const char *a0, const char *b0) {
+    const char *a = a0, *b = b0;
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            size_t na = strspn(a, "0123456789"), nb = strspn(b, "0123456789");
+            if (na != nb) return na < nb ? -1 : 1;
+            int c = strncmp(a, b, na);
+            if (c) return c;
+            a += na;
+            b += nb;
+            continue;
+        }
+        int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : (unsigned char)*a;
+        int cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : (unsigned char)*b;
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    if (*a || *b) return (unsigned char)*a - (unsigned char)*b;
+    return strcmp(a0, b0);
+}
+
+static int name_qsort(const void *a, const void *b) {
+    return name_cmp(*(char *const *)a, *(char *const *)b);
+}
+
+/* Relative paths become absolute, so the list still means the same files later */
+static void pl_absolute(const char *path, char *out, size_t out_max) {
+    char cwd[PATH_MAX];
+    int n = (path[0] != '/' && getcwd(cwd, sizeof(cwd))) ? snprintf(out, out_max, "%s/%s", cwd, path)
+                                                         : snprintf(out, out_max, "%s", path);
+    if (n < 0 || (size_t)n >= out_max) out[0] = '\0'; /* too long to be any use cut short */
+}
+
+/* Add a file, or the audio files of a folder and (when deep) its subfolders in
+ * name order. With count_only nothing changes. Returns the tracks found. */
+static int pl_add_path(const char *path, int deep, int count_only, int level) {
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (S_ISREG(st.st_mode)) {
+        if (format_from_path(path) < 0) return 0;
+        if (count_only) return 1;
+        return pl_append(path);
+    }
+    if (!S_ISDIR(st.st_mode) || level > 16) return 0;
+    DIR *d = opendir(path);
+    if (!d) return 0;
+    char **names = NULL;
+    int n = 0, cap = 0, added = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        if (n == cap) {
+            int grown_cap = cap ? cap * 2 : 64;
+            char **grown = (char **)realloc(names, sizeof(char *) * (size_t)grown_cap);
+            if (!grown) break;
+            names = grown;
+            cap = grown_cap;
+        }
+        if (!(names[n] = strdup(e->d_name))) break;
+        n++;
+    }
+    closedir(d);
+    if (n) qsort(names, (size_t)n, sizeof(char *), name_qsort);
+    for (int i = 0; i < n; i++) {
+        char child[1024];
+        int len = snprintf(child, sizeof(child), "%s/%s", path, names[i]);
+        if (len > 0 && len < (int)sizeof(child)) {
+            struct stat cs;
+            if (stat(child, &cs) == 0 && (S_ISREG(cs.st_mode) || (deep && S_ISDIR(cs.st_mode))))
+                added += pl_add_path(child, deep, count_only, level + 1);
+        }
+        free(names[i]);
+    }
+    free(names);
+    return added;
+}
+
+static int pl_find(const char *path) {
+    for (int i = 0; i < g_pl.n; i++)
+        if (!strcmp(g_pl.it[i].path, path)) return i;
+    return -1;
+}
+
+/* A new random order. Keeping the current track first when it continues the
+ * present listen; otherwise a new round, which must not open with what was just
+ * heard. pos is left so the next step lands on the right item. */
+static void pl_order_make(int keep_current) {
+    for (int i = 0; i < g_pl.n; i++) g_pl.order[i] = i;
+    for (int i = g_pl.n - 1; i > 0; i--) { /* Fisher-Yates */
+        int j = (int)(pl_random() % (uint32_t)(i + 1));
+        int t = g_pl.order[i];
+        g_pl.order[i] = g_pl.order[j];
+        g_pl.order[j] = t;
+    }
+    g_pl.order_n = g_pl.n;
+    g_pl.pos = -1;
+    if (g_pl.cur < 0) return;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.order[i] != g_pl.cur) continue;
+        if (keep_current) {
+            g_pl.order[i] = g_pl.order[0];
+            g_pl.order[0] = g_pl.cur;
+            g_pl.pos = 0;
+        } else if (i == 0 && g_pl.n > 1) {
+            g_pl.order[0] = g_pl.order[g_pl.n - 1];
+            g_pl.order[g_pl.n - 1] = g_pl.cur;
+        }
+        break;
+    }
+}
+
+/* The item step away (1 or -1) in play order, past any that would not load. Past
+ * the end it wraps around (a new shuffle round starts a new order), except when a
+ * track ended by itself with repeat off: then -1, and playback stops. With commit
+ * the list moves there. */
+static int pl_walk(int step, int ended, int commit) {
+    if (g_pl.n == 0) return -1;
+    int stop = ended && g_repeat == REPEAT_OFF;
+    if (!g_shuffle) {
+        g_pl.order_n = 0;
+        int i = (g_pl.cur >= 0) ? g_pl.cur : (step > 0) ? g_pl.gap - 1 : g_pl.gap;
+        for (int tries = 0; tries < g_pl.n; tries++) {
+            i += step;
+            if (i >= g_pl.n) {
+                if (stop) return -1;
+                i = 0;
+            } else if (i < 0) {
+                i = g_pl.n - 1;
+            }
+            if (!g_pl.it[i].bad) {
+                if (commit) g_pl.cur = i;
+                return i;
+            }
+        }
+        return -1;
+    }
+    if (g_pl.order_n != g_pl.n) pl_order_make(1);
+    int p = g_pl.pos;
+    for (int tries = 0; tries < g_pl.n * 2; tries++) {
+        p += step;
+        if (p >= g_pl.n) {
+            if (stop) return -1;
+            pl_order_make(0);
+            p = 0;
+        } else if (p < 0) {
+            p = g_pl.n - 1;
+        }
+        int i = g_pl.order[p];
+        if (!g_pl.it[i].bad) {
+            if (commit) {
+                g_pl.cur = i;
+                g_pl.pos = p;
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The whole folder of file, as the list, with file as the current item */
+static void pl_set_folder(const char *file) {
+    char abs_path[1024], dir[1024];
+    pl_absolute(file, abs_path, sizeof(abs_path));
+    const char *slash = strrchr(abs_path, '/');
+    snprintf(dir, sizeof(dir), "%.*s", (slash && slash > abs_path) ? (int)(slash - abs_path) : 1, abs_path);
+    pl_clear();
+    pl_add_path(dir, 0, 0, 0);
+    int i = pl_find(abs_path);
+    if (i < 0 && pl_append(abs_path)) i = g_pl.n - 1; /* some file of an unlisted type, or a moved one */
+    g_pl.cur = i;
+}
+
 /* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
 static double conv_estimate(const Track *t, int format, int kbps) {
     double pcm = (double)t->total_samples * t->channels * (t->bits > 16 ? 3 : 2);
@@ -4441,6 +4780,7 @@ typedef struct {
     int inlen;
     struct termios orig_term;
     int orig_stdin_flags;
+    int stdin_eof;
 } GuiWindow;
 
 /* 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar, 8=Toggle the
@@ -4448,6 +4788,7 @@ typedef struct {
  * bitrate, 30=Convert the playing track, 31=Convert chosen files, 32=Choose files,
  * 40=Previous track, 41=Next track, >=1000=Seek (per mille) */
 static int g_gui_action = 0;
+static int g_input_seen;         /* the user did something: draw the next frame soon */
 
 /* Show a button pushed in for a few frames */
 static void gui_push(const GuiRect *r) {
@@ -4739,7 +5080,7 @@ static void x11_shape_bar(GuiWindow *win) {
 }
 
 static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return 0;
 
     struct sockaddr_un addr;
@@ -4940,6 +5281,7 @@ static void gui_init(GuiWindow *win) {
 
 static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     uint8_t code = ev[0] & 0x7F;
+    g_input_seen = 1;
     if (code == 0) {              /* Error */
         fprintf(stderr, "X11 error %d on request %d.%d\n", ev[1], ev[10], *(const uint16_t *)&ev[8]);
     } else if (code == 4 || code == 6) { /* ButtonPress, MotionNotify */
@@ -5042,7 +5384,7 @@ static void gui_set_bar(GuiWindow *win, int on) {
     g_bar_mode = on;
 }
 
-static void gui_present_and_poll(GuiWindow *win) {
+static void gui_present(GuiWindow *win) {
     if (win->mode == 1) {
         if (!win->mapped) {
             x11_apply_shape(win);
@@ -5070,7 +5412,29 @@ static void gui_present_and_poll(GuiWindow *win) {
                 return;
             }
         }
+    } else if (win->mode == 3) {
+        printf("\033[H");
+        for (int ty = 0; ty < 20; ty++) {
+            for (int tx = 0; tx < 80; tx++) {
+                uint32_t c = g_fb[(PANEL_Y + ty * PANEL_H / 20) * GUI_W + PANEL_X + tx * PANEL_W / 80];
+                printf("\033[48;2;%d;%d;%dm ", (c >> 16) & 255, (c >> 8) & 255, c & 255);
+            }
+            printf("\033[0m\n");
+        }
+        printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
+        fflush(stdout);
+    }
+}
 
+/* What the main loop waits on for input; -1 when there is nothing to wait for */
+static int gui_fd(const GuiWindow *win) {
+    if (win->mode == 1) return win->x11_fd;
+    if (win->mode == 3 && !win->stdin_eof) return STDIN_FILENO;
+    return -1;
+}
+
+static void gui_poll(GuiWindow *win) {
+    if (win->mode == 1) {
         for (;;) {
             ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen,
                              sizeof(win->inbuf) - win->inlen, MSG_DONTWAIT);
@@ -5083,18 +5447,10 @@ static void gui_present_and_poll(GuiWindow *win) {
             win->inlen -= off;
         }
     } else if (win->mode == 3) {
-        printf("\033[H");
-        for (int ty = 0; ty < 20; ty++) {
-            for (int tx = 0; tx < 80; tx++) {
-                uint32_t c = g_fb[(PANEL_Y + ty * PANEL_H / 20) * GUI_W + PANEL_X + tx * PANEL_W / 80];
-                printf("\033[48;2;%d;%d;%dm ", (c >> 16) & 255, (c >> 8) & 255, c & 255);
-            }
-            printf("\033[0m\n");
-        }
-        printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
-        fflush(stdout);
         char ch;
-        while (read(STDIN_FILENO, &ch, 1) == 1) {
+        ssize_t r;
+        while ((r = read(STDIN_FILENO, &ch, 1)) == 1) {
+            g_input_seen = 1;
             if (ch == ' ') g_gui_action = 1;
             else if (ch == 'o' || ch == 'O') g_gui_action = 6;
             else if (ch == 'a' || ch == 'A') g_gui_action = 3;
@@ -5107,9 +5463,9 @@ static void gui_present_and_poll(GuiWindow *win) {
             else if (ch == 's' || ch == 'S') toggle_shuffle();
             else if (ch == 'q' || ch == 'Q') g_gui_action = 5;
         }
+        if (r == 0) win->stdin_eof = 1;
     }
 }
-
 static void gui_close(GuiWindow *win) {
     if (win->mode == 1 && win->x11_fd >= 0) close(win->x11_fd);
     if (win->mode == 3) {
@@ -5167,150 +5523,6 @@ static int convert_cli(const char *in_path, const char *out_path, int kbps) {
     return 0;
 }
 
-/* File name order with runs of digits compared as numbers, so "2 b" comes before
- * "10 a"; names equal that way (case, leading zeros) fall back to byte order */
-static int name_cmp(const char *a0, const char *b0) {
-    const char *a = a0, *b = b0;
-    while (*a && *b) {
-        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
-            while (*a == '0') a++;
-            while (*b == '0') b++;
-            size_t na = strspn(a, "0123456789"), nb = strspn(b, "0123456789");
-            if (na != nb) return na < nb ? -1 : 1;
-            int c = strncmp(a, b, na);
-            if (c) return c;
-            a += na;
-            b += nb;
-            continue;
-        }
-        int ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : (unsigned char)*a;
-        int cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : (unsigned char)*b;
-        if (ca != cb) return ca - cb;
-        a++;
-        b++;
-    }
-    if (*a || *b) return (unsigned char)*a - (unsigned char)*b;
-    return strcmp(a0, b0);
-}
-
-/* The audio file just before (step -1) or after (step 1) path in its folder, in
- * name order and wrapping around at the ends (setting *wrapped); 0 when the
- * folder has no other */
-static int folder_neighbor(const char *path, int step, char *out, size_t out_max, int *wrapped) {
-    const char *slash = strrchr(path, '/');
-    const char *self = slash ? slash + 1 : path;
-    char dir[1024];
-    if (!slash)             snprintf(dir, sizeof(dir), ".");
-    else if (slash == path) snprintf(dir, sizeof(dir), "/");
-    else                    snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    /* One pass: the nearest name on the step side, and the far end to wrap to */
-    char near[256] = "", wrap[256] = "";
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        const char *n = e->d_name;
-        if (e->d_type == DT_DIR || format_from_path(n) < 0) continue;
-        int c = name_cmp(n, self) * step;
-        if (c == 0) continue;
-        if (c > 0 && (!near[0] || name_cmp(n, near) * step < 0)) snprintf(near, sizeof(near), "%s", n);
-        if (!wrap[0] || name_cmp(n, wrap) * step < 0) snprintf(wrap, sizeof(wrap), "%s", n);
-    }
-    closedir(d);
-    const char *pick = near[0] ? near : wrap;
-    if (!pick[0]) return 0;
-    if (slash) snprintf(out, out_max, "%.*s/%s", (int)(slash - path), path, pick);
-    else       snprintf(out, out_max, "%s", pick);
-    *wrapped = !near[0];
-    return 1;
-}
-
-/* Shuffle: the audio files of one folder in a random order, played front to back */
-static struct {
-    char prefix[1024];   /* the folder: the path up to and including its last slash */
-    char (*name)[256];
-    int n, cap, pos;     /* name[pos] is the track playing */
-} g_shuf;
-
-static uint32_t g_rng;
-
-/* Read from's folder into g_shuf in a fresh random order; 0 if it holds no audio files */
-static int shuffle_scan(const char *from) {
-    const char *slash = strrchr(from, '/');
-    int plen = slash ? (int)(slash - from) + 1 : 0;
-    snprintf(g_shuf.prefix, sizeof(g_shuf.prefix), "%.*s", plen, from);
-    g_shuf.n = 0;
-    DIR *d = opendir(plen ? g_shuf.prefix : ".");
-    if (!d) return 0;
-    struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_type == DT_DIR || format_from_path(e->d_name) < 0) continue;
-        if (g_shuf.n == g_shuf.cap) {
-            int cap = g_shuf.cap ? g_shuf.cap * 2 : 64;
-            char (*grown)[256] = realloc(g_shuf.name, sizeof(*grown) * (size_t)cap);
-            if (!grown) break;
-            g_shuf.name = grown;
-            g_shuf.cap = cap;
-        }
-        snprintf(g_shuf.name[g_shuf.n++], sizeof(g_shuf.name[0]), "%s", e->d_name);
-    }
-    closedir(d);
-    if (!g_rng) g_rng = (uint32_t)time(NULL) * 2654435761u | 1u;
-    for (int i = g_shuf.n - 1; i > 0; i--) { /* Fisher-Yates on a xorshift generator */
-        g_rng ^= g_rng << 13;
-        g_rng ^= g_rng >> 17;
-        g_rng ^= g_rng << 5;
-        int j = (int)(g_rng % (uint32_t)(i + 1));
-        char t[256];
-        memcpy(t, g_shuf.name[i], sizeof(t));
-        memcpy(g_shuf.name[i], g_shuf.name[j], sizeof(t));
-        memcpy(g_shuf.name[j], t, sizeof(t));
-    }
-    return g_shuf.n > 0;
-}
-
-static void shuffle_swap(int a, int b) {
-    char t[256];
-    memcpy(t, g_shuf.name[a], sizeof(t));
-    memcpy(g_shuf.name[a], g_shuf.name[b], sizeof(t));
-    memcpy(g_shuf.name[b], t, sizeof(t));
-}
-
-/* The file to play after (step 1) or before (step -1) from: the next name in its
- * folder, or the next in the shuffled order. Past the end it wraps around (a new
- * shuffle starts a new order), except when the track ended by itself with repeat
- * off: then it returns 0 and playback stops. */
-static int playlist_step(const char *from, int step, int ended, char *out, size_t out_max) {
-    int stop = ended && g_repeat == REPEAT_OFF;
-    if (!g_shuffle) {
-        int wrapped = 0;
-        return folder_neighbor(from, step, out, out_max, &wrapped) && !(stop && wrapped);
-    }
-    const char *slash = strrchr(from, '/'), *self = slash ? slash + 1 : from;
-    int plen = slash ? (int)(slash - from) + 1 : 0;
-    /* A new order when from is not where the old one stands: a file opened some
-     * other way, another folder, or shuffle just switched on. From goes first, as heard. */
-    if (g_shuf.pos < 0 || g_shuf.pos >= g_shuf.n || strncmp(from, g_shuf.prefix, (size_t)plen) ||
-        g_shuf.prefix[plen] || strcmp(self, g_shuf.name[g_shuf.pos])) {
-        if (!shuffle_scan(from)) return 0;
-        g_shuf.pos = -1;
-        for (int i = 0; i < g_shuf.n; i++)
-            if (!strcmp(g_shuf.name[i], self)) { shuffle_swap(0, i); g_shuf.pos = 0; break; }
-    }
-    int pos = g_shuf.pos + step;
-    if (pos >= g_shuf.n) {
-        if (stop || !shuffle_scan(from)) return 0;
-        /* The next round must not open with the track just heard */
-        if (g_shuf.n > 1 && !strcmp(g_shuf.name[0], self)) shuffle_swap(0, g_shuf.n - 1);
-        pos = 0;
-    } else if (pos < 0) {
-        pos = g_shuf.n - 1;
-    }
-    g_shuf.pos = pos;
-    snprintf(out, out_max, "%s%s", g_shuf.prefix, g_shuf.name[pos]);
-    return 1;
-}
-
 /* The state file: $XDG_CONFIG_HOME (or ~/.config) /mp3_player/state, its folders
  * made first when create is set; 0 without a home */
 static int state_file(char *out, size_t out_max, int create) {
@@ -5336,11 +5548,41 @@ static void state_save(const Track *trk, double position) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "# MP3 player state, rewritten on every new track and when the player quits\n");
-    if (trk->path[0] && realpath(trk->path, abs_path) && !strchr(abs_path, '\n'))
+    pl_absolute(trk->path, abs_path, sizeof(abs_path));
+    if (trk->path[0] && !strchr(abs_path, '\n'))
         fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
     if (fclose(f) == 0) rename(tmp, path);
     else                unlink(tmp);
+
+    /* The list beside it, one path per line */
+    char *slash = strrchr(path, '/');
+    if (!slash) return;
+    snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "playlist");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < g_pl.n; i++)
+        if (!strchr(g_pl.it[i].path, '\n')) fprintf(f, "%s\n", g_pl.it[i].path);
+    if (fclose(f) == 0) rename(tmp, path);
+    else                unlink(tmp);
+}
+
+/* The saved list, as it stood when the player last ran */
+static void pl_load_saved(void) {
+    char path[1100], line[1100];
+    if (!state_file(path, sizeof(path), 0)) return;
+    char *slash = strrchr(path, '/');
+    if (!slash) return;
+    snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "playlist");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    pl_clear();
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '/') pl_append(line);
+    }
+    fclose(f);
 }
 
 /* Restore the volume and modes, and hand back the track and position to resume */
@@ -5444,6 +5686,36 @@ static void on_signal(int sig) {
     g_quit = 1;
 }
 
+/* Replace the playing track with list item idx. The file is read with the lock
+ * let go, so the music plays on meanwhile. An unreadable file is marked; with dir set
+ * the walk goes on past it in that direction, otherwise this gives up. The lock is
+ * held on entry and on return. */
+static int engine_jump(int idx, int dir) {
+    while (idx >= 0) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s", g_pl.it[idx].path);
+        static Track tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        pthread_mutex_unlock(&g_lock);
+        int ok = load_track(path, &tmp);
+        pthread_mutex_lock(&g_lock);
+        if (ok) {
+            track_free(&g_eng.trk);
+            g_eng.trk = tmp;
+            g_eng.cur_frame = 0;
+            g_eng.ended = 0;
+            g_eng.hdr = tmp.first_hdr;
+            memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+            g_eng.serial++;
+            return 1;
+        }
+        g_pl.it[idx].bad = 1;
+        if (!dir) return 0;
+        idx = pl_walk(dir, 0, 1);
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
@@ -5454,95 +5726,109 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
 
-    Track trk;
-    memset(&trk, 0, sizeof(trk));
+    Track *trk = &g_eng.trk;
+    Mp3Decoder *dec = &g_eng.dec;
     Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
-    trk.first_hdr = demo_hdr;
-    trk.sample_rate = 44100;
-    trk.channels = 2;
-    snprintf(trk.title, sizeof(trk.title), "PRESS O TO OPEN A FILE - SYNTH DEMO");
-    snprintf(trk.kind, sizeof(trk.kind), "SYNTH DEMO");
+    trk->first_hdr = demo_hdr;
+    trk->sample_rate = 44100;
+    trk->channels = 2;
+    snprintf(trk->title, sizeof(trk->title), "PRESS O TO OPEN A FILE - SYNTH DEMO");
+    snprintf(trk->kind, sizeof(trk->kind), "SYNTH DEMO");
 
-    /* Volume and modes always come back; the last track only when no file is given */
+    /* Volume and modes always come back; the last track and list only when no file is given */
     char resume[1024];
     double resume_at;
     state_load(resume, sizeof(resume), &resume_at);
-    if (argc >= 2 && !load_track(argv[1], &trk))
-        fprintf(stderr, "Could not load '%s' (MP3, WAV, AIFF and FLAC are supported)\n", argv[1]);
-    int resumed = argc < 2 && resume[0] && load_track(resume, &trk);
+    int resumed = 0;
+    struct stat arg_st;
+    if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
+        /* One file: it, with its folder as the list */
+        pl_set_folder(argv[1]);
+        if (g_pl.cur < 0 || !load_track(g_pl.it[g_pl.cur].path, trk))
+            fprintf(stderr, "Could not load '%s' (MP3, WAV, AIFF and FLAC are supported)\n", argv[1]);
+    } else if (argc >= 2) {
+        /* Several, or a folder: a list of exactly these */
+        for (int i = 1; i < argc; i++) {
+            char abs_path[1024];
+            pl_absolute(argv[i], abs_path, sizeof(abs_path));
+            if (!pl_add_path(abs_path, 1, 0, 0)) fprintf(stderr, "Nothing to play in '%s'\n", argv[i]);
+        }
+        for (int i = 0; i < g_pl.n; i++) {
+            if (load_track(g_pl.it[i].path, trk)) { g_pl.cur = i; break; }
+            g_pl.it[i].bad = 1;
+        }
+    } else if (resume[0]) {
+        pl_load_saved();
+        int i = pl_find(resume);
+        if (i >= 0) g_pl.cur = i;
+        else pl_set_folder(resume);
+        resumed = g_pl.cur >= 0 && load_track(g_pl.it[g_pl.cur].path, trk);
+    }
 
-    Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
-    RawAudioOut ao;
     GuiWindow gui;
-
-    audio_init(&ao, trk.sample_rate, trk.channels);
+    g_eng.demo_frames = 2000;
+    g_eng.hdr = trk->first_hdr;
+    audio_init(&g_eng.ao, trk->sample_rate, trk->channels);
     gui_init(&gui);
 
-    int cur_frame = 0;
-    int paused = 0;
     if (resumed) {
         /* Back where it stopped, paused: one press of play carries on */
-        cur_frame = seek_track(dec, &trk, (int)(resume_at * trk.sample_rate / 1152.0));
-        paused = 1;
+        g_eng.cur_frame = seek_track(dec, trk, (int)(resume_at * trk->sample_rate / 1152.0));
+        g_eng.paused = 1;
     }
-    static int16_t vol_pcm[1152 * 2];
-    int demo_frames = 2000;
-    double next_deadline = now_seconds();
+    if (pipe2(g_eng.wake_fd, O_NONBLOCK | O_CLOEXEC) < 0) g_eng.wake_fd[0] = g_eng.wake_fd[1] = -1;
+
+    pthread_t engine;
+    if (pthread_create(&engine, NULL, engine_main, NULL) != 0) {
+        fprintf(stderr, "Could not start the playback thread\n");
+        gui_close(&gui);
+        return 1;
+    }
+
+    static Mp3Decoder view;       /* what the window draws: the decoder as of this frame */
     static FilePicker picker = { .fd = -1 };
+    unsigned seen_serial = g_eng.serial;
+    int first_pass = 1;
+    double next_frame = 0.0, last_frame = 0.0;
 
+    pthread_mutex_lock(&g_lock);
     while (!g_quit) {
-        Mp3FrameHeader hdr = trk.first_hdr;
-        int active_total = (trk.total_frames > 0) ? trk.total_frames : demo_frames;
-        int ended = 0; /* the track just played to its end */
-
-        if (!paused) {
-            if (trk.total_frames > 0) track_play_block(&trk, dec, cur_frame, &hdr);
-            else                      run_demo_dsp_frame(dec, &hdr, cur_frame);
-
-            /* dec->pcm_out stays at full scale for the oscilloscope */
-            if (!audio_write(&ao, volume_apply(dec->pcm_out, 1152, hdr.channels, vol_pcm), 1152, hdr.channels)) {
-                /* No audio sink to block on: keep real time with the clock instead */
-                next_deadline += 1152.0 / hdr.sample_rate;
-                double wait = next_deadline - now_seconds();
-                if (wait > 0) usleep((useconds_t)(wait * 1e6));
-                else next_deadline = now_seconds();
-            }
-            if (++cur_frame >= active_total) {
-                cur_frame = 0;
-                dec->res_len = 0;
-                ended = trk.total_frames > 0;
-            }
-        } else {
-            usleep(33000);
-            next_deadline = now_seconds();
+        /* Sleep until the next frame, or until something happens */
+        double now = now_seconds();
+        int timeout = (next_frame > now) ? (int)((next_frame - now) * 1000.0) + 1 : 0;
+        struct pollfd fds[2] = { { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 } };
+        pthread_mutex_unlock(&g_lock);
+        poll(fds, 2, timeout);
+        pthread_mutex_lock(&g_lock);
+        if (fds[1].revents & POLLIN) {
+            char drain[64];
+            while (read(g_eng.wake_fd[0], drain, sizeof(drain)) > 0) { }
         }
 
-        if (paused || (cur_frame & 1) == 0) {
-            if (g_bar_mode) render_bar_frame(dec, &trk, cur_frame, active_total, hdr.sample_rate, paused);
-            else            render_gui_frame(dec, &hdr, &trk, cur_frame, active_total, paused, picker.pid > 0);
-            gui_present_and_poll(&gui);
-        }
+        gui_poll(&gui);
+        if (g_input_seen && last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
+        g_input_seen = 0;
 
-        const char *to_load = NULL;
-        /* -1 / 1: move to the previous / next file in the playlist (the track's folder).
-         * A finished track moves on unless repeating itself; repeat one just loops it. */
-        int step = (ended && g_repeat != REPEAT_ONE) ? 1 : 0;
-        if (g_gui_action != 0) {
-            int act = g_gui_action;
-            g_gui_action = 0;
-            int skip = (int)(5.0 * hdr.sample_rate / 1152.0 + 0.5);
+        const char *to_load = NULL;   /* a file to open, its folder becoming the list */
+        int step = 0;                 /* -1 / 1: to the previous / next list item */
+        int act = g_gui_action;
+        g_gui_action = 0;
+        if (act == 5) break;
+        if (act != 0) {
+            int rate = trk->sample_rate > 0 ? trk->sample_rate : 44100;
+            int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
+            int skip = (int)(5.0 * rate / 1152.0 + 0.5);
             int target = 0, do_seek = 0;
-            if (act == 1) paused = !paused;
-            else if (act == 3) { target = cur_frame - skip; do_seek = 1; }
-            else if (act == 4) { target = cur_frame + skip; do_seek = 1; }
-            else if (act == 5) break;
+            if (act == 1) g_eng.paused = !g_eng.paused;
+            else if (act == 3) { target = g_eng.cur_frame - skip; do_seek = 1; }
+            else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
             else if (act == 8) g_conv.open = !g_conv.open;
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
                 else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
-                else                                conv_start(&g_conv, &trk);
+                else                                conv_start(&g_conv, trk);
             } else if (act >= 10 && act < 10 + FMT_COUNT && g_conv.state != CONV_RUNNING) {
                 g_conv.format = act - 10;
                 g_conv.state = CONV_IDLE;
@@ -5556,16 +5842,17 @@ int main(int argc, char *argv[]) {
             } else if (act == 40 || act == 41) {
                 /* Like a CD player, PREV first goes back to the start of a track
                  * that has been playing for more than three seconds */
-                if (act == 40 && cur_frame * 1152.0 / hdr.sample_rate > 3.0) do_seek = 1;
-                else if (trk.path[0]) step = (act == 40) ? -1 : 1;
+                if (act == 40 && g_eng.cur_frame * 1152.0 / rate > 3.0) do_seek = 1;
+                else step = (act == 40) ? -1 : 1;
             } else if (act >= 1000) {
-                target = (int)(((long)active_total * (act - 1000)) / 1000);
+                target = (int)(((long)total * (act - 1000)) / 1000);
                 do_seek = 1;
             }
             if (do_seek) {
                 if (target < 0) target = 0;
-                if (target >= active_total) target = active_total - 1;
-                cur_frame = (trk.total_frames > 0) ? seek_track(dec, &trk, target) : target;
+                if (target >= total) target = total - 1;
+                g_eng.cur_frame = (trk->total_frames > 0) ? seek_track(dec, trk, target) : target;
+                g_eng.ended = 0;
             }
         }
 
@@ -5575,39 +5862,71 @@ int main(int argc, char *argv[]) {
             else              to_load = picker.out;
         }
         g_conv.picking = (picker.pid > 0 && picker.multi);
-        int loaded = to_load && load_track(to_load, &trk);
-        if (step) {
-            /* Step past files that will not load, stopping once back at the playing one */
-            char from[1024], next[1024];
-            snprintf(from, sizeof(from), "%s", trk.path);
-            for (int tries = 0; !loaded && tries < 256 && playlist_step(from, step, ended, next, sizeof(next)); tries++) {
-                if (!strcmp(next, trk.path)) break;
-                loaded = load_track(next, &trk);
-                snprintf(from, sizeof(from), "%s", next);
-            }
-            /* Repeat off and the folder (or shuffled order) is done: stop at the start of the last track */
-            if (!loaded && ended && g_repeat == REPEAT_OFF) paused = 1;
+
+        if (to_load) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s", to_load);
+            pl_set_folder(path);
+            if (g_pl.cur >= 0 && engine_jump(g_pl.cur, 0)) g_eng.paused = 0;
+            else osd_show("CANNOT READ THAT FILE");
         }
-        if (loaded) {
-            cur_frame = 0;
-            memset(dec, 0, sizeof(*dec));
-            if (ao.sample_rate != trk.sample_rate || ao.channels != trk.channels || ao.broken) {
-                audio_close(&ao);
-                audio_init(&ao, trk.sample_rate, trk.channels);
+
+        if (step) engine_jump(pl_walk(step, 0, 1), step);
+
+        /* The track is over: on to the next list item */
+        if (g_eng.ended) {
+            int was = g_pl.cur, i = pl_walk(1, 1, 1);
+            if (i >= 0 && i == was) {
+                /* Repeating a list of one */
+                g_eng.cur_frame = 0;
+                g_eng.ended = 0;
+                memset(dec, 0, sizeof(*dec));
+            } else if (i < 0 || !engine_jump(i, 1)) {
+                /* Repeat off and the list is done: stop at the start of the last track */
+                g_eng.cur_frame = 0;
+                g_eng.ended = 0;
+                g_eng.paused = 1;
+                memset(dec, 0, sizeof(*dec));
             }
+        }
+
+        /* A different track from the one on screen, however it came about */
+        if (g_eng.serial != seen_serial || first_pass) {
+            seen_serial = g_eng.serial;
+            if (!first_pass) state_save(trk, 0.0);
+            first_pass = 0;
             if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
-            next_deadline = now_seconds();
-            state_save(&trk, 0.0);
+        }
+
+        pthread_cond_signal(&g_cond);
+
+        now = now_seconds();
+        if (now >= next_frame) {
+            int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
+            Mp3FrameHeader hdr = g_eng.hdr;
+            memcpy(&view, dec, sizeof(view));
+            if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
+            else            render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0);
+            last_frame = now;
+            next_frame = now + (g_eng.paused ? 0.1 : 0.05);
+            pthread_mutex_unlock(&g_lock);
+            gui_present(&gui);
+            pthread_mutex_lock(&g_lock);
         }
     }
 
-    state_save(&trk, (trk.sample_rate > 0) ? cur_frame * 1152.0 / trk.sample_rate : 0.0);
+    g_eng.stop = 1;
+    pthread_cond_signal(&g_cond);
+    double position = (trk->sample_rate > 0) ? g_eng.cur_frame * 1152.0 / trk->sample_rate : 0.0;
+    pthread_mutex_unlock(&g_lock);
+    pthread_join(engine, NULL);
+
+    state_save(trk, position);
     picker_cancel(&picker);
     conv_cancel(&g_conv);
 
     gui_close(&gui);
-    audio_close(&ao);
-    free(dec);
-    track_free(&trk);
+    audio_close(&g_eng.ao);
+    track_free(trk);
     return 0;
 }
