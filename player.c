@@ -2081,11 +2081,25 @@ static int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *
     static Analysis vis;
     static int32_t blk[1152 * 2];
     static float mono[1152];
+    static uint32_t dither_prng = 0x9E3779B9u;
     int ch = t->channels, n = pcm_block(t, idx, blk);
     for (int i = 0; i < 1152; i++) {
         for (int c = 0; c < ch; c++) {
-            int32_t v = (i < n) ? (blk[i * ch + c] + 128) >> 8 : 0;
-            dec->pcm_out[i * ch + c] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            int32_t s = 0;
+            if (i < n) {
+                int32_t raw = blk[i * ch + c];
+                if (t->bits > 16 || t->is_float) {
+                    /* TPDF dither: two uniform random numbers (-128..+127), triangular sum */
+                    dither_prng = dither_prng * 1664525u + 1013904223u;
+                    int32_t r1 = (int32_t)(dither_prng & 0xFF) - 128;
+                    dither_prng = dither_prng * 1664525u + 1013904223u;
+                    int32_t r2 = (int32_t)(dither_prng & 0xFF) - 128;
+                    s = (raw + (r1 + r2)) >> 8;
+                } else {
+                    s = (raw + 128) >> 8;
+                }
+            }
+            dec->pcm_out[i * ch + c] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
         }
         mono[i] = (i < n) ? (float)blk[i * ch] / 8388608.0f : 0.0f;
     }
@@ -3465,15 +3479,21 @@ static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
 static int g_volume = 100, g_muted, g_repeat = REPEAT_OFF, g_shuffle;
 static int g_replay_gain = 1;
 
-/* Scale a block by volume and ReplayGain, with soft easing */
-static void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale) {
+/* Scale a block by volume and ReplayGain, with soft easing and seek fade-in */
+static void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
     static float last = 1.0f;
     float v = g_muted ? 0.0f : (float)g_volume / 100.0f;
     float gain = v * v * v * rg_scale;
     for (int i = 0; i < samples; i++) {
         float g = last + (gain - last) * (float)(i + 1) / (float)samples;
+        float fade = 1.0f;
+        if (seek_fade && *seek_fade > 0) {
+            fade = 1.0f - (float)(*seek_fade) / 256.0f;
+            (*seek_fade)--;
+        }
+        float total_g = g * fade;
         for (int c = 0; c < channels; c++) {
-            int32_t val = (int32_t)lrintf((float)pcm[i * channels + c] * g);
+            int32_t val = (int32_t)lrintf((float)pcm[i * channels + c] * total_g);
             pcm[i * channels + c] = (int16_t)(val > 32767 ? 32767 : val < -32768 ? -32768 : val);
         }
     }
@@ -3504,6 +3524,7 @@ static struct {
     unsigned serial;     /* counts every change of trk */
     unsigned swaps;      /* changes the engine made by itself, not yet noticed by the window thread */
     int wake_fd[2];      /* a byte here wakes the window thread */
+    int seek_fade;       /* ramp up over this many samples after seek/unpause */
 } g_eng = { .wake_fd = { -1, -1 } };
 
 static void engine_wake_ui(void) {
@@ -3543,6 +3564,7 @@ static void *engine_main(void *arg) {
                 g_eng.cur_frame = 0;
                 g_eng.hdr = t->first_hdr;
                 memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+                g_eng.seek_fade = 256;
                 g_eng.serial++;
                 g_eng.swaps++;
                 engine_wake_ui();
@@ -3575,7 +3597,7 @@ static void *engine_main(void *arg) {
         for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
         float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
         if (rg_scale > 2.0f) rg_scale = 2.0f;
-        volume_apply_block(vol_pcm, n, ch, rg_scale);
+        volume_apply_block(vol_pcm, n, ch, rg_scale, &g_eng.seek_fade);
 
         pthread_mutex_unlock(&g_lock);
         if (!audio_write(&g_eng.ao, vol_pcm, n, ch)) {
@@ -8056,6 +8078,7 @@ static int engine_jump(int idx, int dir) {
             g_eng.ended = 0;
             g_eng.hdr = tmp.first_hdr;
             memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+            g_eng.seek_fade = 256;
             g_eng.serial++;
             return 1;
         }
@@ -8234,7 +8257,10 @@ int main(int argc, char *argv[]) {
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             int skip = (int)(5.0 * rate / 1152.0 + 0.5);
             int target = 0, do_seek = 0;
-            if (act == 1) g_eng.paused = !g_eng.paused;
+            if (act == 1) {
+                g_eng.paused = !g_eng.paused;
+                if (!g_eng.paused) g_eng.seek_fade = 256;
+            }
             else if (act == 3) { target = g_eng.cur_frame - skip; do_seek = 1; }
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
@@ -8297,7 +8323,10 @@ int main(int argc, char *argv[]) {
             did_seek = 1;
         }
         g_seek_to = -1.0;
-        if (did_seek) mpris_seeked();
+        if (did_seek) {
+            g_eng.seek_fade = 256;
+            mpris_seeked();
+        }
         if (g_open_uri_path[0]) to_load = g_open_uri_path;
 
         conv_poll(&g_conv);
