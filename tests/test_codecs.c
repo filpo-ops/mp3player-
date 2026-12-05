@@ -1,0 +1,169 @@
+/* Encoders and decoders checked against each other: the lossless formats must
+ * give back every sample exactly, MP3 must keep the pitch and the level. */
+#include "test.h"
+#include "convert.h"
+#include "mp3dec.h"
+#include "track.h"
+#include "writer.h"
+
+#define RATE 44100
+
+/* A test signal, 24-bit in int32: a chord, then silence, then full-scale
+ * noise, then a square wave at the limits, so the FLAC encoder meets every
+ * kind of subframe and the converters every extreme */
+static int32_t *make_signal(long n, int channels, int bits) {
+    int32_t *s = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * channels));
+    uint32_t seed = 12345;
+    int32_t top = (1 << 23) - 1;
+    for (long i = 0; i < n; i++) {
+        for (int c = 0; c < channels; c++) {
+            double t = (double)i / RATE;
+            int32_t v;
+            long part = i * 4 / n;
+            if (part == 0) v = (int32_t)(top * 0.3 * (sin(2 * M_PI * 220 * t) + 0.5 * sin(2 * M_PI * (330 + 110 * c) * t)));
+            else if (part == 1) v = 0;
+            else if (part == 2) { seed = seed * 1664525u + 1013904223u; v = (int32_t)(seed >> 8) - (1 << 23); }
+            else v = ((i / 50) & 1) ? top : -top - 1;
+            if (bits == 16) v = (v >> 8) * 256;   /* what 16 bits can hold */
+            s[i * channels + c] = v;
+        }
+    }
+    return s;
+}
+
+static void write_file(const char *path, int format, int channels, int bits, const int32_t *pcm, long n,
+                       int kbps, const char *artist, const char *song) {
+    Writer w;
+    if (!writer_open(&w, path, format, channels, RATE, bits, kbps, artist, song)) { CHECK(0, "cannot write %s", path); return; }
+    for (long i = 0; i < n; i += 1152) writer_push(&w, pcm + i * channels, (int)(n - i < 1152 ? n - i : 1152));
+    CHECK(writer_close(&w), "closing %s", path);
+}
+
+/* Every sample of a file, 24-bit, interleaved; the count per channel in *n */
+static int32_t *read_file(const char *path, Track *t, long *n) {
+    memset(t, 0, sizeof(*t));
+    *n = 0;
+    if (!load_track(path, t)) return NULL;
+    Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    int32_t *all = (int32_t *)malloc(sizeof(int32_t) * (size_t)((t->total_frames + 1) * 1152 * t->channels));
+    static int32_t blk[1152 * 2];
+    for (int f = 0; f < t->total_frames; f++) {
+        int got = track_read_block(t, dec, f, blk);
+        memcpy(all + *n * t->channels, blk, sizeof(int32_t) * (size_t)(got * t->channels));
+        *n += got;
+    }
+    free(dec);
+    return all;
+}
+
+static void lossless_round_trip(int format, const char *ext, int channels, int bits) {
+    char name[64];
+    snprintf(name, sizeof(name), "rt_%dch_%d%s", channels, bits, ext);
+    const char *path = test_tmp(name);
+    long n = RATE * 2 + 777;   /* not a whole number of blocks */
+    int32_t *in = make_signal(n, channels, bits);
+    write_file(path, format, channels, bits, in, n, 0, "An Artist", "A Song");
+    Track t;
+    long got;
+    int32_t *out = read_file(path, &t, &got);
+    CHECK(out != NULL, "%s does not load", name);
+    if (out) {
+        CHECK(t.sample_rate == RATE && t.channels == channels && t.bits == bits,
+              "%s: %d Hz %d ch %d bits", name, t.sample_rate, t.channels, t.bits);
+        CHECK(got == n && t.total_samples == n, "%s: %ld samples back, %ld in", name, got, n);
+        long diff = -1;
+        for (long i = 0; i < n * channels && i < got * channels; i++)
+            if (out[i] != in[i]) { diff = i; break; }
+        CHECK(diff < 0, "%s: sample %ld differs: %d, not %d", name, diff, diff >= 0 ? out[diff] : 0, diff >= 0 ? in[diff] : 0);
+        CHECK(!strcmp(t.artist, "An Artist") && !strcmp(t.song, "A Song"),
+              "%s: tags read back as '%s' / '%s'", name, t.artist, t.song);
+    }
+    free(in);
+    free(out);
+    track_free(&t);
+}
+
+/* Pitch of a channel from its zero crossings, over the samples from..to */
+static double pitch(const int32_t *s, int channels, int c, long from, long to) {
+    long crossings = 0;
+    for (long i = from + 1; i < to; i++)
+        if ((s[(i - 1) * channels + c] < 0) != (s[i * channels + c] < 0)) crossings++;
+    return crossings * 0.5 * RATE / (double)(to - from);
+}
+
+static double rms(const int32_t *s, int channels, int c, long from, long to) {
+    double sum = 0;
+    for (long i = from; i < to; i++) sum += (double)s[i * channels + c] * s[i * channels + c];
+    return sqrt(sum / (double)(to - from));
+}
+
+static void mp3_round_trip(int channels, int kbps) {
+    long n = RATE * 3;
+    int32_t *in = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * channels));
+    const double freq[2] = { 440.0, 1000.0 };
+    for (long i = 0; i < n; i++)
+        for (int c = 0; c < channels; c++)
+            in[i * channels + c] = (int32_t)(0.5 * ((1 << 23) - 1) * sin(2 * M_PI * freq[c] * i / RATE));
+    char name[64];
+    snprintf(name, sizeof(name), "sine_%dch_%d.mp3", channels, kbps);
+    const char *path = test_tmp(name);
+    write_file(path, FMT_MP3, channels, 16, in, n, kbps, "Mp3 Artist", "Mp3 Song");
+    Track t;
+    long got;
+    int32_t *out = read_file(path, &t, &got);
+    CHECK(out != NULL, "%s does not load", name);
+    if (out) {
+        CHECK(t.sample_rate == RATE && t.channels == channels, "%s: %d Hz %d ch", name, t.sample_rate, t.channels);
+        CHECK(got >= n && got < n + 3 * 1152, "%s: %ld samples back, %ld in", name, got, n);
+        for (int c = 0; c < channels; c++) {
+            double p = pitch(out, channels, c, RATE / 2, RATE * 5 / 2);
+            double level = 20 * log10(rms(out, channels, c, RATE / 2, RATE * 5 / 2) / rms(in, channels, c, RATE / 2, RATE * 5 / 2));
+            CHECK(fabs(p - freq[c]) < 2.0, "%s ch %d: pitch %.1f Hz, not %.0f", name, c, p, freq[c]);
+            CHECK(fabs(level) < 0.5, "%s ch %d: level off by %.2f dB", name, c, level);
+        }
+        CHECK(!strcmp(t.artist, "Mp3 Artist") && !strcmp(t.song, "Mp3 Song"),
+              "%s: tags read back as '%s' / '%s'", name, t.artist, t.song);
+    }
+    free(in);
+    free(out);
+    track_free(&t);
+}
+
+/* convert_file from one format to another keeps the samples (lossless) and the tags */
+static void conversions(void) {
+    long n = RATE + 100;
+    int32_t *in = make_signal(n, 2, 16);
+    const char *src = test_tmp("conv_src.flac");
+    write_file(src, FMT_FLAC, 2, 16, in, n, 0, "Conv Artist", "Conv Song");
+    static const int formats[3] = { FMT_WAV, FMT_AIFF, FMT_FLAC };
+    static const char *const names[3] = { "conv.wav", "conv.aiff", "conv2.flac" };
+    for (int k = 0; k < 3; k++) {
+        char err[96] = "";
+        const char *dst = test_tmp(names[k]);
+        CHECK(convert_file(src, dst, formats[k], 0, -1, err, sizeof(err)), "convert to %s: %s", names[k], err);
+        Track t;
+        long got;
+        int32_t *out = read_file(dst, &t, &got);
+        CHECK(out && got == n && !memcmp(out, in, sizeof(int32_t) * (size_t)(n * 2)), "%s: samples changed", names[k]);
+        CHECK(out && !strcmp(t.artist, "Conv Artist") && !strcmp(t.song, "Conv Song"),
+              "%s: tags read back as '%s' / '%s'", names[k], t.artist, t.song);
+        free(out);
+        track_free(&t);
+    }
+    free(in);
+}
+
+int main(void) {
+    init_dsp_tables();
+    for (int ch = 1; ch <= 2; ch++) {
+        for (int bits = 16; bits <= 24; bits += 8) {
+            lossless_round_trip(FMT_WAV, ".wav", ch, bits);
+            lossless_round_trip(FMT_AIFF, ".aiff", ch, bits);
+            lossless_round_trip(FMT_FLAC, ".flac", ch, bits);
+        }
+    }
+    mp3_round_trip(1, 96);
+    mp3_round_trip(2, 192);
+    conversions();
+    return test_done("codecs");
+}

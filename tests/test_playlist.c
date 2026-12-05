@@ -1,0 +1,213 @@
+/* The playlist: name order, file URLs, adding folders, and every way of walking it */
+#include "test.h"
+#include "engine.h"
+#include "playlist.h"
+
+static void touch(const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (f) fclose(f);
+}
+
+/* The labels of the list, joined with '|' */
+static const char *labels(void) {
+    static char out[512];
+    size_t n = 0;
+    out[0] = '\0';
+    for (int i = 0; i < g_pl.n && n + 120 < sizeof(out); i++) {
+        const char *slash = strrchr(g_pl.it[i].path, '/');
+        n += (size_t)snprintf(out + n, sizeof(out) - n, "%s%s", i ? "|" : "", slash ? slash + 1 : g_pl.it[i].path);
+    }
+    return out;
+}
+
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static int cmp(const void *a, const void *b) { return name_cmp(*(const char *const *)a, *(const char *const *)b); }
+
+int main(void) {
+    /* Natural order: numbers by value, letters without case */
+    const char *names[] = { "Track 10.mp3", "track 2.mp3", "Track 1.mp3", "b.wav", "A.flac", "track 02b.mp3" };
+    qsort(names, 6, sizeof(names[0]), cmp);
+    char joined[128] = "";
+    for (int i = 0; i < 6; i++) { strcat(joined, names[i]); strcat(joined, i < 5 ? "|" : ""); }
+    CHECK(!strcmp(joined, "A.flac|b.wav|Track 1.mp3|track 2.mp3|track 02b.mp3|Track 10.mp3"), "name order: %s", joined);
+
+    /* file:// URLs, as file managers drop them */
+    char path[1024];
+    const char *url = "file:///home/me/My%20Song%E2%99%AA.mp3";
+    CHECK(url_to_path(url, strlen(url), path, sizeof(path)) && !strcmp(path, "/home/me/My Song\xE2\x99\xAA.mp3"), "url: '%s'", path);
+    url = "file://localhost/x.flac";
+    CHECK(url_to_path(url, strlen(url), path, sizeof(path)) && !strcmp(path, "/x.flac"), "url with a host: '%s'", path);
+    url = "http://example.com/x.mp3";
+    CHECK(!url_to_path(url, strlen(url), path, sizeof(path)), "an http URL is not a file");
+    url = "file:///100%25.mp3";
+    CHECK(url_to_path(url, strlen(url), path, sizeof(path)) && !strcmp(path, "/100%.mp3"), "escaped percent: '%s'", path);
+
+    /* A folder: playable files in name order, hidden and other files left out, subfolders when deep */
+    char dir[640];
+    snprintf(dir, sizeof(dir), "%s", test_tmp("music"));
+    mkdir(dir, 0700);
+    static const char *const FILES[] = { "10 End.flac", "01 Intro.mp3", "2 Middle.wav", "notes.txt", ".hidden.mp3" };
+    for (int i = 0; i < 5; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, FILES[i]);
+        touch(path);
+    }
+    char sub[800];
+    snprintf(sub, sizeof(sub), "%s/Disc 2", dir);
+    mkdir(sub, 0700);
+    snprintf(path, sizeof(path), "%s/1 More.aiff", sub);
+    touch(path);
+    pl_clear();
+    CHECK(pl_add_path(dir, 0, 1, 0) == 3, "counting a folder, not deep");
+    CHECK(g_pl.n == 0, "counting adds nothing");
+    CHECK(pl_add_path(dir, 1, 0, 0) == 4, "adding a folder and its subfolder");
+    CHECK(!strcmp(labels(), "01 Intro.mp3|2 Middle.wav|10 End.flac|1 More.aiff"), "folder order: %s", labels());
+
+    /* An M3U8 list: a byte order mark, Windows line ends and backslashes, a file URL,
+     * a Latin-1 name, a stream and a missing file passed over, and the labels and
+     * lengths of #EXTINF lines */
+    char lname[800], text[2048], latin[800];
+    snprintf(latin, sizeof(latin), "%s/Sigur R\xC3\xB3s.mp3", dir);
+    touch(latin);
+    snprintf(lname, sizeof(lname), "%s/list.m3u8", dir);
+    snprintf(text, sizeof(text), "\xEF\xBB\xBF#EXTM3U\r\n#EXTINF:123,Artist - Song\r\n10 End.flac\r\n"
+             "#EXTINF:-1 tvg-name=\"a,b\",Radio\r\nhttp://example.com/stream.mp3\r\n\r\nDisc 2\\1 More.aiff\r\n"
+             "file://%s/01%%20Intro.mp3\r\nmissing.mp3\r\nSigur R\xF3s.mp3\r\n", dir);
+    write_file(lname, text);
+    pl_clear();
+    CHECK(pl_add_path(lname, 1, 1, 0) == 4 && g_pl.n == 0, "counting a list");
+    CHECK(pl_add_path(lname, 1, 0, 0) == 4, "adding a list");
+    CHECK(!strcmp(labels(), "10 End.flac|1 More.aiff|01 Intro.mp3|Sigur R\xC3\xB3s.mp3"), "list order: %s", labels());
+    CHECK(g_pl.n == 4 && !strcmp(g_pl.it[0].label, "Artist - Song") && g_pl.it[0].secs == 123, "#EXTINF: '%s' %d",
+          g_pl.it[0].label, g_pl.it[0].secs);
+    CHECK(g_pl.n == 4 && !strcmp(g_pl.it[1].label, "1 More") && g_pl.it[1].secs == -1,
+          "a stream's label stays with it: '%s'", g_pl.it[1].label);
+    pl_clear();
+    CHECK(pl_add_path(dir, 1, 0, 0) == 5, "a folder leaves out the list in it");
+
+    /* PLS, with a path from the root; and a list naming itself and another list stops */
+    char pname[800], sname[800];
+    snprintf(pname, sizeof(pname), "%s/radio.pls", dir);
+    snprintf(text, sizeof(text), "[playlist]\nFile1=2 Middle.wav\nTitle1=Mid\nLength1=42\nFile2=%s/01 Intro.mp3\n"
+             "NumberOfEntries=2\nVersion=2\n", dir);
+    write_file(pname, text);
+    pl_clear();
+    CHECK(pl_add_path(pname, 1, 0, 0) == 2 && !strcmp(labels(), "2 Middle.wav|01 Intro.mp3"), "PLS: %s", labels());
+    CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].label, "Mid") && g_pl.it[0].secs == 42 && g_pl.it[1].secs == -1,
+          "PLS title and length: '%s' %d", g_pl.it[0].label, g_pl.it[0].secs);
+    snprintf(sname, sizeof(sname), "%s/self.m3u", dir);
+    write_file(sname, "self.m3u\nradio.pls\n");
+    pl_clear();
+    int got = pl_add_path(sname, 1, 0, 0);
+    CHECK(got > 0 && got <= 16 && g_pl.n == got, "a list naming itself: %d tracks", got);
+
+    /* Saving: names from the list's folder (a ./ before one that looks like a
+     * comment), the rest whole; read back, the same list */
+    char hit[800], outside[800], saved[800], dir_common[1024];
+    snprintf(hit, sizeof(hit), "%s/#1 Hit.mp3", dir);
+    snprintf(outside, sizeof(outside), "%s", test_tmp("outside.flac"));
+    snprintf(saved, sizeof(saved), "%s/saved.m3u8", dir);
+    touch(hit);
+    touch(outside);
+    pl_clear();
+    snprintf(path, sizeof(path), "%s/01 Intro.mp3", dir);
+    pl_append(path);
+    pl_append(hit);
+    snprintf(path, sizeof(path), "%s/Disc 2/1 More.aiff", dir);
+    pl_append(path);
+    snprintf(g_pl.it[0].label, sizeof(g_pl.it[0].label), "A - B");
+    g_pl.it[0].secs = 61;
+    pl_common_dir(dir_common, sizeof(dir_common));
+    CHECK(!strcmp(dir_common, dir), "common folder: '%s'", dir_common);
+    pl_append(outside);
+    pl_common_dir(dir_common, sizeof(dir_common));
+    CHECK(!strcmp(dir_common, t_dir), "common folder with one outside: '%s'", dir_common);
+    CHECK(pl_save_m3u(saved) == 4, "saving four tracks");
+    FILE *f = fopen(saved, "rb");
+    size_t len = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+    if (f) fclose(f);
+    text[len] = '\0';
+    char want[2048];
+    snprintf(want, sizeof(want), "#EXTM3U\n#EXTINF:61,A - B\n01 Intro.mp3\n#EXTINF:-1,#1 Hit\n./#1 Hit.mp3\n"
+             "#EXTINF:-1,1 More\nDisc 2/1 More.aiff\n#EXTINF:-1,outside\n%s\n", outside);
+    CHECK(!strcmp(text, want), "the saved list:\n%s", text);
+    pl_clear();
+    CHECK(pl_add_path(saved, 1, 0, 0) == 4 && g_pl.n == 4 && !strcmp(g_pl.it[1].path, hit) &&
+          !strcmp(g_pl.it[3].path, outside) && g_pl.it[0].secs == 61 && !strcmp(g_pl.it[0].label, "A - B"),
+          "read back: %s", labels());
+    unlink(hit);
+    unlink(saved);
+
+    /* Opening a list makes it the list, from its first track */
+    pl_set_folder(pname);
+    CHECK(g_pl.n == 2 && g_pl.cur == 0, "opening a list: %d items, at %d", g_pl.n, g_pl.cur);
+    unlink(lname);
+    unlink(pname);
+    unlink(sname);
+    unlink(latin);
+    unlink(path);
+
+    rmdir(sub);
+    for (int i = 0; i < 5; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, FILES[i]);
+        unlink(path);
+    }
+    rmdir(dir);
+
+    /* Walking a list of five */
+    pl_clear();
+    for (int i = 0; i < 5; i++) {
+        snprintf(path, sizeof(path), "/m/%d.mp3", i);
+        pl_append(path);
+    }
+    g_shuffle = 0;
+    g_repeat = REPEAT_OFF;
+    g_pl.cur = 3;
+    CHECK(pl_walk(1, 1, 1) == 4, "next");
+    CHECK(pl_walk(1, 1, 0) == -1, "repeat off: the end of the list stops");
+    CHECK(pl_walk(1, 0, 0) == 0, "asked for by hand, next wraps around");
+    g_repeat = REPEAT_ALL;
+    CHECK(pl_walk(1, 1, 0) == 0, "repeat all: the end goes back to the start");
+    CHECK(pl_walk(-1, 0, 1) == 3, "previous");
+    g_pl.it[4].bad = 1;
+    CHECK(pl_walk(1, 1, 0) == 0, "an unreadable file is stepped over");
+    g_pl.it[4].bad = 0;
+
+    /* Removing the playing item: next is the one after where it was */
+    g_pl.cur = 2;
+    pl_remove(2);
+    CHECK(g_pl.cur == -1 && g_pl.n == 4, "removed the playing item");
+    CHECK(pl_walk(1, 0, 0) == 2 && !strcmp(g_pl.it[2].path, "/m/3.mp3"), "after removal, next is /m/3");
+    CHECK(pl_walk(-1, 0, 0) == 1 && !strcmp(g_pl.it[1].path, "/m/1.mp3"), "after removal, previous is /m/1");
+
+    /* Shuffle: the playing item opens the first round, so three steps meet the
+     * other three; then every round is all four, never starting with the item
+     * the last one ended on */
+    g_shuffle = 1;
+    g_repeat = REPEAT_ALL;
+    g_pl.cur = 0;
+    int last = 0;
+    for (int round = 0; round < 4; round++) {
+        int seen[4] = { 0 }, ok = 1, first = -1;
+        for (int k = 0; k < (round ? 4 : 3); k++) {
+            int i = pl_walk(1, 1, 1);
+            if (i < 0 || i >= 4) { ok = 0; break; }
+            if (k == 0) first = i;
+            seen[i]++;
+        }
+        if (round == 0) seen[0]++;
+        CHECK(ok && seen[0] == 1 && seen[1] == 1 && seen[2] == 1 && seen[3] == 1,
+              "shuffle round %d: %d %d %d %d", round, seen[0], seen[1], seen[2], seen[3]);
+        CHECK(first != last, "shuffle round %d starts with %d, the item just played", round, first);
+        last = g_pl.cur;
+    }
+    g_repeat = REPEAT_OFF;
+    int steps = 0;
+    while (pl_walk(1, 1, 1) >= 0 && steps < 10) steps++;
+    CHECK(steps < 4, "shuffle with repeat off stops at the end of a round (%d steps)", steps);
+    pl_clear();
+    return test_done("playlist");
+}

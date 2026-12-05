@@ -1,0 +1,140 @@
+/* ID3v2 tags built byte by byte, in each version and text encoding, then read */
+#include "test.h"
+#include "tags.h"
+
+typedef struct { uint8_t b[4096]; size_t n; } Buf;
+
+static void put(Buf *t, const void *p, size_t n) { memcpy(t->b + t->n, p, n); t->n += n; }
+static void put_byte(Buf *t, uint8_t v) { t->b[t->n++] = v; }
+
+static void put_size(Buf *t, size_t v, int syncsafe) {
+    for (int i = 3; i >= 0; i--) put_byte(t, (uint8_t)(syncsafe ? (v >> (7 * i)) & 0x7F : (v >> (8 * i)) & 0xFF));
+}
+
+/* A frame: id, then body (n bytes), in version ver's layout */
+static void frame(Buf *t, int ver, const char *id, const void *body, size_t n) {
+    if (ver == 2) {
+        put(t, id, 3);
+        put_byte(t, (uint8_t)(n >> 16)); put_byte(t, (uint8_t)(n >> 8)); put_byte(t, (uint8_t)n);
+    } else {
+        put(t, id, 4);
+        put_size(t, n, ver == 4);
+        put_byte(t, 0); put_byte(t, 0);
+    }
+    put(t, body, n);
+}
+
+/* A text frame: an encoding byte, then the bytes as given */
+static void text(Buf *t, int ver, const char *id, uint8_t enc, const void *s, size_t n) {
+    uint8_t body[512];
+    body[0] = enc;
+    memcpy(body + 1, s, n);
+    frame(t, ver, id, body, n + 1);
+}
+
+/* The 10-byte header in front of frames already in f */
+static void finish(Buf *out, int ver, int flags, const Buf *f) {
+    out->n = 0;
+    put(out, "ID3", 3);
+    put_byte(out, (uint8_t)ver); put_byte(out, 0); put_byte(out, (uint8_t)flags);
+    put_size(out, f->n, 1);
+    put(out, f->b, f->n);
+}
+
+static void parse(const Buf *t, char *artist, char *title, ExtraTags *x, size_t *end) {
+    memset(x, 0, sizeof(*x));
+    artist[0] = title[0] = '\0';
+    *end = parse_id3v2(t->b, t->n, artist, 64, title, 64, x);
+}
+
+int main(void) {
+    Buf f, t;
+    char artist[64], title[64];
+    ExtraTags x;
+    size_t end;
+
+    /* v2.3: UTF-16 with a byte order mark, Latin-1, a track number, ReplayGain and a picture */
+    f.n = 0;
+    static const uint8_t cafe16[] = { 0xFF, 0xFE, 'C', 0, 'a', 0, 'f', 0, 0xE9, 0, 0, 0 };
+    text(&f, 3, "TIT2", 1, cafe16, sizeof(cafe16));
+    text(&f, 3, "TPE1", 0, "Bj\xF6rk", 5);
+    text(&f, 3, "TALB", 0, "Album", 5);
+    text(&f, 3, "TRCK", 0, "3/12", 4);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0-6.50 dB", 30);
+    static const uint8_t apic[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'j', 'p', 'e', 'g', 0, 3, 'c', 0, 0xFF, 0xD8, 0xFF, 0xE0 };
+    frame(&f, 3, "APIC", apic, sizeof(apic));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(end == t.n, "v2.3: tag ends at %zu, not %zu", end, t.n);
+    CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "v2.3 ASCII: '%s' / '%s'", title, artist);
+    CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk"), "v2.3 UTF-8: '%s' / '%s'", x.title, x.artist);
+    CHECK(!strcmp(x.album, "Album") && x.track_no == 3, "v2.3: album '%s', track %d", x.album, x.track_no);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain + 6.5f) < 0.01f, "v2.3: ReplayGain %d %.2f", x.has_replay_gain, x.replay_gain);
+    CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
+          "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
+
+    /* v2.4: syncsafe frame sizes, UTF-8 and big-endian UTF-16 without a BOM */
+    f.n = 0;
+    text(&f, 4, "TIT2", 3, "\xE2\x99\xAA Song", 8);
+    static const uint8_t utf16be[] = { 0, 'Z', 0, 0xFC, 0, 'r', 0, 'i', 0, 'c', 0, 'h' };
+    text(&f, 4, "TPE1", 2, utf16be, sizeof(utf16be));
+    uint8_t big[300];
+    memset(big, 'a', sizeof(big));
+    text(&f, 4, "TALB", 0, big, sizeof(big));   /* longer than 127: the size is syncsafe */
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(x.title, "\xE2\x99\xAA Song") && !strcmp(title, "? Song"), "v2.4: title '%s' / '%s'", x.title, title);
+    CHECK(!strcmp(x.artist, "Z\xC3\xBCrich") && !strcmp(artist, "Zurich"), "v2.4: artist '%s' / '%s'", x.artist, artist);
+    CHECK(strlen(x.album) == 255 && x.album[0] == 'a', "v2.4: long album cut to %zu", strlen(x.album));
+
+    /* v2.2: three-letter frames */
+    f.n = 0;
+    text(&f, 2, "TT2", 0, "Old", 3);
+    text(&f, 2, "TP1", 0, "Tag", 3);
+    finish(&t, 2, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "Old") && !strcmp(artist, "Tag"), "v2.2: '%s' / '%s'", title, artist);
+
+    /* An extended header (v2.3: its size, then that many bytes) is stepped over */
+    Buf ext;
+    ext.n = 0;
+    put_size(&ext, 6, 0);
+    put(&ext, "\0\0\0\0\0\0", 6);
+    f.n = 0;
+    put(&f, ext.b, ext.n);
+    text(&f, 3, "TIT2", 0, "After", 5);
+    finish(&t, 3, 0x40, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "After"), "extended header: title '%s'", title);
+
+    /* Padding after the frames ends them; a frame running past the tag is ignored */
+    f.n = 0;
+    text(&f, 3, "TIT2", 0, "Padded", 6);
+    memset(f.b + f.n, 0, 100);
+    f.n += 100;
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "Padded") && end == t.n, "padding: '%s', end %zu of %zu", title, end, t.n);
+    f.n = 0;
+    text(&f, 3, "TIT2", 0, "Whole", 5);
+    text(&f, 3, "TPE1", 0, "Cut short", 9);
+    finish(&t, 3, 0, &f);
+    t.n -= 4;
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "Whole") && artist[0] == '\0' && end == t.n, "truncated: '%s' / '%s'", title, artist);
+
+    /* Not a tag at all */
+    memcpy(t.b, "ID2", 3);
+    parse(&t, artist, title, &x, &end);
+    CHECK(end == 0, "not a tag: end %zu", end);
+
+    /* The text helpers on their own */
+    char out[16];
+    text_utf8((const uint8_t *)"Na\xC3\xAFve \xE2\x80\x99s", 11, out, sizeof(out));
+    CHECK(!strcmp(out, "Naive 's"), "text_utf8: '%s'", out);
+    utf8_copy((const uint8_t *)"ok\xFF\xC3", 4, out, sizeof(out));
+    CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
+    utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
+    CHECK(!strcmp(out, "\xE2\x99\xAA\xE2\x99\xAA"), "utf8_copy does not split a character: %zu bytes", strlen(out));
+    return test_done("tags");
+}

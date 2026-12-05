@@ -1,0 +1,344 @@
+/* The two frames the window shows: the full player and the mini bar, drawn from the playback state */
+#include "screen.h"
+#include "pixel_art.h"
+#include "art.h"
+#include "browser.h"
+#include "controls.h"
+#include "convert.h"
+#include "cover.h"
+#include "gui.h"
+#include "panels.h"
+#include "playlist.h"
+#include "plpanel.h"
+#include "engine.h"
+#include "sound.h"
+#include "tempo.h"
+
+typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
+
+/* The listening modes that are on, for the title bar ("" when none): "// SLEEP 29M" */
+static void modes_text(char *out, size_t max) {
+    size_t n = 0;
+    out[0] = '\0';
+    if (g_eng.sleep_at > 0) {
+        int left = (int)ceil((g_eng.sleep_at - now_seconds()) / 60.0);
+        n += (size_t)snprintf(out + n, max - n, "%sSLEEP %dM", n ? "  " : "// ", left > 0 ? left : 0);
+    } else if (g_eng.sleep_end) {
+        n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
+    }
+    if (g_eng.speed_step) n += (size_t)snprintf(out + n, max - n, "%s%gX", n ? "  " : "// ", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
+    if (g_eng.xfade) n += (size_t)snprintf(out + n, max - n, "%sFADE %dS", n ? "  " : "// ", g_eng.xfade);
+    if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
+    (void)n;
+}
+
+/* Where the A-B loop's ends fall on the seek bar, 0 to 1; -1 when not set */
+static void loop_ends(int total_frames, float *a, float *b) {
+    int on = g_eng.loop_state && total_frames > 0;
+    *a = on ? (float)g_eng.loop_a / total_frames : -1.0f;
+    *b = on && g_eng.loop_state == 2 ? (float)g_eng.loop_b / total_frames : -1.0f;
+}
+
+void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
+                             int cur_frame, int total_frames, int paused, int picking) {
+    static GuiStar stars[110];
+    static int16_t trace[3][160]; /* oscilloscope, newest first: older traces fade out */
+    static int ready;
+    if (!ready) {
+        ready = 1;
+        uint32_t seed = 0x2077u;
+        for (int i = 0; i < 110; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            stars[i].x = (int16_t)(PANEL_X + 6 + ((seed >> 8) % (PANEL_W - 12)) / 2 * 2);
+            seed = seed * 1664525u + 1013904223u;
+            stars[i].y = (int16_t)(PANEL_Y + 34 + ((seed >> 8) % (PANEL_H - 70)) / 2 * 2);
+            stars[i].phase = (uint8_t)(seed >> 24);
+            stars[i].big = (seed & 0x700) == 0;
+        }
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 160; j++) trace[i][j] = (int16_t)(PANEL_Y + 191);
+        art_dish();
+        art_ground();
+    }
+    /* Animations step on the wall clock, 20 ticks per second, paused or not */
+    double now = now_seconds();
+    unsigned tick = (unsigned)(now * 20.0);
+    if (g_pressed_frames > 0) g_pressed_frames--;
+    spectrum_update(dec);
+    const int ox = PANEL_X, oy = PANEL_Y;
+    memset(g_fb, 0, sizeof(g_fb));
+
+    /* Hard pixel drop shadow, helmet-metal frame, night sky over the moon */
+    gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
+    gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
+    gui_rect(ox + 2, oy + 2, PANEL_W - 4, PANEL_H - 4, C_RIM_LO);
+    gui_rect(ox + 2, oy + 2, PANEL_W - 6, PANEL_H - 6, C_RIM);
+    gui_dither_vgrad(ox + 4, oy + 4, PANEL_W - 8, PANEL_H - 8, C_VOID, C_SKY);
+    for (int i = 0; i < 110; i++) {
+        int t = (int)((tick + stars[i].phase) & 63);
+        gui_rect(stars[i].x, stars[i].y, 2, 2, (t < 6) ? C_WHITE : (stars[i].phase & 1) ? C_DIM : C_PANEL_HI);
+        if (stars[i].big && t < 6) gui_sparkle(stars[i].x + 1, stars[i].y + 1, 2, C_CYAN, C_WHITE);
+    }
+    gui_bitmap(g_ground, GROUND_W, GROUND_H, ox + 4, oy + PANEL_H - 4 - GROUND_H * 2, 2);
+
+    /* Title bar; clicking anywhere that is not a control drags the window */
+    gui_rect(ox + 4, oy + 4, PANEL_W - 8, 26, C_TITLEBAR);
+    gui_rect(ox + 4, oy + 30, PANEL_W - 8, 2, C_YELLOW);
+    gui_text(ox + 48, oy + 13, "MP3 PLAYER", C_WHITE, 1);
+    /* After the name, the listening modes that are on, if any */
+    char modes[64];
+    modes_text(modes, sizeof(modes));
+    if (modes[0]) {
+        gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+    } else {
+        gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
+        for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+    }
+    int push = gui_button(&R_MIN, &BTN_DARK);
+    gui_icon(&ICON_MIN, R_MIN.x + 6 + push, R_MIN.y + 4 + push, C_ICE, 2);
+    push = gui_button(&R_CLOSE, &BTN_RED);
+    gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
+
+    /* Header: "ARTIST - TITLE" splits into a big title over the artist line */
+    gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
+    const char *title = trk->title, *dash = strstr(title, " - ");
+    char artist[100] = "", name[170];
+    if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
+    snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
+    if (g_albumart.ok) {
+        gui_rect(R_ART.x - 2, R_ART.y - 2, R_ART.w + 4, R_ART.h + 4, gui_hover(&R_ART) ? C_YELLOW : C_PANEL_HI);
+        gui_bitmap(g_albumart.thumb, ART_THUMB, ART_THUMB, R_ART.x, R_ART.y, 2);
+    }
+    const int text_x = g_albumart.ok ? ox + 98 : ox + 26, text_w = g_albumart.ok ? 364 : 436;
+    gui_marquee(text_x, oy + 50, text_w, name, C_WHITE, 2, (tick % 120 < 2) ? 3 : 1, tick);
+    g_clip = (GuiRect){ text_x, oy + 72, text_w, 12 };
+    gui_text(text_x, oy + 74, artist[0] ? artist : "UNKNOWN ARTIST", artist[0] ? C_CYAN : C_MUTED, 1);
+    g_clip = FULL_CLIP;
+
+    char kbps[16], khz[16];
+    snprintf(kbps, sizeof(kbps), "%d KBPS", trk->path[0] ? trk->kbps : hdr->bitrate / 1000);
+    if (hdr->sample_rate % 1000) snprintf(khz, sizeof(khz), "%d.%d KHZ", hdr->sample_rate / 1000, hdr->sample_rate % 1000 / 100);
+    else                         snprintf(khz, sizeof(khz), "%d KHZ", hdr->sample_rate / 1000);
+    const char *mode = (hdr->channels == 1) ? "MONO" : (hdr->channel_mode == 2 ? "DUAL CHANNEL" : "STEREO");
+    if (hdr->channel_mode == 1) {
+        if (g_albumart.ok) /* the picture takes up room in this row */
+            mode = (hdr->mode_ext == 3) ? "JOINT MS+IS" : (hdr->mode_ext == 2) ? "JOINT MS" :
+                   (hdr->mode_ext == 1) ? "JOINT IS" : "JOINT";
+        else
+            mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
+                   (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
+    }
+    int chip_x = gui_chip(text_x, oy + 96, trk->kind, C_MUTED, 0);
+    chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
+    chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
+    chip_x = gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
+    if (trk->has_replay_gain && g_replay_gain) {
+        char rg_buf[16];
+        snprintf(rg_buf, sizeof(rg_buf), "RG %+.1fDB", trk->replay_gain);
+        chip_x = gui_chip(chip_x, oy + 96, rg_buf, C_CYAN, 0);
+    }
+
+    /* Transport state, flush right: a live three-band meter while playing, or a
+     * moment's notice after a volume or mode change */
+    const char *state = (now < g_osd_until) ? g_osd : picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
+    int state_x = text_x + text_w - SMALL_W(state) - 12;
+    if (state == g_osd) gui_chip(state_x, oy + 96, state, C_CYAN, 1);
+    else if (picking) gui_chip(state_x, oy + 96, state, C_CYAN, 0);
+    else if (paused) {
+        gui_chip(state_x, oy + 96, state, C_YELLOW, 0);
+        if ((tick >> 3) & 1) gui_rect(state_x + 2, oy + 98, SMALL_W(state) + 8, 10, C_PANEL_LO);
+    } else {
+        gui_chip(state_x, oy + 96, state, C_YELLOW, 1);
+        static const int METER_BANDS[3] = { 1, 6, 14 };
+        for (int i = 0; i < 3; i++) {
+            int mh = 1 + (int)(g_spec_bar[METER_BANDS[i]] * 7.0f / SPEC_SEGS);
+            gui_rect(state_x + 6 + i * 4, oy + 96 + 11 - mh, 2, mh, C_OUTLINE);
+        }
+    }
+
+    int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    if (g_conv.open) {
+        gui_converter(trk, tick);
+    } else if (g_pl_open) {
+        gui_playlist(cur_sec);
+    } else if (g_fbrowse.open) {
+        gui_file_browser();
+    } else if (g_eq_open) {
+        gui_equalizer();
+    } else {
+        /* Left Panel: the spectrum, or the cover at its biggest */
+        if (g_albumart.ok && g_albumart.show_big) gui_cover_panel(trk);
+        else                                      gui_spectrum_panel();
+
+        /* Right Panel: oscilloscope with phosphor afterglow */
+        gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
+        gui_heading(ox + 376, oy + 143, 320, "WAVEFORM", trk->format == FMT_MP3 ? "IMDCT > PCM OUT" : "PCM OUT");
+        gui_screen(ox + 374, oy + 158, 324, 66);
+        const int cy = oy + 191;
+        for (int gx = ox + 376; gx < ox + 696; gx += 4) gui_rect(gx, cy, 2, 2, C_SEG_OFF);
+        for (int gx = ox + 416; gx < ox + 696; gx += 40)
+            for (int gy = oy + 163; gy < oy + 221; gy += 6) gui_rect(gx, gy, 2, 2, C_SEG_OFF);
+        /* Trigger on a rising zero crossing so steady tones stand still on the screen */
+        const int16_t *pcm = dec->pcm_out;
+        int nch = hdr->channels, start = 0;
+        for (int i = 1; i < 480; i++)
+            if (pcm[(i - 1) * nch] < 0 && pcm[i * nch] >= 0) { start = i; break; }
+        memmove(trace[1], trace[0], sizeof(trace[0]) * 2);
+        for (int i = 0; i < 160; i++) {
+            int py = cy - pcm[(start + i * 4) * nch] / 1000;
+            if (py < cy - 28) py = cy - 28;
+            if (py > cy + 28) py = cy + 28;
+            trace[0][i] = (int16_t)(py & ~1);
+        }
+        g_clip = (GuiRect){ ox + 376, oy + 160, 320, 62 };
+        for (int i = 1; i < 160; i++) {
+            int x0 = ox + 376 + i * 2 - 2, x1 = x0 + 2;
+            gui_line(x0, trace[2][i - 1], x1, trace[2][i], C_SEG_OFF, 2);
+            gui_line(x0, trace[1][i - 1], x1, trace[1][i], C_BLUE_LO, 2);
+        }
+        for (int i = 1; i < 160; i++)
+            gui_line(ox + 375 + i * 2 - 2, trace[0][i - 1] - 1, ox + 375 + i * 2, trace[0][i] - 1, C_BLUE, 4);
+        for (int i = 1; i < 160; i++)
+            gui_line(ox + 376 + i * 2 - 2, trace[0][i - 1], ox + 376 + i * 2, trace[0][i], C_ICE, 2);
+        g_clip = FULL_CLIP;
+
+        /* Clock: elapsed time on a seven-segment LCD (blinking while paused), telemetry beside it */
+        gui_panel(ox + 364, oy + 240, 344, 70, C_PANEL, C_PANEL_HI, 8);
+        gui_screen(ox + 374, oy + 250, 126, 50);
+        int show = !paused || ((tick >> 3) & 1);
+        int digits[4] = { cur_sec / 600 % 10, cur_sec / 60 % 10, cur_sec % 60 / 10, cur_sec % 10 };
+        for (int i = 0; i < 4; i++) gui_lcd_digit(ox + 382 + i * 26 + (i >= 2 ? 10 : 0), oy + 257, show ? digits[i] : -1);
+        gui_rect(ox + 434, oy + 267, 4, 4, C_YELLOW);
+        gui_rect(ox + 434, oy + 279, 4, 4, C_YELLOW);
+
+        char length[16], frames[32], row3[24], row4[24];
+        fmt_time(length, sizeof(length), tot_sec);
+        snprintf(frames, sizeof(frames), "%d / %d", cur_frame, total_frames);
+        gui_readout(ox + 512, oy + 254, 184, "LENGTH", length, C_WHITE);
+        if (trk->format == FMT_MP3) {
+            snprintf(row3, sizeof(row3), "-%d B", dec->last_main_data_begin);
+            snprintf(row4, sizeof(row4), "%d / %d", dec->last_global_gain, dec->last_block_type);
+            gui_readout(ox + 512, oy + 266, 184, "FRAME", frames, C_CYAN);
+            gui_readout(ox + 512, oy + 278, 184, "BIT RESERVOIR", row3, C_YELLOW);
+            gui_readout(ox + 512, oy + 290, 184, "GAIN / BLOCK", row4, C_LIME);
+        } else {
+            if (trk->is_float) snprintf(row3, sizeof(row3), "32-BIT FLOAT");
+            else               snprintf(row3, sizeof(row3), "%d-BIT", trk->bits);
+            fmt_size(row4, sizeof(row4), (double)trk->size);
+            gui_readout(ox + 512, oy + 266, 184, "BLOCK", frames, C_CYAN);
+            gui_readout(ox + 512, oy + 278, 184, "BIT DEPTH", row3, C_YELLOW);
+            gui_readout(ox + 512, oy + 290, 184, "FILE SIZE", row4, C_LIME);
+        }
+    }
+
+    float loop_a, loop_b;
+    loop_ends(total_frames, &loop_a, &loop_b);
+    gui_seekbar(&R_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
+    gui_playback_modes();
+
+    /* Bottom transport bar: the play button is the one bright control */
+    char conv_label[16];
+    if (g_conv.state == CONV_RUNNING) snprintf(conv_label, sizeof(conv_label), "%d%%", conv_overall(&g_conv) / 10);
+    else                              snprintf(conv_label, sizeof(conv_label), "CONVERT");
+    gui_control(&R_PREV, &BTN_DARK, &ICON_PREV, "PREV", C_ICE, "P");
+    gui_control(&R_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, paused ? "PLAY" : "PAUSE", C_OUTLINE, "SPACE");
+    gui_control(&R_NEXT, &BTN_DARK, &ICON_NEXT, "NEXT", C_ICE, "N");
+    gui_control(&R_OPEN, g_fbrowse.open ? &BTN_LIT : &BTN_DARK, &ICON_EJECT, "OPEN", C_CYAN, "O");
+    gui_control(&R_LIST, g_pl_open ? &BTN_LIT : &BTN_DARK, &ICON_LIST, "LIST", C_YELLOW, "L");
+    gui_control(&R_EQ, g_eq_open ? &BTN_LIT : &BTN_DARK, &ICON_EQ, "EQ", C_CYAN, "E");
+    gui_control(&R_CONV, g_conv.open ? &BTN_LIT : &BTN_DARK, &ICON_CONVERT, conv_label, C_LIME, "C");
+    gui_control(&R_QUIT, &BTN_DARK, &ICON_POWER, NULL, C_PINK, "Q");
+
+    /* The art breaks out of the frame: helmet over the top-right edge, the
+     * turning Earth on the top-left corner, a moon boulder over the bottom-right,
+     * sparkles in the margin. Sparkles only change color and the Earth keeps its
+     * disc, so the window shape taken from frame one holds. */
+    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
+    art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
+    gui_sprite(&SPR_HERO, ox + 480, oy + 132 - SPR_HERO.h * 2, 2);
+    gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, ox - 20, oy - 24, 2);
+    gui_bitmap(g_dish, DISH_W + 2, DISH_H + 2, ox + 640, oy + 400, 2);
+    /* the beacon (outline offset of one sprite pixel) blinks pink */
+    gui_rect(ox + 640 + (g_dish_led_x + 1) * 2, oy + 400 + (g_dish_led_y + 1) * 2, 2, 2, (tick % 20 < 3) ? C_PINK : (tick % 20 < 5) ? C_RED_LO : METAL[3]);
+    static const int16_t SPARKLES[5][2] = {
+        { 64, -30 }, { 330, -40 }, { -18, 214 }, { PANEL_W + 16, 262 }, { 210, PANEL_H + 24 }
+    };
+    for (int i = 0; i < 5; i++) {
+        int t = (int)((tick / 4 + i * 5) % 12);
+        gui_sparkle(ox + SPARKLES[i][0], oy + SPARKLES[i][1], 4, t < 6 ? C_WHITE : C_CYAN, t < 3 ? C_PINK : C_WHITE);
+    }
+
+    /* A drag over the window: what letting go will do */
+    if (g_dnd_over) {
+        const char *text = g_pl_open ? "DROP TO ADD TO THE LIST" : "DROP TO PLAY";
+        int w = TEXT_W(text, 2) + 28, x = ox + (PANEL_W - w) / 2, y = oy + 190;
+        for (int i = 0; i < 2; i++) {
+            gui_rect(ox + 6 + i * 2, oy + 6 + i * 2, PANEL_W - 12 - i * 4, 2, C_YELLOW);
+            gui_rect(ox + 6 + i * 2, oy + PANEL_H - 8 - i * 2, PANEL_W - 12 - i * 4, 2, C_YELLOW);
+            gui_rect(ox + 6 + i * 2, oy + 6 + i * 2, 2, PANEL_H - 12 - i * 4, C_YELLOW);
+            gui_rect(ox + PANEL_W - 8 - i * 2, oy + 6 + i * 2, 2, PANEL_H - 12 - i * 4, C_YELLOW);
+        }
+        gui_rect(x, y, w, 36, C_OUTLINE);
+        gui_rect(x + 2, y + 2, w - 4, 32, C_YELLOW);
+        gui_text(x + 14, y + 11, text, C_OUTLINE, 2);
+    }
+}
+
+/* The minimized player, a single row: transport, title, seek bar, time, a small
+ * spectrum, and buttons to open a file, restore the full player, or quit */
+void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, int total_frames,
+                             int sample_rate, int paused) {
+    double now = now_seconds();
+    unsigned tick = (unsigned)(now * 20.0);
+    if (g_pressed_frames > 0) g_pressed_frames--;
+    spectrum_update(dec);
+    memset(g_fb, 0, sizeof(uint32_t) * GUI_W * BAR_H);
+
+    gui_rect(2, 0, BAR_W - 4, BAR_H, C_OUTLINE);
+    gui_rect(0, 2, BAR_W, BAR_H - 4, C_OUTLINE);
+    gui_rect(2, 2, BAR_W - 4, BAR_H - 4, C_RIM_LO);
+    gui_dither_vgrad(4, 4, BAR_W - 8, BAR_H - 8, C_VOID, C_TITLEBAR);
+    gui_rect(4, BAR_H - 6, BAR_W - 8, 2, C_YELLOW);
+    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
+    art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
+    gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, 7, 6, 1);
+
+    gui_control(&RB_PREV, &BTN_DARK, &ICON_PREV, NULL, C_ICE, NULL);
+    gui_control(&RB_PLAY, &BTN_YELLOW, paused ? &ICON_PLAY : &ICON_PAUSE, NULL, C_OUTLINE, NULL);
+    gui_control(&RB_NEXT, &BTN_DARK, &ICON_NEXT, NULL, C_ICE, NULL);
+
+    int rate = sample_rate ? sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
+    else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
+    float loop_a, loop_b;
+    loop_ends(total_frames, &loop_a, &loop_b);
+    gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
+    char now_str[16], total[20];
+    fmt_time(now_str, sizeof(now_str), cur_sec);
+    fmt_time(total, sizeof(total), tot_sec);
+    int show = !paused || ((tick >> 3) & 1);
+    if (show) gui_small(454, 28, now_str, C_WHITE);
+    gui_small(454 + SMALL_W(now_str) + 2, 28, "/", C_MUTED);
+    gui_small(454 + SMALL_W(now_str) + 10, 28, total, C_DIM);
+
+    /* Twelve-band LED spectrum: each column shows the louder of two subbands */
+    gui_screen(536, 6, 76, 32);
+    for (int b = 0; b < 12; b++) {
+        float v = fmaxf(g_spec_bar[2 * b], g_spec_bar[2 * b + 1]) * 9.0f / SPEC_SEGS;
+        int lit = (int)(v + 0.5f);
+        for (int k = 0; k < 9; k++) {
+            uint32_t col = (k >= lit) ? C_SEG_OFF : (k >= 7) ? C_PINK : (k >= 5) ? C_ICE : (k >= 3) ? C_CYAN : C_BLUE;
+            gui_rect(540 + b * 6, 33 - k * 3, 4, 2, col);
+        }
+    }
+    gui_control(&RB_OPEN, &BTN_DARK, &ICON_EJECT, NULL, C_CYAN, NULL);
+    gui_control(&RB_RESTORE, &BTN_DARK, &ICON_RESTORE, NULL, C_ICE, NULL);
+    gui_control(&RB_CLOSE, &BTN_RED, &ICON_CLOSE, NULL, C_WHITE, NULL);
+    if (g_dnd_over) {
+        gui_rect(2, 2, BAR_W - 4, 2, C_YELLOW);
+        gui_rect(2, BAR_H - 4, BAR_W - 4, 2, C_YELLOW);
+    }
+}
+
