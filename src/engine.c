@@ -84,6 +84,10 @@ void *engine_main(void *arg) {
                 g_eng.cur_frame = 0;
                 memset(&g_eng.dec, 0, sizeof(g_eng.dec));
             } else if (g_eng.next_ready) {
+                /* Straight on into the track read ahead. No fade in, and the equalizer
+                 * keeps its state unless the sound's format changes: music that runs
+                 * on across the join (a live album, a DJ mix) has no seam. */
+                int same = g_eng.next.sample_rate == t->sample_rate && g_eng.next.channels == t->channels;
                 track_free(t);
                 *t = g_eng.next;
                 memset(&g_eng.next, 0, sizeof(g_eng.next));
@@ -91,8 +95,10 @@ void *engine_main(void *arg) {
                 g_eng.cur_frame = 0;
                 g_eng.hdr = t->first_hdr;
                 memset(&g_eng.dec, 0, sizeof(g_eng.dec));
-                g_eng.seek_fade = 256;
-                eq_reset();
+                if (!same) {
+                    g_eng.seek_fade = 256;
+                    eq_reset();
+                }
                 g_eng.serial++;
                 g_eng.swaps++;
                 engine_wake_ui();
