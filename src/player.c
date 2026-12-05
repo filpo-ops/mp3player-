@@ -289,6 +289,228 @@ static int handle_mouse_click(int button, int mx, int my) {
     return 0;
 }
 
+/* The pointer moved: with the left button held (held), a drag along the volume
+ * wedge or an equalizer band goes on; without, it is over */
+static void handle_drag(int held) {
+    if (g_vol_drag) {
+        if (held) set_volume(volume_at(g_mouse_x));
+        else g_vol_drag = 0;
+    }
+    if (g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
+        if (held) {
+            int gain = (PANEL_Y + 222 - g_mouse_y) * 12 / 44;
+            if (gain > 12) gain = 12;
+            if (gain < -12) gain = -12;
+            g_eq.gain_db[g_eq_drag] = gain;
+            g_eq.dirty = 1;
+        } else {
+            g_eq_drag = -1;
+        }
+    }
+}
+
+/* A mouse button came up: any drag is over */
+static void handle_release(void) {
+    g_vol_drag = 0;
+    g_eq_drag = -1;
+}
+
+/* A key press, as an X keysym. An open panel or the search gets first look. */
+static void handle_key(uint32_t key) {
+    int bar = g_bar_mode;
+
+    if (g_pl_filtering && !bar) {
+        if (key == 0xFF1B) { /* Esc */
+            g_pl_filtering = 0;
+            g_pl_filter[0] = '\0';
+            pl_update_filter();
+            return;
+        }
+        if (key == 0xFF08) { /* Backspace */
+            size_t flen = strlen(g_pl_filter);
+            if (flen > 0) {
+                g_pl_filter[flen - 1] = '\0';
+                pl_update_filter();
+            }
+            return;
+        }
+        if (key == 0xFF0D) { /* Enter */
+            if (g_pl_matched_n > 0) {
+                int real_idx = g_pl_matches[0];
+                pl_set_cur(real_idx);
+                if (engine_jump(real_idx, 0)) g_eng.paused = 0;
+            }
+            g_pl_filtering = 0;
+            return;
+        }
+        if (key == 0xFF52) { /* Up */
+            if (g_pl.scroll > 0) g_pl.scroll--;
+            return;
+        }
+        if (key == 0xFF54) { /* Down */
+            int top = g_pl_matched_n - PL_ROWS;
+            if (g_pl.scroll < top) g_pl.scroll++;
+            return;
+        }
+        if (key >= 32 && key <= 126) {
+            size_t flen = strlen(g_pl_filter);
+            if (flen + 1 < sizeof(g_pl_filter)) {
+                g_pl_filter[flen] = (char)key;
+                g_pl_filter[flen + 1] = '\0';
+                g_pl.scroll = 0;
+                pl_update_filter();
+            }
+            return;
+        }
+        return;
+    }
+
+    if (g_fbrowse.open && !bar) {
+        if (key == 0xFF1B) { /* Esc */
+            g_fbrowse.open = 0;
+            return;
+        }
+        if (key == 0xFF08) { /* Backspace */
+            fbrowse_go_parent();
+            return;
+        }
+        if (key == 0xFF52) { /* Up */
+            if (g_fbrowse.sel > 0) {
+                g_fbrowse.sel--;
+                if (g_fbrowse.sel < g_fbrowse.scroll) g_fbrowse.scroll = g_fbrowse.sel;
+            }
+            return;
+        }
+        if (key == 0xFF54) { /* Down */
+            if (g_fbrowse.sel + 1 < g_fbrowse.n) {
+                g_fbrowse.sel++;
+                if (g_fbrowse.sel >= g_fbrowse.scroll + PL_ROWS) g_fbrowse.scroll = g_fbrowse.sel - PL_ROWS + 1;
+            }
+            return;
+        }
+        if (key == 0xFF55) { /* PageUp */
+            g_fbrowse.scroll -= PL_ROWS;
+            if (g_fbrowse.scroll < 0) g_fbrowse.scroll = 0;
+            g_fbrowse.sel = g_fbrowse.scroll;
+            return;
+        }
+        if (key == 0xFF56) { /* PageDown */
+            int top = g_fbrowse.n - PL_ROWS;
+            if (top < 0) top = 0;
+            g_fbrowse.scroll += PL_ROWS;
+            if (g_fbrowse.scroll > top) g_fbrowse.scroll = top;
+            g_fbrowse.sel = g_fbrowse.scroll;
+            return;
+        }
+        if (key == 0xFF0D) { /* Enter */
+            fbrowse_activate(g_fbrowse.sel);
+            return;
+        }
+    }
+
+    if (g_eq_open && !bar) {
+        if (key == 0xFF1B) { /* Esc */
+            g_eq_open = 0;
+            return;
+        }
+        if (key == 0xFF51) { /* Left */
+            if (g_eq_sel_band > 0) g_eq_sel_band--;
+            return;
+        }
+        if (key == 0xFF53) { /* Right */
+            if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++;
+            return;
+        }
+        if (key == 0xFF52) { /* Up */
+            if (g_eq.gain_db[g_eq_sel_band] < 12) {
+                g_eq.gain_db[g_eq_sel_band]++;
+                g_eq.dirty = 1;
+            }
+            return;
+        }
+        if (key == 0xFF54) { /* Down */
+            if (g_eq.gain_db[g_eq_sel_band] > -12) {
+                g_eq.gain_db[g_eq_sel_band]--;
+                g_eq.dirty = 1;
+            }
+            return;
+        }
+        if (key == 'f' || key == 'F') {
+            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
+            g_eq.dirty = 1;
+            return;
+        }
+    }
+
+    switch (key) {
+    case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
+    case 'o':
+        if (bar) gui_press(&RB_OPEN, 6);
+        else {
+            g_fbrowse.open = !g_fbrowse.open;
+            g_fbrowse.purpose = 0;
+            if (g_fbrowse.open) {
+                g_pl_open = g_conv.open = g_eq_open = 0;
+                if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+            }
+        }
+        break;
+    case '/':
+        if (!bar) {
+            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = 0; }
+            g_pl_filtering = 1;
+            g_pl_filter[0] = '\0';
+            pl_update_filter();
+        }
+        break;
+    case 'e':
+        if (!bar) {
+            g_eq_open = !g_eq_open;
+            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
+        }
+        break;
+    case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
+    case 0xFF53:     g_gui_action = 4; break;                         /* Right = 5 s forward */
+    case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
+    case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
+    case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
+    case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0; } break;
+    case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = 0; } break;
+    case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
+    case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
+    case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
+    case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
+    case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
+    case 0xFF55:     if (g_pl_open) { g_pl.scroll -= PL_ROWS; pl_clamp_scroll(); } break; /* Page Up */
+    case 0xFF56:     if (g_pl_open) { g_pl.scroll += PL_ROWS; pl_clamp_scroll(); } break; /* Page Down */
+    case 0xFFFF:     /* Delete: the list row under the pointer */
+        if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
+            int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+            if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
+        }
+        break;
+    case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
+    case 0x1008FF16: g_gui_action = 40; break;
+    case 0x1008FF17: g_gui_action = 41; break;
+    case 0xFF1B:     /* Esc closes a panel, else quits */
+        if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
+        else if (g_pl_open && !bar) {
+            if (g_pl_filtering || g_pl_filter[0]) {
+                g_pl_filtering = 0;
+                g_pl_filter[0] = '\0';
+                pl_update_filter();
+            } else {
+                gui_press(&R_PL_CLOSE, 50);
+            }
+        } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
+        else if (g_eq_open && !bar) g_eq_open = 0;
+        else g_gui_action = 5;
+        break;
+    case 'q':        g_gui_action = 5; break;
+    default: break;
+    }
+}
+
 static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
     const char *auth_path = getenv("XAUTHORITY");
     char path_buf[512];
@@ -826,221 +1048,14 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         g_mouse_y = *(const int16_t *)&ev[26];
         if (code == 4 && !handle_mouse_click(ev[1], g_mouse_x, g_mouse_y))
             x11_begin_move(win, *(const int16_t *)&ev[20], *(const int16_t *)&ev[22]);
-        /* Dragging along the volume wedge with the left button (state Button1Mask) */
-        if (code == 6 && g_vol_drag) {
-            if (*(const uint16_t *)&ev[28] & 0x100) set_volume(volume_at(g_mouse_x));
-            else g_vol_drag = 0;
-        }
-        if (code == 6 && g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
-            if (*(const uint16_t *)&ev[28] & 0x100) {
-                int gain = (PANEL_Y + 222 - g_mouse_y) * 12 / 44;
-                if (gain > 12) gain = 12;
-                if (gain < -12) gain = -12;
-                g_eq.gain_db[g_eq_drag] = gain;
-                g_eq.dirty = 1;
-            } else {
-                g_eq_drag = -1;
-            }
-        }
+        /* Dragging with the left button held: the state has Button1Mask */
+        if (code == 6) handle_drag(*(const uint16_t *)&ev[28] & 0x100);
     } else if (code == 5) {       /* ButtonRelease */
-        g_vol_drag = 0;
-        g_eq_drag = -1;
+        handle_release();
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
-        uint32_t key = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
-        int bar = g_bar_mode;
-
-        if (g_pl_filtering && !bar) {
-            if (key == 0xFF1B) { /* Esc */
-                g_pl_filtering = 0;
-                g_pl_filter[0] = '\0';
-                pl_update_filter();
-                return;
-            }
-            if (key == 0xFF08) { /* Backspace */
-                size_t flen = strlen(g_pl_filter);
-                if (flen > 0) {
-                    g_pl_filter[flen - 1] = '\0';
-                    pl_update_filter();
-                }
-                return;
-            }
-            if (key == 0xFF0D) { /* Enter */
-                if (g_pl_matched_n > 0) {
-                    int real_idx = g_pl_matches[0];
-                    pl_set_cur(real_idx);
-                    if (engine_jump(real_idx, 0)) g_eng.paused = 0;
-                }
-                g_pl_filtering = 0;
-                return;
-            }
-            if (key == 0xFF52) { /* Up */
-                if (g_pl.scroll > 0) g_pl.scroll--;
-                return;
-            }
-            if (key == 0xFF54) { /* Down */
-                int top = g_pl_matched_n - PL_ROWS;
-                if (g_pl.scroll < top) g_pl.scroll++;
-                return;
-            }
-            if (key >= 32 && key <= 126) {
-                size_t flen = strlen(g_pl_filter);
-                if (flen + 1 < sizeof(g_pl_filter)) {
-                    g_pl_filter[flen] = (char)key;
-                    g_pl_filter[flen + 1] = '\0';
-                    g_pl.scroll = 0;
-                    pl_update_filter();
-                }
-                return;
-            }
-            return;
-        }
-
-        if (g_fbrowse.open && !bar) {
-            if (key == 0xFF1B) { /* Esc */
-                g_fbrowse.open = 0;
-                return;
-            }
-            if (key == 0xFF08) { /* Backspace */
-                fbrowse_go_parent();
-                return;
-            }
-            if (key == 0xFF52) { /* Up */
-                if (g_fbrowse.sel > 0) {
-                    g_fbrowse.sel--;
-                    if (g_fbrowse.sel < g_fbrowse.scroll) g_fbrowse.scroll = g_fbrowse.sel;
-                }
-                return;
-            }
-            if (key == 0xFF54) { /* Down */
-                if (g_fbrowse.sel + 1 < g_fbrowse.n) {
-                    g_fbrowse.sel++;
-                    if (g_fbrowse.sel >= g_fbrowse.scroll + PL_ROWS) g_fbrowse.scroll = g_fbrowse.sel - PL_ROWS + 1;
-                }
-                return;
-            }
-            if (key == 0xFF55) { /* PageUp */
-                g_fbrowse.scroll -= PL_ROWS;
-                if (g_fbrowse.scroll < 0) g_fbrowse.scroll = 0;
-                g_fbrowse.sel = g_fbrowse.scroll;
-                return;
-            }
-            if (key == 0xFF56) { /* PageDown */
-                int top = g_fbrowse.n - PL_ROWS;
-                if (top < 0) top = 0;
-                g_fbrowse.scroll += PL_ROWS;
-                if (g_fbrowse.scroll > top) g_fbrowse.scroll = top;
-                g_fbrowse.sel = g_fbrowse.scroll;
-                return;
-            }
-            if (key == 0xFF0D) { /* Enter */
-                fbrowse_activate(g_fbrowse.sel);
-                return;
-            }
-        }
-
-        if (g_eq_open && !bar) {
-            if (key == 0xFF1B) { /* Esc */
-                g_eq_open = 0;
-                return;
-            }
-            if (key == 0xFF51) { /* Left */
-                if (g_eq_sel_band > 0) g_eq_sel_band--;
-                return;
-            }
-            if (key == 0xFF53) { /* Right */
-                if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++;
-                return;
-            }
-            if (key == 0xFF52) { /* Up */
-                if (g_eq.gain_db[g_eq_sel_band] < 12) {
-                    g_eq.gain_db[g_eq_sel_band]++;
-                    g_eq.dirty = 1;
-                }
-                return;
-            }
-            if (key == 0xFF54) { /* Down */
-                if (g_eq.gain_db[g_eq_sel_band] > -12) {
-                    g_eq.gain_db[g_eq_sel_band]--;
-                    g_eq.dirty = 1;
-                }
-                return;
-            }
-            if (key == 'f' || key == 'F') {
-                for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
-                g_eq.dirty = 1;
-                return;
-            }
-        }
-
-        switch (key) {
-        case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
-        case 'o':
-            if (bar) gui_press(&RB_OPEN, 6);
-            else {
-                g_fbrowse.open = !g_fbrowse.open;
-                g_fbrowse.purpose = 0;
-                if (g_fbrowse.open) {
-                    g_pl_open = g_conv.open = g_eq_open = 0;
-                    if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
-                }
-            }
-            break;
-        case '/':
-            if (!bar) {
-                if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = 0; }
-                g_pl_filtering = 1;
-                g_pl_filter[0] = '\0';
-                pl_update_filter();
-            }
-            break;
-        case 'e':
-            if (!bar) {
-                g_eq_open = !g_eq_open;
-                if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
-            }
-            break;
-        case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
-        case 0xFF53:     g_gui_action = 4; break;                         /* Right = 5 s forward */
-        case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
-        case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
-        case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-        case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0; } break;
-        case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = 0; } break;
-        case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
-        case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
-        case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
-        case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
-        case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
-        case 0xFF55:     if (g_pl_open) { g_pl.scroll -= PL_ROWS; pl_clamp_scroll(); } break; /* Page Up */
-        case 0xFF56:     if (g_pl_open) { g_pl.scroll += PL_ROWS; pl_clamp_scroll(); } break; /* Page Down */
-        case 0xFFFF:     /* Delete: the list row under the pointer */
-            if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
-                int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-                if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
-            }
-            break;
-        case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
-        case 0x1008FF16: g_gui_action = 40; break;
-        case 0x1008FF17: g_gui_action = 41; break;
-        case 0xFF1B:     /* Esc closes a panel, else quits */
-            if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
-            else if (g_pl_open && !bar) {
-                if (g_pl_filtering || g_pl_filter[0]) {
-                    g_pl_filtering = 0;
-                    g_pl_filter[0] = '\0';
-                    pl_update_filter();
-                } else {
-                    gui_press(&R_PL_CLOSE, 50);
-                }
-            } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
-            else if (g_eq_open && !bar) g_eq_open = 0;
-            else g_gui_action = 5;
-            break;
-        case 'q':        g_gui_action = 5; break;
-        default: break;
-        }
+        handle_key(x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]));
     } else if (code == 12) {      /* Expose */
         g_full_repaint = 1;
     } else if (code == 31) {      /* SelectionNotify: the dropped data, as promised */
