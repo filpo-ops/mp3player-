@@ -60,7 +60,7 @@ static void id3_text(const uint8_t *p, size_t len, char *out, size_t out_max) {
 /* Copy text as valid UTF-8, up to a NUL: stray bytes become '?' */
 void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
     size_t n = 0;
-    for (size_t i = 0; i < len && p[i] && n + 5 < out_max; ) {
+    for (size_t i = 0; i < len && p[i] && n + 1 < out_max; ) {
         uint8_t c = p[i];
         int extra = (c < 0x80) ? 0 : (c >= 0xC2 && c < 0xE0) ? 1 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xF0 && c < 0xF5) ? 3 : -1;
         int ok = extra >= 0 && i + (size_t)extra < len;
@@ -71,13 +71,16 @@ void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
             ok = !((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90));
         }
         if (!ok) { out[n++] = '?'; i++; continue; }
+        if (n + (size_t)extra + 1 >= out_max) break;   /* never half a character */
         for (int k = 0; k <= extra; k++) out[n++] = (char)p[i++];
     }
     out[n] = '\0';
 }
 
-static void utf8_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
-    if (*n + 5 >= out_max) return;
+/* Append code point cp as UTF-8; 0, with nothing written, when it does not fit */
+static int utf8_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
+    size_t len = (cp < 0x80) ? 1 : (cp < 0x800) ? 2 : (cp < 0x10000) ? 3 : 4;
+    if (*n + len >= out_max) return 0;
     if (cp < 0x80) out[(*n)++] = (char)cp;
     else if (cp < 0x800) { out[(*n)++] = (char)(0xC0 | cp >> 6); out[(*n)++] = (char)(0x80 | (cp & 63)); }
     else if (cp < 0x10000) {
@@ -86,6 +89,7 @@ static void utf8_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
         out[(*n)++] = (char)(0xF0 | cp >> 18); out[(*n)++] = (char)(0x80 | (cp >> 12 & 63));
         out[(*n)++] = (char)(0x80 | (cp >> 6 & 63)); out[(*n)++] = (char)(0x80 | (cp & 63));
     }
+    return 1;
 }
 
 /* An ID3 text frame as UTF-8 */
@@ -107,10 +111,10 @@ static void id3_text_utf8(const uint8_t *p, size_t len, char *out, size_t out_ma
                 if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 2; }
                 else cp = '?';
             } else if (cp >= 0xD800 && cp < 0xE000) cp = '?';
-            utf8_put(out, &n, out_max, cp);
+            if (!utf8_put(out, &n, out_max, cp)) break;
         }
     } else {
-        for (; i < len && p[i]; i++) utf8_put(out, &n, out_max, p[i]);
+        for (; i < len && p[i]; i++) if (!utf8_put(out, &n, out_max, p[i])) break;
     }
     out[n] = '\0';
 }
