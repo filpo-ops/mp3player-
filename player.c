@@ -4391,7 +4391,7 @@ static char g_osd[32];
 static double g_osd_until;
 
 static void osd_show(const char *text) {
-    snprintf(g_osd, sizeof(g_osd), "%s", text);
+    snprintf(g_osd, sizeof(g_osd), "%.*s", (int)sizeof(g_osd) - 1, text);
     g_osd_until = now_seconds() + 1.5;
 }
 
@@ -5809,6 +5809,14 @@ static void fbrowse_add(const char *name, const char *path, int is_dir, int fmt,
     e->size = size;
 }
 
+/* The folder above dir: its path without the last part ("/" stays "/") */
+static void fb_parent_of(const char *dir, char *out, size_t n) {
+    snprintf(out, n, "%s", dir);
+    char *slash = strrchr(out, '/');
+    if (slash == out) out[1] = 0;
+    else if (slash) *slash = 0;
+}
+
 static int fb_entry_cmp(const void *a, const void *b) {
     const FBEntry *ea = (const FBEntry *)a, *eb = (const FBEntry *)b;
     if (!strcmp(ea->name, "..")) return -1;
@@ -5828,7 +5836,7 @@ static void fbrowse_scan(const char *dir) {
 
     if (strcmp(g_fbrowse.dir, "/") != 0) {
         char parent[1024];
-        snprintf(parent, sizeof(parent), "%s/..", g_fbrowse.dir);
+        fb_parent_of(g_fbrowse.dir, parent, sizeof(parent));
         fbrowse_add("..", parent, 1, 0, 0);
     }
 
@@ -5838,7 +5846,8 @@ static void fbrowse_scan(const char *dir) {
         if (de->d_name[0] == '.') continue;
 
         char full[1024];
-        snprintf(full, sizeof(full), "%s/%s", g_fbrowse.dir, de->d_name);
+        /* A path too long to hold would name some other file: leave it out */
+        if (snprintf(full, sizeof(full), "%s/%s", g_fbrowse.dir, de->d_name) >= (int)sizeof(full)) continue;
         struct stat st;
         if (stat(full, &st) != 0) continue;
 
@@ -5858,7 +5867,7 @@ static void fbrowse_scan(const char *dir) {
 
 static void fbrowse_go_parent(void) {
     char parent[1024];
-    snprintf(parent, sizeof(parent), "%s/..", g_fbrowse.dir);
+    fb_parent_of(g_fbrowse.dir, parent, sizeof(parent));
     fbrowse_scan(parent);
     g_fbrowse.scroll = 0;
     g_fbrowse.sel = 0;
@@ -5929,10 +5938,9 @@ static void gui_file_browser(void) {
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
 
     char heading[128];
-    snprintf(heading, sizeof(heading), "%s", g_fbrowse.dir);
-    if (strlen(heading) > 42) {
-        snprintf(heading, sizeof(heading), "...%s", g_fbrowse.dir + strlen(g_fbrowse.dir) - 39);
-    }
+    size_t dlen = strlen(g_fbrowse.dir);
+    if (dlen > 42) snprintf(heading, sizeof(heading), "...%.39s", g_fbrowse.dir + dlen - 39);
+    else snprintf(heading, sizeof(heading), "%.42s", g_fbrowse.dir);
     gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
 
     int push = gui_button(&R_FB_UP, &BTN_DARK);
@@ -8619,7 +8627,7 @@ static void bus_dispatch(const uint8_t *m, size_t len, size_t fields_len, size_t
         } else if (!strcmp(member, "Introspect") && !(flags & 1) && path[0] == '/' &&
                    !strncmp(path, MPRIS_PATH, plen) && (plen == 1 || MPRIS_PATH[plen] == '/')) {
             /* A path on the way down to the player: name the next step */
-            const char *next = MPRIS_PATH + (plen == 1 ? 1 : plen + 1);
+            const char *next = &MPRIS_PATH[plen == 1 ? 1 : plen + 1];
             static DBuf xml;
             char text[160];
             snprintf(text, sizeof(text), "<node><node name=\"%.*s\"/></node>", (int)strcspn(next, "/"), next);

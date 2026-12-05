@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -O2
+CFLAGS ?= -O2 -Wall -Wextra
 LDLIBS = -lm
 
 mp3_player: player.c pixel_art.h
