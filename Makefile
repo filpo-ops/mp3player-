@@ -22,11 +22,23 @@ test: $(TESTS)
 build/tests/%: tests/%.c tests/test.h $(LIB_OBJS) | build/tests
 	$(CC) $(CFLAGS) -pthread -Isrc -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
-build build/tests:
+# Fuzzers for the parsers of untrusted files (tests/fuzz/fuzz_*.c), built with
+# clang's libFuzzer and the address and undefined-behaviour sanitizers. Run one
+# with its seeds, e.g.  build/fuzz/fuzz_track -jobs=8 tests/fuzz/seeds/track
+FUZZ_CC ?= clang
+FUZZ_FLAGS ?= -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
+FUZZERS = $(patsubst tests/fuzz/%.c,build/fuzz/%,$(wildcard tests/fuzz/fuzz_*.c))
+
+fuzz: $(FUZZERS)
+
+build/fuzz/%: tests/fuzz/%.c $(filter-out src/main.c,$(SRCS)) $(wildcard src/*.h) | build/fuzz
+	$(FUZZ_CC) $(FUZZ_FLAGS) -pthread -Isrc -o $@ $< $(filter-out src/main.c,$(SRCS)) $(LDLIBS)
+
+build build/tests build/fuzz:
 	mkdir -p $@
 
 clean:
 	rm -rf build mp3_player
 
-.PHONY: clean test
+.PHONY: clean test fuzz
 -include $(OBJS:.o=.d)
