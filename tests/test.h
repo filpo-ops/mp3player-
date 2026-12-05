@@ -23,7 +23,7 @@ static char t_paths[64][640];
 static int t_npaths;
 
 /* A path in the temporary folder, made on first use. The last eight stay valid. */
-static const char *test_tmp(const char *file) {
+static inline const char *test_tmp(const char *file) {
     static char ring[8][640];
     static int next;
     char *path = ring[next++ % 8];
