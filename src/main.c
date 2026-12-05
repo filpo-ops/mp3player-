@@ -305,6 +305,26 @@ int main(int argc, char *argv[]) {
                 picker_open(&picker, 1, PICK_ADD);
             } else if (act == 53) {
                 g_albumart.show_big = !g_albumart.show_big;
+            } else if (act == 61 && trk->total_frames > 0) {
+                /* The A-B loop: a press marks A, the next B and loops, the next ends it */
+                char note[40], a[16], b[16];
+                int here = g_eng.cur_frame;
+                fmt_time(a, sizeof(a), (int)(here * 1152.0 / rate));
+                if (g_eng.loop_state == 1 && here > g_eng.loop_a) {
+                    g_eng.loop_b = here;
+                    g_eng.loop_state = 2;
+                    fmt_time(a, sizeof(a), (int)(g_eng.loop_a * 1152.0 / rate));
+                    fmt_time(b, sizeof(b), (int)(here * 1152.0 / rate));
+                    snprintf(note, sizeof(note), "LOOP %s - %s", a, b);
+                } else if (g_eng.loop_state == 2) {
+                    g_eng.loop_state = 0;
+                    snprintf(note, sizeof(note), "LOOP OFF");
+                } else {
+                    g_eng.loop_a = here;   /* (again, if B would come before it) */
+                    g_eng.loop_state = 1;
+                    snprintf(note, sizeof(note), "LOOP FROM %s", a);
+                }
+                osd_show(note);
             } else if (act == 60) {
                 /* The sleep timer: off, in 15 to 120 minutes, at the end of the track, off */
                 static const int MINUTES[6] = { 15, 30, 45, 60, 90, 120 };

@@ -25,7 +25,15 @@ static void modes_text(char *out, size_t max) {
     } else if (g_eng.sleep_end) {
         n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
     }
+    if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
     (void)n;
+}
+
+/* Where the A-B loop's ends fall on the seek bar, 0 to 1; -1 when not set */
+static void loop_ends(int total_frames, float *a, float *b) {
+    int on = g_eng.loop_state && total_frames > 0;
+    *a = on ? (float)g_eng.loop_a / total_frames : -1.0f;
+    *b = on && g_eng.loop_state == 2 ? (float)g_eng.loop_b / total_frames : -1.0f;
 }
 
 void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
@@ -221,7 +229,9 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         }
     }
 
-    gui_seekbar(&R_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
+    float loop_a, loop_b;
+    loop_ends(total_frames, &loop_a, &loop_b);
+    gui_seekbar(&R_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
     gui_playback_modes();
 
     /* Bottom transport bar: the play button is the one bright control */
@@ -299,7 +309,9 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
     else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
-    gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec);
+    float loop_a, loop_b;
+    loop_ends(total_frames, &loop_a, &loop_b);
+    gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
     char now_str[16], total[20];
     fmt_time(now_str, sizeof(now_str), cur_sec);
     fmt_time(total, sizeof(total), tot_sec);

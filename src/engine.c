@@ -98,6 +98,7 @@ void *engine_main(void *arg) {
                 g_eng.next_ready = 0;
                 g_eng.cur_frame = 0;
                 g_eng.hdr = t->first_hdr;
+                g_eng.loop_state = 0;
                 track_start(&g_eng.dec, &g_eng.trk);
                 if (!same) {
                     g_eng.seek_fade = 256;
@@ -111,6 +112,12 @@ void *engine_main(void *arg) {
                 engine_wake_ui();
                 continue;
             }
+        }
+
+        /* The A-B loop: at B, back to A */
+        if (g_eng.loop_state == 2 && g_eng.cur_frame >= g_eng.loop_b && t->total_frames > 0) {
+            g_eng.cur_frame = seek_track(&g_eng.dec, t, g_eng.loop_a);
+            g_eng.seek_fade = 256;
         }
 
         /* The sound device must suit the track; a failed one gets a new try on each new track */

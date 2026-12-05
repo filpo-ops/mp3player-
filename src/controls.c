@@ -29,7 +29,9 @@ void fmt_size(char *out, size_t n, double bytes) {
 
 /* LED seek bar: segments lit up to the playhead, brightest just behind it. Under
  * the pointer a ghost playhead shows the time a click would jump to. */
-void gui_seekbar(const GuiRect *sk, float progress, int tot_sec) {
+/* A seek bar at progress (0 to 1), with the A-B loop's ends at a and b if they are
+ * set (0 to 1; less than 0 when not) */
+void gui_seekbar(const GuiRect *sk, float progress, int tot_sec, float a, float b) {
     int inset = (sk->h >= 20) ? 6 : 3;
     gui_rect(sk->x + 2, sk->y, sk->w - 4, sk->h, C_OUTLINE);
     gui_rect(sk->x, sk->y + 2, sk->w, sk->h - 4, C_OUTLINE);
@@ -49,6 +51,12 @@ void gui_seekbar(const GuiRect *sk, float progress, int tot_sec) {
         gui_rect(mx, sk->y + 2, 2, sk->h - 4, C_DIM);
         gui_rect(tip_x, tip_y, tip_w, 16, C_OUTLINE);
         gui_small(tip_x + 4, tip_y + 4, tip, C_WHITE);
+    }
+    float at[2] = { a, b };
+    for (int i = 0; i < 2 && at[i] >= 0.0f; i++) {
+        int x = (sk->x + 2 + (int)((sk->w - 4) * at[i])) & ~1;
+        gui_rect(x - 2, sk->y - 2, 6, sk->h + 4, C_OUTLINE);
+        gui_rect(x, sk->y, 2, sk->h, C_PINK);
     }
     gui_rect(head - 4, sk->y - 4, 8, sk->h + 8, C_OUTLINE);
     gui_rect(head - 2, sk->y - 2, 4, sk->h + 4, C_YELLOW);

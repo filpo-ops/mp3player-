@@ -18,7 +18,7 @@ extern double g_osd_until;
 void spectrum_update(const Mp3Decoder *dec);
 void fmt_time(char *out, size_t n, int sec);
 void fmt_size(char *out, size_t n, double bytes);
-void gui_seekbar(const GuiRect *sk, float progress, int tot_sec);
+void gui_seekbar(const GuiRect *sk, float progress, int tot_sec, float a, float b);
 void gui_marquee(int x, int y, int w, const char *text, uint32_t col, int scale, int split, unsigned tick);
 void gui_toggle(const GuiRect *r, const char *label, int selected);
 void osd_show(const char *text);

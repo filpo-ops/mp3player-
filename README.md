@@ -80,6 +80,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | Up / Down, + / - | Volume |
 | R / S | Repeat mode / shuffle |
 | Z | Sleep timer: 15, 30, 45, 60, 90 or 120 minutes, or the end of the track, then off |
+| B | A-B loop: mark A, then B (it loops between them), then off |
 | O | Open the file browser |
 | L | Playlist (Page Up / Down scroll, Delete removes the row under the pointer) |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
@@ -96,12 +97,13 @@ M3U8 file: the tracks in that file's folder are named from it, so the folder
 can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
 
-In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S, Z
-and Q.
+In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S, Z,
+B and Q.
 
 The sleep timer shows in the title bar with the minutes left. When it goes off the
 sound fades out over 8 seconds and pauses; set to the end of the track, it
-pauses at the start of the next one, so play carries on from there.
+pauses at the start of the next one, so play carries on from there. The A-B
+loop's ends show on the seek bar; it ends with the track.
 
 ## Limitations
 

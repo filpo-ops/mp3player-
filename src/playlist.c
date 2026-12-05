@@ -848,6 +848,7 @@ int engine_jump(int idx, int dir) {
             g_eng.trk = tmp;
             g_eng.cur_frame = 0;
             g_eng.ended = 0;
+            g_eng.loop_state = 0;
             g_eng.hdr = tmp.first_hdr;
             track_start(&g_eng.dec, &g_eng.trk);
             g_eng.seek_fade = 256;

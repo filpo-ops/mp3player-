@@ -29,6 +29,8 @@ typedef struct {
     double sleep_at;
     int sleep_end;
     float sleep_fade;
+    /* The A-B loop: 0 off, 1 with A marked, 2 looping; its blocks */
+    int loop_state, loop_a, loop_b;
 } Engine;
 
 extern const char *const REPEAT_KEY[3];
