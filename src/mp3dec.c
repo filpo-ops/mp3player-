@@ -870,10 +870,13 @@ void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
                 pcm_f += V[u0] * g_synth_win[m * 64 + j];
                 pcm_f += V[u1] * g_synth_win[m * 64 + 32 + j];
             }
+            /* Clamped while still a float: a damaged frame can give values no int
+             * holds, or NaN, and converting those is undefined */
             float scaled = pcm_f * 32768.0f;
-            int32_t val = (int32_t)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
-            if (val > 32767)  val = 32767;
-            if (val < -32768) val = -32768;
+            int32_t val;
+            if (scaled >= 32767.0f)      val = 32767;
+            else if (scaled > -32768.0f) val = (int32_t)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+            else                         val = -32768;
             pcm_base[(s * 32 + j) * channels + ch] = (int16_t)val;
         }
     }
