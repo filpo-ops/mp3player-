@@ -1,0 +1,714 @@
+/* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
+#include "track.h"
+#include "filterbank.h"
+
+/* ============================================================================
+ * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
+ * ============================================================================ */
+const char *const FMT_NAME[FMT_COUNT] = { "MP3", "WAV", "AIFF", "FLAC" };
+const char *const FMT_EXT[FMT_COUNT]  = { ".mp3", ".wav", ".aiff", ".flac" };
+
+int wav_open(Track *t) {
+    const uint8_t *b = t->buf;
+    if (t->size < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return 0;
+    int tag = 0;
+    size_t pos = 12, data_len = 0;
+    while (pos + 8 <= t->size) {
+        const uint8_t *c = b + pos;
+        size_t body = pos + 8, len = le32(c + 4);
+        if (len > t->size - body) len = t->size - body; /* streamed WAVs leave the size open */
+        if (!memcmp(c, "fmt ", 4) && len >= 16) {
+            tag = (int)le16(c + 8);
+            t->file_channels = (int)le16(c + 10);
+            t->sample_rate = (int)le32(c + 12);
+            t->bits = (int)le16(c + 22);
+            if (tag == 0xFFFE && len >= 40) tag = (int)le16(c + 32); /* WAVE_FORMAT_EXTENSIBLE sub-format */
+        } else if (!memcmp(c, "data", 4)) {
+            t->data_off = body;
+            data_len = len;
+        } else if (!memcmp(c, "LIST", 4) && len >= 4 && !memcmp(c + 8, "INFO", 4)) {
+            for (size_t p = body + 4; p + 8 <= body + len; ) {
+                size_t sl = le32(b + p + 4);
+                if (sl > body + len - p - 8) break;
+                if (!memcmp(b + p, "INAM", 4)) text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
+                if (!memcmp(b + p, "IART", 4)) text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                p += 8 + sl + (sl & 1);
+            }
+        }
+        pos = body + len + (len & 1);
+    }
+    int pcm_ok = (tag == 1 && (t->bits == 8 || t->bits == 16 || t->bits == 24 || t->bits == 32)) ||
+                 (tag == 3 && (t->bits == 32 || t->bits == 64));
+    if (!t->data_off || !pcm_ok || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    t->format = FMT_WAV;
+    t->is_float = (tag == 3);
+    t->unsigned8 = (t->bits == 8);
+    t->sample_bytes = t->bits / 8;
+    t->total_samples = (long)(data_len / ((size_t)t->sample_bytes * t->file_channels));
+    return 1;
+}
+
+/* 80-bit IEEE extended float, the sample rate field of AIFF */
+static double read_ext80(const uint8_t *p) {
+    int e = ((p[0] & 0x7F) << 8) | p[1];
+    uint64_t m = ((uint64_t)be32(p + 2) << 32) | be32(p + 6);
+    double v = ldexp((double)m, e - 16383 - 63);
+    return (p[0] & 0x80) ? -v : v;
+}
+
+int aiff_open(Track *t) {
+    const uint8_t *b = t->buf;
+    if (t->size < 12 || memcmp(b, "FORM", 4) || (memcmp(b + 8, "AIFF", 4) && memcmp(b + 8, "AIFC", 4))) return 0;
+    int aifc = !memcmp(b + 8, "AIFC", 4), have_comm = 0;
+    char comp[4] = { 'N', 'O', 'N', 'E' };
+    long frames = 0;
+    size_t pos = 12, data_len = 0;
+    while (pos + 8 <= t->size) {
+        const uint8_t *c = b + pos;
+        size_t body = pos + 8, len = be32(c + 4);
+        if (len > t->size - body) len = t->size - body;
+        if (!memcmp(c, "COMM", 4) && len >= 18) {
+            t->file_channels = (int)be16(c + 8);
+            frames = (long)be32(c + 10);
+            t->bits = (int)be16(c + 14);
+            t->sample_rate = (int)lround(read_ext80(c + 16));
+            if (aifc && len >= 22) memcpy(comp, c + 26, 4);
+            have_comm = 1;
+        } else if (!memcmp(c, "SSND", 4) && len >= 8) {
+            size_t skip = 8 + be32(c + 8);
+            t->data_off = body + (skip < len ? skip : len);
+            data_len = len - (t->data_off - body);
+        } else if (!memcmp(c, "NAME", 4)) {
+            text_utf8(c + 8, len, t->song, sizeof(t->song));
+        } else if (!memcmp(c, "AUTH", 4)) {
+            text_utf8(c + 8, len, t->artist, sizeof(t->artist));
+        }
+        pos = body + len + (len & 1);
+    }
+    if (!have_comm || !t->data_off || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    if (!memcmp(comp, "NONE", 4) || !memcmp(comp, "twos", 4)) t->big_endian = 1;
+    else if (!memcmp(comp, "fl32", 4) || !memcmp(comp, "FL32", 4)) { t->big_endian = 1; t->is_float = 1; t->bits = 32; }
+    else if (memcmp(comp, "sowt", 4)) return 0; /* sowt is little-endian PCM; others are compressed */
+    if (t->bits < 1 || t->bits > 32) return 0;
+    t->format = FMT_AIFF;
+    t->sample_bytes = (t->bits + 7) / 8; /* samples are left-justified in whole bytes */
+    t->total_samples = (long)(data_len / ((size_t)t->sample_bytes * t->file_channels));
+    if (frames < t->total_samples) t->total_samples = frames;
+    return 1;
+}
+
+/* One stored WAV / AIFF sample as a 24-bit value */
+static int32_t pcm_fetch(const Track *t, const uint8_t *p) {
+    int n = t->sample_bytes;
+    if (t->is_float) {
+        double v;
+        if (n == 4) {
+            uint32_t u = t->big_endian ? be32(p) : le32(p);
+            float f;
+            memcpy(&f, &u, 4);
+            v = f;
+        } else {
+            uint64_t u = 0;
+            for (int k = 0; k < 8; k++) u = (u << 8) | p[t->big_endian ? k : 7 - k];
+            memcpy(&v, &u, 8);
+        }
+        v *= 8388608.0;
+        return (int32_t)(v > 8388607.0 ? 8388607.0 : v < -8388608.0 ? -8388608.0 : v);
+    }
+    /* Assemble the sample left-justified in 32 bits, most significant byte first */
+    uint32_t u = 0;
+    for (int k = 0; k < n; k++) u |= (uint32_t)p[t->big_endian ? k : n - 1 - k] << (24 - 8 * k);
+    if (t->unsigned8) u ^= 0x80000000u;
+    return (int32_t)u >> 8;
+}
+
+/* ---- FLAC: a bit reader over the whole file, MSB first ---- */
+typedef struct { const uint8_t *buf; size_t len, pos; } FlacBits; /* pos in bits */
+
+static uint64_t fl_peek(const FlacBits *b) {
+    size_t i = b->pos >> 3;
+    uint64_t v = 0;
+    for (int k = 0; k < 8; k++) v = (v << 8) | (i + k < b->len ? b->buf[i + k] : 0);
+    return v << (b->pos & 7); /* at least 57 valid bits */
+}
+
+static uint32_t fl_bits(FlacBits *b, int n) {
+    if (n == 0) return 0;
+    uint32_t v = (uint32_t)(fl_peek(b) >> (64 - n));
+    b->pos += (size_t)n;
+    return v;
+}
+
+static int32_t fl_sbits(FlacBits *b, int n) {
+    if (n == 0) return 0;
+    int64_t v = (int64_t)fl_peek(b) >> (64 - n);
+    b->pos += (size_t)n;
+    return (int32_t)v;
+}
+
+/* Count zero bits up to and including the next one */
+static uint32_t fl_unary(FlacBits *b) {
+    uint32_t zeros = 0;
+    for (;;) {
+        uint64_t v = fl_peek(b);
+        if (v >> 7) {
+            int z = __builtin_clzll(v);
+            b->pos += (size_t)z + 1;
+            return zeros + (uint32_t)z;
+        }
+        b->pos += 57;
+        zeros += 57;
+        if (b->pos > b->len * 8) return zeros;
+    }
+}
+
+typedef struct { int block, rate, assign, channels, bits, hdr_len, variable; uint64_t number; } FlacFrame;
+
+/* Parse and CRC-check a frame header at p */
+static int flac_header(const uint8_t *p, const Track *t, FlacFrame *f) {
+    static const int BLOCK[16] = { 0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
+    static const int RATE[12] = { 0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 };
+    static const int SIZE[8] = { 0, 8, 12, 0, 16, 20, 24, 32 };
+    if (p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
+    int bs = p[2] >> 4, sr = p[2] & 15, ch = p[3] >> 4, ss = (p[3] >> 1) & 7;
+    if (bs == 0 || sr == 15 || ch > 10 || ss == 3 || (p[3] & 1)) return 0;
+    /* Frame or sample number, UTF-8 style: the lead byte's 1 bits count the bytes */
+    int extra = 0;
+    uint64_t v = p[4];
+    if (v >= 0x80) {
+        while (extra < 7 && (v & (0x40u >> extra))) extra++;
+        if (extra == 0 || extra == 7) return 0;
+        v &= 0x3Fu >> extra;
+    }
+    for (int k = 0; k < extra; k++) {
+        if ((p[5 + k] & 0xC0) != 0x80) return 0;
+        v = (v << 6) | (p[5 + k] & 0x3F);
+    }
+    int i = 5 + extra;
+    f->variable = p[1] & 1;
+    f->number = v;
+    if (bs == 6)      f->block = p[i++] + 1;
+    else if (bs == 7) { f->block = (int)be16(p + i) + 1; i += 2; }
+    else              f->block = BLOCK[bs];
+    if (sr == 0)       f->rate = t->sample_rate;
+    else if (sr < 12)  f->rate = RATE[sr];
+    else if (sr == 12) f->rate = p[i++] * 1000;
+    else { f->rate = (int)be16(p + i) * (sr == 14 ? 10 : 1); i += 2; }
+    f->bits = ss ? SIZE[ss] : t->flac_bits;
+    f->assign = ch;
+    f->channels = (ch < 8) ? ch + 1 : 2;
+    uint8_t crc = 0;
+    for (int k = 0; k < i; k++) crc = g_crc8[crc ^ p[k]];
+    if (crc != p[i]) return 0;
+    f->hdr_len = i + 1;
+    return 1;
+}
+
+/* Damaged streams can push predictions past 32 bits: wrap like two's complement
+ * hardware instead of overflowing a signed int, which C leaves undefined */
+static int32_t wrap32(int64_t v) {
+    return (int32_t)(uint32_t)(uint64_t)v;
+}
+
+/* Rice-coded residual into out[order..n), partition by partition */
+static int flac_residual(FlacBits *b, int order, int n, int32_t *out) {
+    int method = (int)fl_bits(b, 2);
+    if (method > 1) return 0;
+    int pbits = method ? 5 : 4, escape = method ? 31 : 15;
+    int porder = (int)fl_bits(b, 4), parts = 1 << porder, psize = n >> porder;
+    if (psize < order || (porder && (n & (parts - 1)))) return 0;
+    int i = order;
+    for (int p = 0; p < parts; p++) {
+        int k = (int)fl_bits(b, pbits), end = (p + 1) * psize;
+        if (k == escape) {
+            int raw = (int)fl_bits(b, 5);
+            for (; i < end; i++) out[i] = fl_sbits(b, raw);
+        } else {
+            for (; i < end; i++) {
+                uint32_t q = fl_unary(b); /* two statements: the reads must happen in this order */
+                uint32_t u = (q << k) | fl_bits(b, k);
+                out[i] = (int32_t)(u >> 1) ^ -(int32_t)(u & 1);
+            }
+        }
+    }
+    return 1;
+}
+
+static int flac_subframe(FlacBits *b, int bps, int n, int32_t *out) {
+    if (fl_bits(b, 1)) return 0;
+    int type = (int)fl_bits(b, 6), wasted = 0;
+    if (fl_bits(b, 1)) wasted = (int)fl_unary(b) + 1;
+    bps -= wasted;
+    if (bps < 1 || bps > 32) return 0;
+    if (type == 0) {
+        int32_t v = fl_sbits(b, bps);
+        for (int i = 0; i < n; i++) out[i] = v;
+    } else if (type == 1) {
+        for (int i = 0; i < n; i++) out[i] = fl_sbits(b, bps);
+    } else if (type >= 8 && type <= 12) {
+        /* Fixed polynomial predictors; the residual is restored in place */
+        int order = type - 8;
+        if (order > n) return 0;
+        for (int i = 0; i < order; i++) out[i] = fl_sbits(b, bps);
+        if (!flac_residual(b, order, n, out)) return 0;
+        for (int i = order; i < n; i++) {
+            switch (order) {
+            case 1: out[i] = wrap32((int64_t)out[i] + out[i - 1]); break;
+            case 2: out[i] = wrap32((int64_t)out[i] + 2LL * out[i - 1] - out[i - 2]); break;
+            case 3: out[i] = wrap32((int64_t)out[i] + 3LL * out[i - 1] - 3LL * out[i - 2] + out[i - 3]); break;
+            case 4: out[i] = wrap32((int64_t)out[i] + 4LL * out[i - 1] - 6LL * out[i - 2] + 4LL * out[i - 3] - out[i - 4]); break;
+            }
+        }
+    } else if (type >= 32) {
+        int order = type - 31;
+        if (order > n) return 0;
+        for (int i = 0; i < order; i++) out[i] = fl_sbits(b, bps);
+        int precision = (int)fl_bits(b, 4) + 1, shift = fl_sbits(b, 5);
+        if (precision == 16 || shift < 0) return 0;
+        int32_t coef[32];
+        for (int j = 0; j < order; j++) coef[j] = fl_sbits(b, precision);
+        if (!flac_residual(b, order, n, out)) return 0;
+        for (int i = order; i < n; i++) {
+            int64_t sum = 0;
+            for (int j = 0; j < order; j++) sum += (int64_t)coef[j] * out[i - 1 - j];
+            out[i] = wrap32(out[i] + (sum >> shift));
+        }
+    } else {
+        return 0;
+    }
+    if (wasted)
+        for (int i = 0; i < n; i++) out[i] = (int32_t)((uint32_t)out[i] << wasted);
+    return 1;
+}
+
+/* Decode index entry fi into t->cache */
+static int flac_decode(Track *t, int fi) {
+    if (t->cached_frame == fi) return 1;
+    FlacFrame f;
+    size_t off = t->seek[fi].offset;
+    if (!flac_header(t->buf + off, t, &f) || f.channels != t->file_channels || f.bits > 24) return 0;
+    int n = f.block;
+    FlacBits b = { t->buf, t->size, (off + (size_t)f.hdr_len) * 8 };
+    for (int c = 0; c < f.channels; c++) {
+        /* The side channel of a stereo pair needs one more bit */
+        int side = (f.assign == 8 && c == 1) || (f.assign == 9 && c == 0) || (f.assign == 10 && c == 1);
+        if (!flac_subframe(&b, f.bits + side, n, t->work + (size_t)c * n)) return 0;
+    }
+    int32_t *l = t->work, *r = t->work + n;
+    for (int i = 0; f.assign >= 8 && i < n; i++) {
+        if (f.assign == 8)      r[i] = wrap32((int64_t)l[i] - r[i]);
+        else if (f.assign == 9) l[i] = wrap32((int64_t)l[i] + r[i]);
+        else {
+            int64_t mid = (int64_t)l[i] * 2 + (r[i] & 1), side = r[i];
+            l[i] = wrap32((mid + side) >> 1);
+            r[i] = wrap32((mid - side) >> 1);
+        }
+    }
+    /* Scale to 24 bits; a damaged frame can decode out of range, so clamp first */
+    int32_t scale = 1 << (24 - f.bits), hi = (1 << (f.bits - 1)) - 1;
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < t->channels; c++) {
+            int32_t v = t->work[(size_t)c * n + i];
+            t->cache[i * t->channels + c] = (v > hi ? hi : v < -hi - 1 ? -hi - 1 : v) * scale;
+        }
+    t->cached_frame = fi;
+    t->cached_len = n;
+    return 1;
+}
+
+void flac_comments(Track *t, const uint8_t *d, size_t len) {
+    if (len < 8) return;
+    size_t p = 4 + le32(d);
+    if (p + 4 > len) return;
+    uint32_t count = le32(d + p);
+    p += 4;
+    for (uint32_t k = 0; k < count && p + 4 <= len; k++) {
+        size_t cl = le32(d + p);
+        p += 4;
+        if (cl > len - p) break;
+        const char *c = (const char *)d + p;
+        if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  text_utf8(d + p + 6, cl - 6, t->song, sizeof(t->song));
+        if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) text_utf8(d + p + 7, cl - 7, t->artist, sizeof(t->artist));
+        if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.title, sizeof(t->tags.title));
+        if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) utf8_copy(d + p + 7, cl - 7, t->tags.artist, sizeof(t->tags.artist));
+        if (cl > 6 && !strncasecmp(c, "ALBUM=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.album, sizeof(t->tags.album));
+        if (cl > 12 && !strncasecmp(c, "TRACKNUMBER=", 12)) {
+            char num[16];
+            text_utf8(d + p + 12, cl - 12, num, sizeof(num));
+            t->tags.track_no = atoi(num);
+        }
+        if (cl > 22 && !strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22)) {
+            char num[32];
+            text_utf8(d + p + 22, cl - 22, num, sizeof(num));
+            t->tags.replay_gain = (float)atof(num);
+            t->tags.has_replay_gain = 1;
+        }
+        p += cl;
+    }
+}
+
+/* A FLAC PICTURE block: type, MIME, description, four sizes, then the image.
+ * A front cover wins over any other picture. */
+static void flac_picture(Track *t, const uint8_t *d, size_t len) {
+    if (len < 32) return;
+    uint32_t type = be32(d);
+    size_t p = 4, n = be32(d + p);
+    if (n > len - p - 4) return;
+    p += 4 + n;
+    if (p + 4 > len) return;
+    n = be32(d + p);
+    if (n > len - p - 4) return;
+    p += 4 + n;
+    if (p + 20 > len) return;
+    n = be32(d + p + 16);
+    p += 20;
+    if (n == 0 || n > len - p || (t->tags.art && (t->tags.art_front || type != 3))) return;
+    t->tags.art = d + p;
+    t->tags.art_len = n;
+    t->tags.art_front = (type == 3);
+}
+
+static int flac_open(Track *t) {
+    const uint8_t *b = t->buf;
+    size_t pos = 0;
+    if (t->size > 10 && !memcmp(b, "ID3", 3)) pos = 10 + id3_size(b + 6, 1) + ((b[5] & 0x10) ? 10 : 0);
+    if (pos + 8 > t->size || memcmp(b + pos, "fLaC", 4)) return 0;
+    pos += 4;
+    int have_info = 0, last = 0, max_block = 0;
+    while (!last && pos + 4 <= t->size) {
+        const uint8_t *m = b + pos;
+        size_t len = be24(m + 1);
+        last = m[0] >> 7;
+        if (len > t->size - pos - 4) return 0;
+        if ((m[0] & 0x7F) == 0 && len >= 34) {
+            const uint8_t *d = m + 4;
+            max_block = (int)be16(d + 2);
+            t->sample_rate = (int)(be24(d + 10) >> 4);
+            t->file_channels = ((d[12] >> 1) & 7) + 1;
+            t->flac_bits = (((d[12] & 1) << 4) | (d[13] >> 4)) + 1;
+            have_info = 1;
+        } else if ((m[0] & 0x7F) == 4) {
+            flac_comments(t, m + 4, len);
+        } else if ((m[0] & 0x7F) == 6) {
+            flac_picture(t, m + 4, len);
+        }
+        pos += 4 + len;
+    }
+    if (!have_info || t->flac_bits < 4 || t->flac_bits > 24 || t->sample_rate < 1000) return 0;
+
+    /* Seek index: scan for frame headers whose number continues the stream, so a
+     * sync pattern inside compressed data cannot pass for a frame. After 1 MB with
+     * no match (a damaged stream) the next header that checks out is accepted. */
+    size_t cap = 1024, last_hit = pos;
+    uint64_t expect = 0;
+    t->seek = (FlacSeek *)malloc(cap * sizeof(FlacSeek));
+    if (!t->seek) return 0;
+    while (pos + 6 <= t->size) {
+        const uint8_t *p = memchr(b + pos, 0xFF, t->size - pos);
+        if (!p) break;
+        pos = (size_t)(p - b);
+        FlacFrame f;
+        if (!flac_header(p, t, &f) || f.channels != t->file_channels) { pos++; continue; }
+        uint64_t first = f.variable ? f.number : f.number * (uint64_t)max_block;
+        if (first != expect && pos - last_hit < (1u << 20)) { pos++; continue; }
+        if ((size_t)t->flac_frames == cap) {
+            FlacSeek *grown = (FlacSeek *)realloc(t->seek, (cap *= 2) * sizeof(FlacSeek));
+            if (!grown) return 0;
+            t->seek = grown;
+        }
+        t->seek[t->flac_frames].offset = pos;
+        t->seek[t->flac_frames++].first = first;
+        if (f.block > max_block) max_block = f.block;
+        expect = first + (uint64_t)f.block;
+        last_hit = pos;
+        pos += (size_t)f.hdr_len;
+    }
+    if (t->flac_frames == 0) return 0;
+    t->format = FMT_FLAC;
+    t->bits = t->flac_bits;
+    t->total_samples = (long)expect;
+    t->cached_frame = -1;
+    t->work = (int32_t *)malloc(sizeof(int32_t) * 65536 * (size_t)t->file_channels);
+    t->cache = (int32_t *)malloc(sizeof(int32_t) * 65536 * 2);
+    return t->work && t->cache;
+}
+
+static int flac_block(Track *t, long first, int n, int32_t *out) {
+    int got = 0, ch = t->channels;
+    while (got < n) {
+        uint64_t s = (uint64_t)(first + got);
+        int lo = 0, hi = t->flac_frames - 1; /* last frame starting at or before s */
+        if (t->cached_frame >= 0 && t->seek[t->cached_frame].first <= s) lo = t->cached_frame;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (t->seek[mid].first <= s) lo = mid; else hi = mid - 1;
+        }
+        if (!flac_decode(t, lo)) break;
+        long off = (long)(s - t->seek[lo].first);
+        if (off >= t->cached_len) break;
+        int take = t->cached_len - (int)off;
+        if (take > n - got) take = n - got;
+        memcpy(out + (size_t)got * ch, t->cache + (size_t)off * ch, sizeof(int32_t) * (size_t)take * ch);
+        got += take;
+    }
+    memset(out + (size_t)got * ch, 0, sizeof(int32_t) * (size_t)(n - got) * ch);
+    return got;
+}
+
+/* Block idx of a WAV / AIFF / FLAC track; returns the samples per channel in it */
+static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
+    long first = (long)idx * 1152;
+    long left = t->total_samples - first;
+    if (left <= 0) return 0;
+    int n = (left > 1152) ? 1152 : (int)left;
+    if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
+    size_t stride = (size_t)t->sample_bytes * t->file_channels;
+    const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
+    for (int i = 0; i < n; i++, p += stride)
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = pcm_fetch(t, p + (size_t)c * t->sample_bytes);
+    return n;
+}
+
+/* Every decoder of this kind lags its encoder by this many samples */
+#define MP3_DECODER_DELAY 529
+
+/* A Xing/Info/VBRI frame carries encoder metadata, not audio. When it also holds
+ * a LAME tag, *delay and *padding get the samples the encoder added at each end
+ * (otherwise they are left alone). */
+static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *delay, int *padding) {
+    if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
+    /* Encoders disagree on whether the tag sits after the CRC word, so try both */
+    for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
+        const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
+        if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) {
+            uint32_t flags = be32(p + 4);
+            size_t off = 8 + ((flags & 1) ? 4 : 0) + ((flags & 2) ? 4 : 0) + ((flags & 4) ? 100 : 0) + ((flags & 8) ? 4 : 0);
+            const uint8_t *e = p + off, *end = frame + hdr->frame_size;
+            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4))) {
+                *delay = (e[21] << 4) | (e[22] >> 4);
+                *padding = ((e[22] & 0x0F) << 8) | e[23];
+            }
+            return 1;
+        }
+    }
+    return !memcmp(frame + 36, "VBRI", 4);
+}
+
+/* Index all MPEG-1 Layer III frames */
+static int mp3_open(Track *t) {
+    const uint8_t *buf = t->buf;
+    size_t file_size = t->size;
+    if (file_size < 128) return 0;
+    size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags);
+    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
+    if (!offs) return 0;
+    int count = 0, in_sync = 0, delay = -1, padding = -1;
+    double audio_bytes = 0.0;
+    Mp3FrameHeader first = { 0 };
+    while (offset + 4 <= file_size) {
+        Mp3FrameHeader hdr, next;
+        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size) {
+            offset++;
+            in_sync = 0;
+            continue;
+        }
+        /* While searching for sync, demand that the following frame lines up too */
+        size_t next_off = offset + (size_t)hdr.frame_size;
+        if (!in_sync && next_off + 4 <= file_size &&
+            (!parse_frame_header(&buf[next_off], &next) || next.sample_rate != hdr.sample_rate)) {
+            offset++;
+            continue;
+        }
+        in_sync = 1;
+        if (count == 0 && is_info_frame(&buf[offset], &hdr, &delay, &padding)) {
+            offset = next_off;
+            continue;
+        }
+        if (count == 0) first = hdr;
+        audio_bytes += hdr.frame_size;
+        offs[count++] = offset;
+        offset = next_off;
+    }
+    if (count == 0) { free(offs); return 0; }
+    t->format = FMT_MP3;
+    t->offsets = offs;
+    t->total_frames = count;
+    t->first_hdr = first;
+    t->sample_rate = first.sample_rate;
+    t->file_channels = first.channels;
+    t->bits = 16;
+    /* The average, so a variable bitrate file is not described by its first frame */
+    t->kbps = (int)(audio_bytes * 8.0 * first.sample_rate / ((double)count * 1152.0) / 1000.0 + 0.5);
+    t->total_samples = (long)count * 1152;
+    /* Cut what the encoder added, so tracks join without a gap. Padding shorter
+     * than the decoder's delay leaves that much at the end uncut. */
+    if (delay >= 0) {
+        long start = (long)delay + MP3_DECODER_DELAY;
+        long end = (padding > MP3_DECODER_DELAY) ? (long)padding - MP3_DECODER_DELAY : 0;
+        if (start + end < t->total_samples) {
+            t->skip_start = start;
+            t->total_samples -= start + end;
+        }
+    }
+    return 1;
+}
+
+void track_free(Track *t) {
+    free(t->buf);
+    free(t->offsets);
+    free(t->seek);
+    free(t->work);
+    free(t->cache);
+    memset(t, 0, sizeof(*t));
+}
+
+/* Load any supported file; out is replaced only on success */
+int load_track(const char *path, Track *out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsize < 16) { fclose(f); return 0; }
+    Track t;
+    memset(&t, 0, sizeof(t));
+    t.size = (size_t)fsize;
+    t.buf = (uint8_t *)malloc(t.size + 16);
+    if (!t.buf || fread(t.buf, 1, t.size, f) != t.size) { fclose(f); free(t.buf); return 0; }
+    fclose(f);
+    memset(t.buf + t.size, 0, 16);
+    snprintf(t.path, sizeof(t.path), "%s", path);
+
+    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
+        track_free(&t);
+        return 0;
+    }
+    /* More than two channels: keep the front left / right pair */
+    t.channels = (t.file_channels > 1) ? 2 : 1;
+    if (t.format != FMT_MP3) {
+        t.total_frames = (int)((t.total_samples + 1151) / 1152);
+        if (t.format == FMT_FLAC) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
+        else                      t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
+        /* The stream description the GUI shows until the first block plays */
+        t.first_hdr.valid = 1;
+        t.first_hdr.sample_rate = t.sample_rate;
+        t.first_hdr.channels = t.channels;
+        t.first_hdr.channel_mode = (t.channels == 1) ? 3 : 0;
+        t.first_hdr.bitrate = t.kbps * 1000;
+        if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
+        else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
+    } else {
+        snprintf(t.kind, sizeof(t.kind), "MPEG-1 L3");
+    }
+
+    /* Header text: the tags, or the file name without its extension */
+    if (t.song[0] && t.artist[0]) snprintf(t.title, sizeof(t.title), "%s - %s", t.artist, t.song);
+    else if (t.song[0])           snprintf(t.title, sizeof(t.title), "%s", t.song);
+    else {
+        const char *name = strrchr(path, '/');
+        name = name ? name + 1 : path;
+        const char *dot = strrchr(name, '.');
+        size_t len = strlen(name);
+        if (dot && dot != name && strlen(dot) <= 5) len = (size_t)(dot - name);
+        text_utf8((const uint8_t *)name, len, t.title, sizeof(t.title));
+    }
+    if (t.tags.has_replay_gain) {
+        t.replay_gain = t.tags.replay_gain;
+        t.has_replay_gain = 1;
+    }
+    track_free(out);
+    *out = t;
+    return 1;
+}
+
+static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3FrameHeader *hdr) {
+    const uint8_t *frame = &trk->buf[trk->offsets[idx]];
+    if (!parse_frame_header(frame, hdr)) return 0;
+    return decode_mp3_frame(dec, frame, hdr);
+}
+
+/* Jump to a block. MP3s pre-decode the frames before it to prime the bit reservoir. */
+int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
+    if (target < 0) target = 0;
+    if (target >= trk->total_frames) target = trk->total_frames - 1;
+    if (trk->format != FMT_MP3) return target;
+    dec->res_len = 0;
+    for (int f = (target > 2) ? target - 2 : 0; f < target; f++) {
+        Mp3FrameHeader hdr;
+        decode_track_frame(dec, trk, f, &hdr);
+    }
+    return target;
+}
+
+/* The part of block idx that belongs to the track: *from is its first sample in
+ * the block, and the count is returned. Only the ends of a track are ever cut: the
+ * encoder's additions in an MP3, and the unfilled rest of any format's last block. */
+static int track_block_span(const Track *t, int idx, int *from) {
+    long start = (long)idx * 1152, end = start + 1152;
+    long first = t->skip_start, last = t->skip_start + t->total_samples;
+    if (start < first) start = first;
+    if (end > last) end = last;
+    *from = (int)(start - (long)idx * 1152);
+    return (end > start) ? (int)(end - start) : 0;
+}
+
+/* Block idx of any track as 24-bit samples; returns the samples per channel, which
+ * can be 0 at the ends of a track, or -1 past them */
+int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) {
+    if (idx < 0 || idx >= t->total_frames) return -1;
+    if (t->format != FMT_MP3) return pcm_block(t, idx, out);
+    Mp3FrameHeader hdr;
+    decode_track_frame(dec, t, idx, &hdr);
+    int from, n = track_block_span(t, idx, &from);
+    for (int i = 0; i < n; i++)
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm_out[(from + i) * t->channels + c] * 256;
+    return n;
+}
+
+/* Block idx for playback: 16-bit PCM in dec->pcm_out, the spectrum in
+ * dec->subband_energy, and a header describing the stream for the GUI. Returns
+ * how many samples to play, starting at sample *from of the block. */
+int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from) {
+    if (t->format == FMT_MP3) {
+        decode_track_frame(dec, t, idx, hdr);
+        return track_block_span(t, idx, from);
+    }
+    static Analysis vis;
+    static int32_t blk[1152 * 2];
+    static float mono[1152];
+    static uint32_t dither_prng = 0x9E3779B9u;
+    int ch = t->channels, n = pcm_block(t, idx, blk);
+    for (int i = 0; i < 1152; i++) {
+        for (int c = 0; c < ch; c++) {
+            int32_t s = 0;
+            if (i < n) {
+                int32_t raw = blk[i * ch + c];
+                if (t->bits > 16 || t->is_float) {
+                    /* TPDF dither: two uniform random numbers (-128..+127), triangular sum */
+                    dither_prng = dither_prng * 1664525u + 1013904223u;
+                    int32_t r1 = (int32_t)(dither_prng & 0xFF) - 128;
+                    dither_prng = dither_prng * 1664525u + 1013904223u;
+                    int32_t r2 = (int32_t)(dither_prng & 0xFF) - 128;
+                    s = (raw + (r1 + r2)) >> 8;
+                } else {
+                    s = (raw + 128) >> 8;
+                }
+            }
+            dec->pcm_out[i * ch + c] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        }
+        mono[i] = (i < n) ? (float)blk[i * ch] / 8388608.0f : 0.0f;
+    }
+    for (int gr = 0; gr < 2; gr++) {
+        float xr[576];
+        analysis_granule(&vis, &mono[gr * 576], 1, xr);
+        subband_meter(dec, xr);
+    }
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->valid = 1;
+    hdr->sample_rate = t->sample_rate;
+    hdr->channels = ch;
+    hdr->channel_mode = (ch == 1) ? 3 : 0;
+    hdr->bitrate = t->kbps * 1000;
+    return track_block_span(t, idx, from);
+}
+

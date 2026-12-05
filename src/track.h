@@ -1,0 +1,57 @@
+/* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
+#ifndef TRACK_H
+#define TRACK_H
+
+#include "common.h"
+#include "mp3dec.h"
+#include "tags.h"
+
+enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT };
+
+/* One FLAC frame in the seek index */
+typedef struct { size_t offset; uint64_t first; } FlacSeek;
+
+/* A loaded file of any format. Readers hand out 1152-sample blocks (an MP3
+ * frame's worth) of 24-bit samples in int32, at most two channels. */
+typedef struct {
+    int format;                  /* FMT_* */
+    char path[1024];
+    char title[168];             /* "ARTIST - TITLE" for the header */
+    char artist[64], song[100];  /* tags, carried over by the converter */
+    char kind[24];               /* header chip, e.g. "FLAC 16-BIT" */
+    uint8_t *buf;                /* the whole file, plus 16 zero bytes */
+    size_t size;
+    int sample_rate, channels, bits, kbps;
+    long total_samples;          /* per channel */
+    int total_frames;            /* 1152-sample blocks (MP3: frames) */
+    /* MP3: frame index */
+    size_t *offsets;
+    Mp3FrameHeader first_hdr;
+    /* WAV / AIFF: interleaved samples inside buf */
+    size_t data_off;
+    int file_channels, sample_bytes, big_endian, is_float, unsigned8;
+    /* FLAC: frame index and the most recently decoded frame */
+    int flac_bits, flac_frames, cached_frame, cached_len;
+    FlacSeek *seek;
+    int32_t *work;               /* every channel of one frame */
+    int32_t *cache;              /* that frame, interleaved, 24-bit */
+    /* MP3: samples of the encoder's delay and padding to cut, from the LAME tag */
+    long skip_start;
+    float replay_gain;
+    int has_replay_gain;
+    ExtraTags tags;
+} Track;
+
+extern const char *const FMT_NAME[FMT_COUNT];
+extern const char *const FMT_EXT[FMT_COUNT];
+
+int wav_open(Track *t);
+int aiff_open(Track *t);
+void flac_comments(Track *t, const uint8_t *d, size_t len);
+void track_free(Track *t);
+int load_track(const char *path, Track *out);
+int seek_track(Mp3Decoder *dec, const Track *trk, int target);
+int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]);
+int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from);
+
+#endif
