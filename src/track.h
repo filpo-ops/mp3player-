@@ -23,9 +23,10 @@ typedef struct {
     size_t size;
     int sample_rate, channels, bits, kbps;
     long total_samples;          /* per channel */
-    int total_frames;            /* 1152-sample blocks (MP3: frames) */
+    int total_frames;            /* 1152-sample blocks (MPEG-1: frames, MPEG-2: frame pairs) */
     /* MP3: frame index */
     size_t *offsets;
+    int mp3_frames;
     Mp3FrameHeader first_hdr;
     /* WAV / AIFF: interleaved samples inside buf */
     size_t data_off;

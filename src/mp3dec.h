@@ -1,4 +1,4 @@
-/* The MPEG-1 Layer III decoder (ISO/IEC 11172-3), with the tables and DSP constants it shares with the encoder */
+/* The Layer III decoder: MPEG-1, MPEG-2 and MPEG-2.5, with the tables and DSP constants it shares with the encoder */
 #ifndef MP3DEC_H
 #define MP3DEC_H
 
@@ -23,6 +23,7 @@ typedef struct {
     int channels;
     int frame_size;
     int side_info_size;
+    int lsf;             /* MPEG-2 or 2.5: one granule of 576 samples per frame */
 } Mp3FrameHeader;
 
 typedef struct {
@@ -56,7 +57,7 @@ typedef struct {
 } Mp3Decoder;
 
 extern const int BITRATE_TAB[16];
-extern const int SFB_LONG[3][23];
+extern const int SFB_LONG[9][23];
 extern const int HUFF_LINBITS[32];
 extern const uint16_t HUFF32_CODE[16];
 extern const uint8_t HUFF32_LEN[16];
@@ -76,6 +77,8 @@ int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out);
 void imdct_granule(Mp3Decoder *dec, int ch, const GranuleInfo *g, const float xr[576], float sb_samples[18][32]);
 void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels, const float sb_samples[18][32], int16_t *pcm_base);
 void subband_meter(Mp3Decoder *dec, const float xr[576]);
-int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr);
+/* Decode a frame into dec->pcm_out from granule first_gr on (MPEG-1 has two, MPEG-2 one);
+ * 0 when the bit reservoir did not yet hold its data */
+int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr, int first_gr);
 
 #endif

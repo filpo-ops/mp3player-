@@ -1,4 +1,5 @@
-/* The MPEG-1 Layer III decoder (ISO/IEC 11172-3), with the tables and DSP constants it shares with the encoder */
+/* The Layer III decoder: MPEG-1 (ISO/IEC 11172-3), MPEG-2 (ISO/IEC 13818-3) and
+ * MPEG-2.5, with the tables and DSP constants it shares with the encoder */
 #include "mp3dec.h"
 
 /* ============================================================================
@@ -8,22 +9,52 @@
 const int BITRATE_TAB[16] = {
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
 };
+/* MPEG-2 and 2.5 ("lower sampling frequencies"): their own bitrates; the sample
+ * rates are MPEG-1's halved and quartered */
+static const int BITRATE_LSF[16] = {
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+};
 static const int SAMPLERATE_TAB[4] = { 44100, 48000, 32000, 0 };
 static const int SLEN1_TAB[16] = { 0, 0, 0, 0, 3, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4 };
 static const int SLEN2_TAB[16] = { 0, 1, 2, 3, 0, 1, 2, 3, 1, 2, 3, 1, 2, 3, 2, 3 };
 static const int PRETAB[22] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0
 };
-/* Scalefactor band boundaries, indexed by sample rate index (44.1k, 48k, 32k) */
-const int SFB_LONG[3][23] = {
+/* Scalefactor band boundaries, indexed by the header's sr_index: MPEG-1 44.1k,
+ * 48k, 32k; MPEG-2 22.05k, 24k, 16k; MPEG-2.5 11.025k, 12k, 8k */
+const int SFB_LONG[9][23] = {
     { 0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342, 418, 576 },
     { 0, 4, 8, 12, 16, 20, 24, 30, 36, 42, 50, 60, 72, 88, 106, 128, 156, 190, 230, 276, 330, 384, 576 },
-    { 0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 54, 66, 82, 102, 126, 156, 194, 240, 296, 364, 448, 550, 576 }
+    { 0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 54, 66, 82, 102, 126, 156, 194, 240, 296, 364, 448, 550, 576 },
+    { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522, 576 },
+    { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 114, 136, 162, 194, 232, 278, 332, 394, 464, 540, 576 },
+    { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522, 576 },
+    { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522, 576 },
+    { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522, 576 },
+    { 0, 12, 24, 36, 48, 60, 72, 88, 108, 132, 160, 192, 232, 280, 336, 400, 476, 566, 568, 570, 572, 574, 576 }
 };
-static const int SFB_SHORT[3][14] = {
+static const int SFB_SHORT[9][14] = {
     { 0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 136, 192 },
     { 0, 4, 8, 12, 16, 22, 28, 38, 50, 64, 80, 100, 126, 192 },
-    { 0, 4, 8, 12, 16, 22, 30, 42, 58, 78, 104, 138, 180, 192 }
+    { 0, 4, 8, 12, 16, 22, 30, 42, 58, 78, 104, 138, 180, 192 },
+    { 0, 4, 8, 12, 18, 24, 32, 42, 56, 74, 100, 132, 174, 192 },
+    { 0, 4, 8, 12, 18, 26, 36, 48, 62, 80, 104, 136, 180, 192 },
+    { 0, 4, 8, 12, 18, 26, 36, 48, 62, 80, 104, 134, 174, 192 },
+    { 0, 4, 8, 12, 18, 26, 36, 48, 62, 80, 104, 134, 174, 192 },
+    { 0, 4, 8, 12, 18, 26, 36, 48, 62, 80, 104, 134, 174, 192 },
+    { 0, 8, 16, 24, 36, 52, 72, 96, 124, 160, 162, 164, 166, 192 }
+};
+/* MPEG-2 scalefactors come in four groups of bands, each with its own length:
+ * how many scalefactors each group holds, by the way scalefac_compress was coded
+ * (rows; the last three for the right channel of intensity stereo) and the block
+ * (long, short, mixed) */
+static const uint8_t NR_OF_SFB[6][3][4] = {
+    { { 6, 5, 5, 5 }, { 9, 9, 9, 9 }, { 6, 9, 9, 9 } },
+    { { 6, 5, 7, 3 }, { 9, 9, 12, 6 }, { 6, 9, 12, 6 } },
+    { { 11, 10, 0, 0 }, { 18, 18, 0, 0 }, { 15, 18, 0, 0 } },
+    { { 7, 7, 7, 0 }, { 12, 12, 12, 0 }, { 6, 15, 12, 0 } },
+    { { 6, 6, 6, 3 }, { 12, 9, 9, 6 }, { 6, 12, 9, 6 } },
+    { { 8, 8, 5, 0 }, { 15, 12, 9, 0 }, { 6, 18, 9, 0 } }
 };
 const int HUFF_LINBITS[32] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -546,24 +577,25 @@ void init_dsp_tables(void) {
 int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out) {
     memset(out, 0, sizeof(*out));
     if (hdr[0] != 0xFF || (hdr[1] & 0xE0) != 0xE0) return 0;
-    out->version       = (hdr[1] >> 3) & 0x03;
+    out->version       = (hdr[1] >> 3) & 0x03;   /* 3: MPEG-1, 2: MPEG-2, 0: MPEG-2.5 */
     int layer          = (hdr[1] >> 1) & 0x03;
     out->crc_protected = !(hdr[1] & 0x01);
-    if (out->version != 3 || layer != 1) return 0;
+    if (out->version == 1 || layer != 1) return 0;
+    out->lsf           = (out->version != 3);
 
     int br_idx        = (hdr[2] >> 4) & 0x0F;
     int sr_idx        = (hdr[2] >> 2) & 0x03;
     out->padding      = (hdr[2] >> 1) & 0x01;
     out->channel_mode = (hdr[3] >> 6) & 0x03;
     out->mode_ext     = (hdr[3] >> 4) & 0x03;
-    out->bitrate      = BITRATE_TAB[br_idx] * 1000;
-    out->sample_rate  = SAMPLERATE_TAB[sr_idx];
-    out->sr_index     = sr_idx;
+    out->bitrate      = (out->lsf ? BITRATE_LSF : BITRATE_TAB)[br_idx] * 1000;
+    out->sample_rate  = SAMPLERATE_TAB[sr_idx] >> (out->version == 3 ? 0 : out->version == 2 ? 1 : 2);
+    out->sr_index     = sr_idx + (out->version == 3 ? 0 : out->version == 2 ? 3 : 6);
     out->channels     = (out->channel_mode == 3) ? 1 : 2;
     if (out->bitrate == 0 || out->sample_rate == 0) return 0;
 
-    out->frame_size     = ((144 * out->bitrate) / out->sample_rate) + out->padding;
-    out->side_info_size = (out->channels == 1) ? 17 : 32;
+    out->frame_size     = (((out->lsf ? 72 : 144) * out->bitrate) / out->sample_rate) + out->padding;
+    out->side_info_size = out->lsf ? ((out->channels == 1) ? 9 : 17) : ((out->channels == 1) ? 17 : 32);
     out->valid          = 1;
     return 1;
 }
@@ -571,19 +603,25 @@ int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out) {
 static void unpack_side_info(const uint8_t *buf, const Mp3FrameHeader *hdr, SideInfo *si) {
     memset(si, 0, sizeof(*si));
     BitReader br = { buf, 0, hdr->side_info_size * 8 };
-    si->main_data_begin = (int)read_bits(&br, 9);
-    read_bits(&br, (hdr->channels == 1) ? 5 : 3);
-    for (int ch = 0; ch < hdr->channels; ch++)
-        for (int band = 0; band < 4; band++)
-            si->scfsi[ch][band] = (int)read_bits(&br, 1);
+    if (hdr->lsf) {
+        /* MPEG-2: a shorter reservoir pointer, no scalefactor sharing, one granule */
+        si->main_data_begin = (int)read_bits(&br, 8);
+        read_bits(&br, (hdr->channels == 1) ? 1 : 2);
+    } else {
+        si->main_data_begin = (int)read_bits(&br, 9);
+        read_bits(&br, (hdr->channels == 1) ? 5 : 3);
+        for (int ch = 0; ch < hdr->channels; ch++)
+            for (int band = 0; band < 4; band++)
+                si->scfsi[ch][band] = (int)read_bits(&br, 1);
+    }
 
-    for (int gr = 0; gr < 2; gr++) {
+    for (int gr = 0; gr < (hdr->lsf ? 1 : 2); gr++) {
         for (int ch = 0; ch < hdr->channels; ch++) {
             GranuleInfo *g = &si->gr[gr][ch];
             g->part2_3_length    = (int)read_bits(&br, 12);
             g->big_values        = (int)read_bits(&br, 9);
             g->global_gain       = (int)read_bits(&br, 8);
-            g->scalefac_compress = (int)read_bits(&br, 4);
+            g->scalefac_compress = (int)read_bits(&br, hdr->lsf ? 9 : 4);
             g->window_switching  = (int)read_bits(&br, 1);
             if (g->window_switching) {
                 g->block_type       = (int)read_bits(&br, 2);
@@ -604,7 +642,7 @@ static void unpack_side_info(const uint8_t *buf, const Mp3FrameHeader *hdr, Side
                 g->region0_count   = (int)read_bits(&br, 4);
                 g->region1_count   = (int)read_bits(&br, 3);
             }
-            g->preflag            = (int)read_bits(&br, 1);
+            g->preflag            = hdr->lsf ? 0 : (int)read_bits(&br, 1);   /* MPEG-2: from scalefac_compress */
             g->scalefac_scale     = (int)read_bits(&br, 1);
             g->count1table_select = (int)read_bits(&br, 1);
         }
@@ -613,6 +651,20 @@ static void unpack_side_info(const uint8_t *buf, const Mp3FrameHeader *hdr, Side
 
 static int is_short_block(const GranuleInfo *g) {
     return g->window_switching && g->block_type == 2;
+}
+
+/* A mixed block codes its first 36 lines with long bands, the rest with short
+ * ones: how many long bands that is (MPEG-1 8, MPEG-2 6), and the first short band */
+static int mixed_long_bands(const int *sfb_l) {
+    int n = 0;
+    while (sfb_l[n] < 36) n++;
+    return n;
+}
+
+static int mixed_short_start(const int *sfb_s) {
+    int s = 0;
+    while (3 * sfb_s[s] < 36) s++;
+    return s;
 }
 
 /* Stage 2: part2 (scalefactors). With scfsi set, granule 1 keeps granule 0's values. */
@@ -644,15 +696,60 @@ static void read_scalefactors(BitReader *br, const GranuleInfo *g, int gr, const
     }
 }
 
+/* MPEG-2 scalefactors: four groups of bands, each with its own length, both
+ * packed into scalefac_compress, which is coded another way for the right channel
+ * of intensity stereo. For that channel *max gets, per band, the all-ones value
+ * of its length: an intensity position that may not be used. */
+static void read_scalefactors_lsf(BitReader *br, GranuleInfo *g, int is_right, const int *sfb_l,
+                                  int scf_l[22], int scf_s[13][3], int max_l[22], int max_s[13]) {
+    int sfc = g->scalefac_compress, slen[4] = { 0, 0, 0, 0 }, tab;
+    if (!is_right) {
+        if (sfc < 400)      { slen[0] = (sfc >> 4) / 5; slen[1] = (sfc >> 4) % 5; slen[2] = (sfc & 15) >> 2; slen[3] = sfc & 3; tab = 0; }
+        else if (sfc < 500) { sfc -= 400; slen[0] = (sfc >> 2) / 5; slen[1] = (sfc >> 2) % 5; slen[2] = sfc & 3; tab = 1; }
+        else                { sfc -= 500; slen[0] = sfc / 3; slen[1] = sfc % 3; g->preflag = 1; tab = 2; }
+    } else {
+        int isc = sfc >> 1;
+        if (isc < 180)      { slen[0] = isc / 36; slen[1] = (isc % 36) / 6; slen[2] = isc % 6; tab = 3; }
+        else if (isc < 244) { isc -= 180; slen[0] = (isc & 63) >> 4; slen[1] = (isc & 15) >> 2; slen[2] = isc & 3; tab = 4; }
+        else                { isc -= 244; slen[0] = isc / 3; slen[1] = isc % 3; tab = 5; }
+    }
+    int kind = !is_short_block(g) ? 0 : g->mixed_block ? 2 : 1;
+    int val[40], top[40], n = 0;
+    for (int grp = 0; grp < 4; grp++)
+        for (int k = 0; k < NR_OF_SFB[tab][kind][grp]; k++) {
+            val[n] = slen[grp] ? (int)read_bits(br, slen[grp]) : 0;
+            top[n++] = (1 << slen[grp]) - 1;
+        }
+    memset(scf_l, 0, sizeof(int) * 22);
+    memset(scf_s, 0, sizeof(int) * 13 * 3);
+    for (int b = 0; b < 22; b++) max_l[b] = -1;
+    for (int b = 0; b < 13; b++) max_s[b] = -1;
+    int at = 0, sfb = 0;
+    if (kind != 1) {
+        int n_long = (kind == 0) ? 21 : mixed_long_bands(sfb_l);
+        for (; sfb < n_long && at < n; sfb++, at++) { scf_l[sfb] = val[at]; max_l[sfb] = top[at]; }
+        max_l[21] = max_l[20];   /* the last band, never coded, follows the one before */
+        sfb = 3;
+    }
+    if (kind != 0) {
+        for (; sfb < 12 && at + 2 < n; sfb++, at += 3) {
+            for (int win = 0; win < 3; win++) scf_s[sfb][win] = val[at + win];
+            max_s[sfb] = top[at];
+        }
+        max_s[12] = max_s[11];
+    }
+}
+
 /* Stage 2: part3 (Huffman coded spectrum). Returns the count of decoded lines. */
-static int decode_huffman(BitReader *br, const GranuleInfo *g, const int *sfb_l, int end_bit, int is[576]) {
+static int decode_huffman(BitReader *br, const GranuleInfo *g, const int *sfb_l, const int *sfb_s, int end_bit, int is[576]) {
     memset(is, 0, sizeof(int) * 576);
     int bv_limit = g->big_values * 2;
     if (bv_limit > 576) bv_limit = 576;
 
     int r1_start, r2_start;
     if (g->window_switching) {
-        r1_start = 36;
+        /* Implicit: after 3 short bands, 36 mixed lines, or 8 long bands (MPEG-1: all line 36) */
+        r1_start = (g->block_type == 2 && !g->mixed_block) ? 3 * sfb_s[3] : g->mixed_block ? 36 : sfb_l[8];
         r2_start = 576;
     } else {
         int r1 = g->region0_count + 1, r2 = g->region0_count + g->region1_count + 2;
@@ -699,7 +796,7 @@ static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int
     float base_exp = 0.25f * (g->global_gain - 210.0f);
     memset(xr, 0, sizeof(float) * 576);
 
-    int long_end = is_short_block(g) ? (g->mixed_block ? sfb_l[8] : 0) : 576;
+    int long_end = is_short_block(g) ? (g->mixed_block ? 36 : 0) : 576;
     for (int sfb = 0; sfb < 22 && sfb_l[sfb] < long_end && sfb_l[sfb] < nonzero; sfb++) {
         int scf = scf_l[sfb] + (g->preflag ? PRETAB[sfb] : 0);
         float gain = powf(2.0f, base_exp - mult * (float)scf);
@@ -711,7 +808,7 @@ static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int
     }
     if (!is_short_block(g)) return;
 
-    for (int sfb = g->mixed_block ? 3 : 0; sfb < 13; sfb++) {
+    for (int sfb = g->mixed_block ? mixed_short_start(sfb_s) : 0; sfb < 13; sfb++) {
         int width = sfb_s[sfb + 1] - sfb_s[sfb];
         for (int win = 0; win < 3; win++) {
             float gain = powf(2.0f, base_exp - 2.0f * g->subblock_gain[win] - mult * (float)scf_s[sfb][win]);
@@ -725,9 +822,27 @@ static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int
     }
 }
 
-static void apply_intensity(float xr[2][576], int start, int len, int is_pos, uint8_t done[576]) {
-    if (is_pos >= 7) return; /* illegal position: band stays MS/LR coded */
-    float kl = g_is_ratio[is_pos][0], kr = g_is_ratio[is_pos][1];
+/* The left and right gains of intensity position pos, or 0 when pos may not be
+ * used and the band keeps its mid/side or left/right coding. MPEG-1 pans with
+ * tan(pos * pi / 12); MPEG-2 steps one side down by 2^(-1/4) or 2^(-1/2) per
+ * step, and the all-ones value of the band's scalefactor length (max) is illegal. */
+static int intensity_gains(const Mp3FrameHeader *hdr, const GranuleInfo *g_right, int pos, int max,
+                           float *kl, float *kr) {
+    if (!hdr->lsf) {
+        if (pos >= 7) return 0;
+        *kl = g_is_ratio[pos][0];
+        *kr = g_is_ratio[pos][1];
+        return 1;
+    }
+    if (pos == max) return 0;
+    float io = (g_right->scalefac_compress & 1) ? 0.70710678f : 0.84089642f;
+    *kl = *kr = 1.0f;
+    if (pos & 1) *kl = powf(io, (float)((pos + 1) / 2));
+    else if (pos) *kr = powf(io, (float)(pos / 2));
+    return 1;
+}
+
+static void apply_intensity(float xr[2][576], int start, int len, float kl, float kr, uint8_t done[576]) {
     for (int i = start; i < start + len; i++) {
         float m = xr[0][i];
         xr[0][i] = m * kl;
@@ -736,27 +851,34 @@ static void apply_intensity(float xr[2][576], int start, int len, int is_pos, ui
     }
 }
 
-/* Intensity stereo over long bands [0, sfb_end): bands above the right channel's
- * last non-zero band take their position from the right channel's scalefactors. */
-static void intensity_long(float xr[2][576], const int *sfb_l, int sfb_end,
-                           const int scf_l[22], uint8_t done[576]) {
+/* Long bands from the first above the right channel's last nonzero one, up to sfb_end */
+static void intensity_long(const Mp3FrameHeader *hdr, const GranuleInfo *g_right, float xr[2][576],
+                           const int *sfb_l, int sfb_end, const int scf_l[22], const int max_l[22],
+                           uint8_t done[576]) {
     int max_sfb = -1;
     for (int sfb = 0; sfb < sfb_end; sfb++)
         for (int i = sfb_l[sfb]; i < sfb_l[sfb + 1]; i++)
             if (xr[1][i] != 0.0f) { max_sfb = sfb; break; }
-    for (int sfb = max_sfb + 1; sfb < sfb_end; sfb++)
-        apply_intensity(xr, sfb_l[sfb], sfb_l[sfb + 1] - sfb_l[sfb], scf_l[sfb < 21 ? sfb : 20], done);
+    for (int sfb = max_sfb + 1; sfb < sfb_end; sfb++) {
+        int b = sfb < 21 ? sfb : 20;
+        float kl, kr;
+        if (intensity_gains(hdr, g_right, scf_l[b], max_l[b], &kl, &kr))
+            apply_intensity(xr, sfb_l[sfb], sfb_l[sfb + 1] - sfb_l[sfb], kl, kr, done);
+    }
 }
 
+/* Joint stereo: intensity bands first, then mid/side on all the others.
+ * max_l / max_s hold MPEG-2's illegal intensity positions per band. */
 static void process_stereo(const Mp3FrameHeader *hdr, const GranuleInfo *g_right, const int *sfb_l,
-                           const int *sfb_s, const int scf_l[22], const int scf_s[13][3], float xr[2][576]) {
+                           const int *sfb_s, const int scf_l[22], const int scf_s[13][3],
+                           const int max_l[22], const int max_s[13], float xr[2][576]) {
     if (hdr->channels != 2 || hdr->channel_mode != 1) return;
     uint8_t done[576];
     memset(done, 0, sizeof(done));
 
     if (hdr->mode_ext & 0x01) {
         if (is_short_block(g_right)) {
-            int sfb_start = g_right->mixed_block ? 3 : 0, any_short = 0;
+            int sfb_start = g_right->mixed_block ? mixed_short_start(sfb_s) : 0, any_short = 0;
             for (int win = 0; win < 3; win++) {
                 int max_sfb = sfb_start - 1;
                 for (int sfb = sfb_start; sfb < 13; sfb++) {
@@ -766,13 +888,16 @@ static void process_stereo(const Mp3FrameHeader *hdr, const GranuleInfo *g_right
                 }
                 if (max_sfb >= sfb_start) any_short = 1;
                 for (int sfb = max_sfb + 1; sfb < 13; sfb++) {
-                    int width = sfb_s[sfb + 1] - sfb_s[sfb];
-                    apply_intensity(xr, 3 * sfb_s[sfb] + win * width, width, scf_s[sfb < 12 ? sfb : 11][win], done);
+                    int width = sfb_s[sfb + 1] - sfb_s[sfb], b = sfb < 12 ? sfb : 11;
+                    float kl, kr;
+                    if (intensity_gains(hdr, g_right, scf_s[b][win], max_s[b], &kl, &kr))
+                        apply_intensity(xr, 3 * sfb_s[sfb] + win * width, width, kl, kr, done);
                 }
             }
-            if (g_right->mixed_block && !any_short) intensity_long(xr, sfb_l, 8, scf_l, done);
+            if (g_right->mixed_block && !any_short)
+                intensity_long(hdr, g_right, xr, sfb_l, mixed_long_bands(sfb_l), scf_l, max_l, done);
         } else {
-            intensity_long(xr, sfb_l, 22, scf_l, done);
+            intensity_long(hdr, g_right, xr, sfb_l, 22, scf_l, max_l, done);
         }
     }
     if (hdr->mode_ext & 0x02) {
@@ -786,11 +911,12 @@ static void process_stereo(const Mp3FrameHeader *hdr, const GranuleInfo *g_right
     }
 }
 
+
 /* Short bands are coded window-by-window; the IMDCT wants them interleaved (3*k + win) */
 static void reorder_short(const GranuleInfo *g, const int *sfb_s, float xr[576]) {
     if (!is_short_block(g)) return;
     float tmp[576];
-    int sfb_first = g->mixed_block ? 3 : 0;
+    int sfb_first = g->mixed_block ? mixed_short_start(sfb_s) : 0;
     for (int sfb = sfb_first; sfb < 13; sfb++) {
         int start = sfb_s[sfb], width = sfb_s[sfb + 1] - start;
         for (int win = 0; win < 3; win++)
@@ -898,7 +1024,7 @@ void subband_meter(Mp3Decoder *dec, const float xr[576]) {
 
 /* Decodes one frame into dec->pcm_out. Returns 0 (and outputs silence) when the bit
  * reservoir does not yet hold the bytes this frame references, e.g. right after a seek. */
-int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr) {
+int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3FrameHeader *hdr, int first_gr) {
     int hdr_len = 4 + (hdr->crc_protected ? 2 : 0);
     const uint8_t *side_ptr = frame_bytes + hdr_len;
     const uint8_t *main_ptr = side_ptr + hdr->side_info_size;
@@ -927,31 +1053,38 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
         dec->res_len = 2048;
     }
 
+    int granules = hdr->lsf ? 1 : 2;
+    int16_t *out = &dec->pcm_out[first_gr * 576 * hdr->channels];
     if (!have_data) {
-        memset(dec->pcm_out, 0, sizeof(dec->pcm_out));
+        memset(out, 0, sizeof(int16_t) * 576 * (size_t)(granules * hdr->channels));
         return 0;
     }
 
     const int *sfb_l = SFB_LONG[hdr->sr_index];
     const int *sfb_s = SFB_SHORT[hdr->sr_index];
-    int scf_l[2][22], scf_s[2][13][3];
+    int scf_l[2][22], scf_s[2][13][3], max_l[22], max_s[13];
     memset(scf_l, 0, sizeof(scf_l));
     memset(scf_s, 0, sizeof(scf_s));
+    for (int b = 0; b < 22; b++) max_l[b] = -1;
+    for (int b = 0; b < 13; b++) max_s[b] = -1;
 
     BitReader br = { work_buf, 0, total_bytes * 8 };
-    for (int gr = 0; gr < 2; gr++) {
+    for (int gr = 0; gr < granules; gr++) {
         float xr[2][576];
         memset(xr, 0, sizeof(xr));
         for (int ch = 0; ch < hdr->channels; ch++) {
-            const GranuleInfo *g = &si.gr[gr][ch];
+            GranuleInfo *g = &si.gr[gr][ch];
             int end_bit = br.bit_pos + g->part2_3_length;
             if (end_bit > br.max_bits) end_bit = br.max_bits;
-            int is[576];
-            read_scalefactors(&br, g, gr, si.scfsi[ch], scf_l[ch], scf_s[ch]);
-            int nonzero = decode_huffman(&br, g, sfb_l, end_bit, is);
+            int is[576], unused_l[22], unused_s[13];
+            int is_right = (ch == 1 && hdr->channel_mode == 1 && (hdr->mode_ext & 1));
+            if (hdr->lsf) read_scalefactors_lsf(&br, g, is_right, sfb_l, scf_l[ch], scf_s[ch],
+                                                is_right ? max_l : unused_l, is_right ? max_s : unused_s);
+            else          read_scalefactors(&br, g, gr, si.scfsi[ch], scf_l[ch], scf_s[ch]);
+            int nonzero = decode_huffman(&br, g, sfb_l, sfb_s, end_bit, is);
             requantize_granule(g, sfb_l, sfb_s, scf_l[ch], scf_s[ch], is, nonzero, xr[ch]);
         }
-        process_stereo(hdr, &si.gr[gr][1], sfb_l, sfb_s, scf_l[1], scf_s[1], xr);
+        process_stereo(hdr, &si.gr[gr][1], sfb_l, sfb_s, scf_l[1], scf_s[1], max_l, max_s, xr);
 
         for (int ch = 0; ch < hdr->channels; ch++) {
             reorder_short(&si.gr[gr][ch], sfb_s, xr[ch]);
@@ -961,8 +1094,7 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
         for (int ch = 0; ch < hdr->channels; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &si.gr[gr][ch], xr[ch], sb_samples);
-            polyphase_synthesis(dec, ch, hdr->channels, sb_samples,
-                                &dec->pcm_out[gr * 576 * hdr->channels]);
+            polyphase_synthesis(dec, ch, hdr->channels, sb_samples, &out[gr * 576 * hdr->channels]);
         }
     }
     return 1;

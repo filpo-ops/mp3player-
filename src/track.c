@@ -530,16 +530,19 @@ static int mp3_open(Track *t) {
         offset = next_off;
     }
     if (count == 0) { free(offs); return 0; }
+    /* MPEG-2 frames hold half as many samples: a block is two of them */
+    int per_frame = first.lsf ? 576 : 1152;
     t->format = FMT_MP3;
     t->offsets = offs;
-    t->total_frames = count;
+    t->mp3_frames = count;
+    t->total_frames = first.lsf ? (count + 1) / 2 : count;
     t->first_hdr = first;
     t->sample_rate = first.sample_rate;
     t->file_channels = first.channels;
     t->bits = 16;
     /* The average, so a variable bitrate file is not described by its first frame */
-    t->kbps = (int)(audio_bytes * 8.0 * first.sample_rate / ((double)count * 1152.0) / 1000.0 + 0.5);
-    t->total_samples = (long)count * 1152;
+    t->kbps = (int)(audio_bytes * 8.0 * first.sample_rate / ((double)count * per_frame) / 1000.0 + 0.5);
+    t->total_samples = (long)count * per_frame;
     /* Cut what the encoder added, so tracks join without a gap. Padding shorter
      * than the decoder's delay leaves that much at the end uncut. */
     if (delay >= 0) {
@@ -604,7 +607,7 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
         if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {
-        snprintf(t.kind, sizeof(t.kind), "MPEG-1 L3");
+        snprintf(t.kind, sizeof(t.kind), "%s L3", !t.first_hdr.lsf ? "MPEG-1" : t.first_hdr.version == 2 ? "MPEG-2" : "MPEG-2.5");
     }
 
     /* Header text: the tags, or the file name without its extension */
@@ -628,9 +631,25 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
 }
 
 static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3FrameHeader *hdr) {
-    const uint8_t *frame = &trk->buf[trk->offsets[idx]];
-    if (!parse_frame_header(frame, hdr)) return 0;
-    return decode_mp3_frame(dec, frame, hdr);
+    if (!trk->first_hdr.lsf) {
+        const uint8_t *frame = &trk->buf[trk->offsets[idx]];
+        if (!parse_frame_header(frame, hdr)) return 0;
+        return decode_mp3_frame(dec, frame, hdr, 0);
+    }
+    /* MPEG-2: the block's two frames, one granule each; past the last, silence */
+    int ok = 0;
+    for (int k = 0; k < 2; k++) {
+        int f = idx * 2 + k;
+        Mp3FrameHeader h;
+        const uint8_t *frame = (f < trk->mp3_frames) ? &trk->buf[trk->offsets[f]] : NULL;
+        if (frame && parse_frame_header(frame, &h) && h.lsf) {
+            ok |= decode_mp3_frame(dec, frame, &h, k);
+            *hdr = h;
+        } else {
+            memset(&dec->pcm_out[k * 576 * trk->channels], 0, sizeof(int16_t) * 576 * (size_t)trk->channels);
+        }
+    }
+    return ok;
 }
 
 /* Jump to a block. MP3s pre-decode the frames before it to prime the bit reservoir. */

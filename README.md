@@ -10,7 +10,7 @@ The window is a frameless pixel-art player drawn by the program itself, with a
 
 ## Features
 
-- **Playback:** MP3 (MPEG-1 Layer III), FLAC, WAV and AIFF, with gapless joins
+- **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), FLAC, WAV and AIFF, with gapless joins
   between tracks (LAME / Lavc encoder delay and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders. The list has shuffle, repeat (off / all / one) and search, and it
@@ -89,7 +89,6 @@ In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S and
 
 ## Limitations
 
-- MP3 means MPEG-1 Layer III. MPEG-2 / 2.5 "LSF" files (low sample rates) and
-  Ogg are not supported.
+- MP3 means Layer III; Layer I and II files and Ogg are not supported.
 - The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
   at the same bitrate it sounds worse than LAME.

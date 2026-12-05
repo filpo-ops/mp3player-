@@ -324,7 +324,7 @@ void pl_probe(PlItem *it) {
                 if (!parse_frame_header(b + pos, &h)) continue;
                 size_t off = pos + 4 + (h.crc_protected ? 2 : 0) + (size_t)h.side_info_size;
                 if (off + 12 <= size && (!memcmp(b + off, "Xing", 4) || !memcmp(b + off, "Info", 4)) && (be32(b + off + 4) & 1))
-                    seconds = (long)((double)be32(b + off + 8) * 1152.0 / h.sample_rate);
+                    seconds = (long)((double)be32(b + off + 8) * (h.lsf ? 576.0 : 1152.0) / h.sample_rate);
                 else
                     seconds = (long)((double)(size - pos) * 8.0 / h.bitrate);
                 break;

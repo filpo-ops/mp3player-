@@ -152,7 +152,7 @@ int main(int argc, char *argv[]) {
 
     Track *trk = &g_eng.trk;
     Mp3Decoder *dec = &g_eng.dec;
-    Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32 };
+    Mp3FrameHeader demo_hdr = { 1, 3, 0, 128000, 44100, 0, 0, 1, 2, 2, 417, 32, 0 };
     trk->first_hdr = demo_hdr;
     trk->sample_rate = 44100;
     trk->channels = 2;
