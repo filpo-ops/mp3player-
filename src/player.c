@@ -18,6 +18,7 @@
 /* module headers */
 #include "tags.h"
 #include "mp3dec.h"
+#include "filterbank.h"
 
 /* The X window is a canvas larger than the player panel: the pixel art pokes out
  * past the panel edges into the margin, and the SHAPE extension cuts away every
@@ -69,64 +70,12 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
 }
 
 /* ============================================================================
- * HYBRID ANALYSIS FILTERBANK: THE ENCODER'S STAGES 4 - 5, RUN FORWARD
- * ============================================================================ */
-
-/* Polyphase analysis followed by a windowed MDCT in each subband: the inverse of
- * the decoder's synthesis + IMDCT, so the 576 lines it makes decode back to the
- * input. It also gives WAV / AIFF / FLAC tracks the same spectrum as MP3s. */
-typedef struct {
-    float fifo[512];     /* filterbank input history, newest sample first */
-    float prev[32][18];  /* last granule's subband samples: the MDCT's first half */
-} Analysis;
-
-/* One granule of one channel: 576 samples (stride apart, range -1..1) -> xr[576] */
-static void analysis_granule(Analysis *a, const float *pcm, int stride, float xr[576]) {
-    float sb[18][32];
-    for (int s = 0; s < 18; s++) {
-        memmove(a->fifo + 32, a->fifo, sizeof(float) * 480);
-        for (int i = 0; i < 32; i++) a->fifo[31 - i] = pcm[(s * 32 + i) * stride];
-        float y[64];
-        for (int i = 0; i < 64; i++) {
-            float sum = 0.0f;
-            for (int j = 0; j < 512; j += 64) sum += g_ana_win[i + j] * a->fifo[i + j];
-            y[i] = sum;
-        }
-        for (int k = 0; k < 32; k++) {
-            float sum = 0.0f;
-            for (int i = 0; i < 64; i++) sum += g_ana_cos[k][i] * y[i];
-            sb[s][k] = sum;
-        }
-    }
-    for (int k = 0; k < 32; k++) {
-        /* The decoder negates odd samples of odd subbands after its IMDCT; undo that first */
-        float z[36];
-        for (int n = 0; n < 18; n++) {
-            z[n] = a->prev[k][n];
-            z[n + 18] = ((k & 1) && (n & 1)) ? -sb[n][k] : sb[n][k];
-            a->prev[k][n] = z[n + 18];
-        }
-        for (int m = 0; m < 18; m++) {
-            float sum = 0.0f;
-            for (int n = 0; n < 36; n++) sum += g_mdct_cos[m][n] * z[n];
-            xr[k * 18 + m] = sum;
-        }
-    }
-}
-
-/* ============================================================================
  * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
  * ============================================================================ */
 
 enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT };
 static const char *const FMT_NAME[FMT_COUNT] = { "MP3", "WAV", "AIFF", "FLAC" };
 static const char *const FMT_EXT[FMT_COUNT]  = { ".mp3", ".wav", ".aiff", ".flac" };
-
-static uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
-static uint32_t le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
-static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
-static uint32_t be24(const uint8_t *p) { return (uint32_t)p[0] << 16 | be16(p + 1); }
-static uint32_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
 
 /* One FLAC frame in the seek index */
 typedef struct { size_t offset; uint64_t first; } FlacSeek;

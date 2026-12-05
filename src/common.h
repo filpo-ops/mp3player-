@@ -36,4 +36,11 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/* Unsigned integers read from bytes, little- and big-endian */
+static inline uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+static inline uint32_t le32(const uint8_t *p) { return le16(p) | le16(p + 2) << 16; }
+static inline uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static inline uint32_t be24(const uint8_t *p) { return (uint32_t)p[0] << 16 | be16(p + 1); }
+static inline uint32_t be32(const uint8_t *p) { return be16(p) << 16 | be16(p + 2); }
+
 #endif
