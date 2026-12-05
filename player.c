@@ -6682,6 +6682,20 @@ static int handle_mouse_click(int button, int mx, int my) {
             fb_clamp_scroll();
             return 1;
         }
+        /* Over the equalizer the wheel raises or lowers the band under the pointer, 1 dB a notch */
+        if (!g_bar_mode && g_eq_open && in_rect(&R_EQ_PANEL, mx, my)) {
+            for (int b = 0; b < EQ_BANDS; b++) {
+                GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+                if (!in_rect(&hit, mx, my)) continue;
+                int gain = g_eq.gain_db[b] + (button == 4 ? 1 : -1);
+                if (gain >= -12 && gain <= 12) {
+                    g_eq.gain_db[b] = gain;
+                    g_eq.dirty = 1;
+                }
+                g_eq_sel_band = b;
+            }
+            return 1;
+        }
         /* The wheel turns the volume over the volume controls, and seeks 5 s anywhere else */
         if (g_bar_mode ? in_rect(&RB_VOL, mx, my) : (in_rect(&R_VOL, mx, my) || in_rect(&R_MUTE, mx, my)))
             set_volume(g_volume + (button == 4 ? 5 : -5));
