@@ -49,7 +49,11 @@ int wav_open(Track *t);
 int aiff_open(Track *t);
 void flac_comments(Track *t, const uint8_t *d, size_t len);
 void track_free(Track *t);
+/* Read a file of any format into out (freeing what out held); 0 when it will not play */
 int load_track(const char *path, Track *out);
+/* The same from size bytes in buf, which must have 16 more bytes of room after
+ * them; the track takes buf over (and frees it on failure). path is for the title. */
+int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out);
 int seek_track(Mp3Decoder *dec, const Track *trk, int target);
 int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]);
 int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from);

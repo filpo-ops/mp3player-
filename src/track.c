@@ -569,13 +569,19 @@ int load_track(const char *path, Track *out) {
     fseek(f, 0, SEEK_END);
     long fsize = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (fsize < 16) { fclose(f); return 0; }
+    if (fsize < 0) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsize + 16);
+    if (!buf || fread(buf, 1, (size_t)fsize, f) != (size_t)fsize) { fclose(f); free(buf); return 0; }
+    fclose(f);
+    return track_from_memory(path, buf, (size_t)fsize, out);
+}
+
+int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
+    if (size < 16) { free(buf); return 0; }
     Track t;
     memset(&t, 0, sizeof(t));
-    t.size = (size_t)fsize;
-    t.buf = (uint8_t *)malloc(t.size + 16);
-    if (!t.buf || fread(t.buf, 1, t.size, f) != t.size) { fclose(f); free(t.buf); return 0; }
-    fclose(f);
+    t.size = size;
+    t.buf = buf;
     memset(t.buf + t.size, 0, 16);
     snprintf(t.path, sizeof(t.path), "%s", path);
 
