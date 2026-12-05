@@ -1,12 +1,8 @@
 /* Lucy's helmet portrait, cut from the Cyberpunk Edgerunners wallpaper and quantized
  * to 35 colors. Rows are palette indices: '.' is transparent, 0-9 A-Z a-z index the
- * palette. The rest of the art is drawn procedurally in player.c. */
+ * palette. The rest of the art is drawn procedurally in art.c. */
 
-typedef struct {
-    int w, h;
-    const uint32_t *pal;
-    const char *const *rows;
-} Sprite;
+#include "gui.h"
 
 static const uint32_t SPR_HERO_PAL[35] = {
     0x060918, 0xF2F8FF, 0x586AA9, 0x1E52A9, 0x9C6BA6, 0xC1ABC3, 0x629DE7, 0x0B2D9A,
