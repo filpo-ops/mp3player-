@@ -10,9 +10,23 @@
 #include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
+#include "engine.h"
 #include "sound.h"
 
 typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
+
+/* The listening modes that are on, for the title bar ("" when none): "// SLEEP 29M" */
+static void modes_text(char *out, size_t max) {
+    size_t n = 0;
+    out[0] = '\0';
+    if (g_eng.sleep_at > 0) {
+        int left = (int)ceil((g_eng.sleep_at - now_seconds()) / 60.0);
+        n += (size_t)snprintf(out + n, max - n, "%sSLEEP %dM", n ? "  " : "// ", left > 0 ? left : 0);
+    } else if (g_eng.sleep_end) {
+        n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
+    }
+    (void)n;
+}
 
 void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
                              int cur_frame, int total_frames, int paused, int picking) {
@@ -60,8 +74,15 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     gui_rect(ox + 4, oy + 4, PANEL_W - 8, 26, C_TITLEBAR);
     gui_rect(ox + 4, oy + 30, PANEL_W - 8, 2, C_YELLOW);
     gui_text(ox + 48, oy + 13, "MP3 PLAYER", C_WHITE, 1);
-    gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
-    for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+    /* After the name, the listening modes that are on, if any */
+    char modes[64];
+    modes_text(modes, sizeof(modes));
+    if (modes[0]) {
+        gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+    } else {
+        gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
+        for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+    }
     int push = gui_button(&R_MIN, &BTN_DARK);
     gui_icon(&ICON_MIN, R_MIN.x + 6 + push, R_MIN.y + 4 + push, C_ICE, 2);
     push = gui_button(&R_CLOSE, &BTN_RED);

@@ -141,6 +141,8 @@ static void art_track_changed(void) {
     pthread_mutex_lock(&g_lock);
 }
 
+static int g_sleep_step;   /* the sleep timer: 0 off, 1 to 6 its minutes, 7 the end of the track */
+
 int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
@@ -303,6 +305,18 @@ int main(int argc, char *argv[]) {
                 picker_open(&picker, 1, PICK_ADD);
             } else if (act == 53) {
                 g_albumart.show_big = !g_albumart.show_big;
+            } else if (act == 60) {
+                /* The sleep timer: off, in 15 to 120 minutes, at the end of the track, off */
+                static const int MINUTES[6] = { 15, 30, 45, 60, 90, 120 };
+                char note[32];
+                g_sleep_step = (g_sleep_step + 1) % 8;
+                g_eng.sleep_fade = 0.0f;
+                g_eng.sleep_end = (g_sleep_step == 7);
+                g_eng.sleep_at = (g_sleep_step >= 1 && g_sleep_step <= 6) ? now_seconds() + MINUTES[g_sleep_step - 1] * 60.0 : 0.0;
+                if (g_eng.sleep_at > 0)  snprintf(note, sizeof(note), "SLEEP IN %d MIN", MINUTES[g_sleep_step - 1]);
+                else if (g_eng.sleep_end) snprintf(note, sizeof(note), "SLEEP AT TRACK END");
+                else                     snprintf(note, sizeof(note), "SLEEP OFF");
+                osd_show(note);
             } else if (act == 54) {
                 /* Save the list: offered in the folder that holds all of it */
                 char suggest[1100], dir[1024];
@@ -424,9 +438,35 @@ int main(int argc, char *argv[]) {
 
         if (step) engine_jump(pl_walk(step, 0, 1), step);
 
+        /* The sleep timer: as it goes off the sound fades out over 8 s, then pauses */
+        if (g_eng.sleep_at > 0 && now >= g_eng.sleep_at) {
+            float faded = g_eng.paused ? 1.0f : (float)((now - g_eng.sleep_at) / 8.0);
+            if (faded >= 1.0f) {
+                g_eng.sleep_at = 0;
+                g_eng.sleep_fade = 0.0f;
+                g_sleep_step = 0;
+                if (!g_eng.paused) osd_show("SLEEP: PAUSED");
+                g_eng.paused = 1;
+            } else {
+                g_eng.sleep_fade = faded;
+            }
+        }
+
         /* The track is over and nothing was read ahead for it */
         if (g_eng.ended) {
-            if (g_eng.next_ready) {
+            if (g_eng.sleep_end) {
+                /* the sleep timer's end of the track: on to the next, and paused there */
+                g_eng.sleep_end = 0;
+                g_sleep_step = 0;
+                g_eng.ended = 0;
+                int i = pl_walk(1, 1, 1);
+                if (i < 0 || !engine_jump(i, 1)) {
+                    g_eng.cur_frame = 0;
+                    track_start(dec, trk);
+                }
+                g_eng.paused = 1;
+                osd_show("SLEEP: PAUSED");
+            } else if (g_eng.next_ready) {
                 g_eng.ended = 0; /* it arrived just now: the engine takes it */
             } else {
                 int was = g_pl.cur, i = pl_walk(1, 1, 1);

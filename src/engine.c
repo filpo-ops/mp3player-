@@ -80,6 +80,10 @@ void *engine_main(void *arg) {
         if (g_eng.cur_frame >= total) {
             if (t->total_frames <= 0) {
                 g_eng.cur_frame = 0;
+            } else if (g_eng.sleep_end) {
+                g_eng.ended = 1;   /* the sleep timer: the window thread pauses at the next track */
+                engine_wake_ui();
+                continue;
             } else if (g_repeat == REPEAT_ONE) {
                 g_eng.cur_frame = 0;
                 track_start(&g_eng.dec, &g_eng.trk);
@@ -132,6 +136,7 @@ void *engine_main(void *arg) {
         eq_process(vol_pcm, n, ch, rate > 0 ? rate : 44100);
         float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
         if (rg_scale > 2.0f) rg_scale = 2.0f;
+        rg_scale *= 1.0f - g_eng.sleep_fade;
         volume_apply_block(vol_pcm, n, ch, rg_scale, &g_eng.seek_fade);
 
         pthread_mutex_unlock(&g_lock);

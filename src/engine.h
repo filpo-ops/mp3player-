@@ -24,6 +24,11 @@ typedef struct {
     unsigned swaps;      /* changes the engine made by itself, not yet noticed by the window thread */
     int wake_fd[2];      /* a byte here wakes the window thread */
     int seek_fade;       /* ramp up over this many samples after seek/unpause */
+    /* The sleep timer: when it goes off (now_seconds(); 0 for none), or that it waits
+     * for the end of the track; and how far the sound has faded as it goes off, 0 to 1 */
+    double sleep_at;
+    int sleep_end;
+    float sleep_fade;
 } Engine;
 
 extern const char *const REPEAT_KEY[3];
