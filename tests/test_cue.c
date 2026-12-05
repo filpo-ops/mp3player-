@@ -54,7 +54,22 @@ static void check_ranges(const char *path, const char *what) {
     }
     load_track(path, &part);
     CHECK(!track_set_range(&part, n, 0), "%s: a range past the end is refused", what);
+
+    /* The next track had from this one without reading the file again: the same
+     * samples, and still there once the first is gone */
+    Track next;
+    memset(&next, 0, sizeof(next));
+    track_set_range(&part, 0, 3001);
+    CHECK(track_share(&part, &next) && next.buf == part.buf && *part.shares == 2, "%s: sharing the file", what);
+    CHECK(track_set_range(&next, 3001, 9000), "%s: a range of the shared file", what);
+    int32_t *got = decode_all(&next, &m);
+    CHECK(m == 9000 && !memcmp(got, all + 3001 * ch, sizeof(int32_t) * 9000 * (size_t)ch), "%s: the shared file's range differs", what);
+    free(got);
     track_free(&part);
+    got = decode_all(&next, &m);
+    CHECK(m == 9000 && !memcmp(got, all + 3001 * ch, sizeof(int32_t) * 9000 * (size_t)ch), "%s: the shared file, alone", what);
+    free(got);
+    track_free(&next);
     track_free(&whole);
     free(all);
 }
@@ -132,16 +147,21 @@ int main(void) {
     Track t;
     memset(&t, 0, sizeof(t));
     long rate = 0;
-    if (g_pl.n == 4 && pl_load(1, &t)) {
+    if (g_pl.n == 4 && pl_load(1, &t, NULL)) {
         rate = t.sample_rate;
         CHECK(t.total_samples == 15 * rate / 75 && t.base == 15 * rate / 75, "track 2: %ld samples from %ld", t.total_samples, t.base);
         CHECK(!strcmp(t.title, "Guest - Caf\xC3\xA9") && !strcmp(t.tags.album, "The Album") && t.tags.track_no == 2,
               "track 2's names: '%s' '%s' %d", t.title, t.tags.album, t.tags.track_no);
         CHECK(pl_item_is(1, &t) && !pl_item_is(0, &t) && !pl_item_is(2, &t), "which item the track is");
+        Track u;
+        memset(&u, 0, sizeof(u));
+        CHECK(pl_shares(2, &t) && !pl_shares(3, &t) && pl_load(2, &u, &t) && u.buf == t.buf && pl_item_is(2, &u),
+              "the sheet's next track shares the file");
+        track_free(&u);
     } else {
         CHECK(0, "track 2 does not load");
     }
-    CHECK(g_pl.n == 4 && pl_load(2, &t) && t.total_samples == 26460 - 40 * 588, "track 4 runs to the end: %ld", t.total_samples);
+    CHECK(g_pl.n == 4 && pl_load(2, &t, NULL) && t.total_samples == 26460 - 40 * 588, "track 4 runs to the end: %ld", t.total_samples);
     track_free(&t);
 
     /* A folder with a sheet: its tracks in place of the file it splits */
@@ -159,7 +179,7 @@ int main(void) {
     setenv("XDG_CONFIG_HOME", xdg, 1);
     memset(&t, 0, sizeof(t));
     g_pl.cur = 1;
-    pl_load(1, &t);
+    pl_load(1, &t, NULL);
     state_save(&t, 0.25);
     pl_clear();
     pl_load_saved();

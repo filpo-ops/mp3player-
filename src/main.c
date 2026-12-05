@@ -170,7 +170,7 @@ int main(int argc, char *argv[]) {
     if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
         /* One file: it, with its folder as the list */
         pl_set_folder(argv[1]);
-        if (g_pl.cur < 0 || !pl_load(g_pl.cur, trk))
+        if (g_pl.cur < 0 || !pl_load(g_pl.cur, trk, NULL))
             fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", argv[1]);
     } else if (argc >= 2) {
         /* Several, or a folder: a list of exactly these */
@@ -180,7 +180,7 @@ int main(int argc, char *argv[]) {
             if (!pl_add_path(abs_path, 1, 0, 0)) fprintf(stderr, "Nothing to play in '%s'\n", argv[i]);
         }
         for (int i = 0; i < g_pl.n; i++) {
-            if (pl_load(i, trk)) { g_pl.cur = i; break; }
+            if (pl_load(i, trk, NULL)) { g_pl.cur = i; break; }
             g_pl.it[i].bad = 1;
         }
     } else if (resume[0]) {
@@ -188,7 +188,7 @@ int main(int argc, char *argv[]) {
         int i = (resume_item >= 0 && resume_item < g_pl.n && !strcmp(g_pl.it[resume_item].path, resume)) ? resume_item : pl_find(resume);
         if (i >= 0) g_pl.cur = i;
         else pl_set_folder(resume);
-        resumed = g_pl.cur >= 0 && pl_load(g_pl.cur, trk);
+        resumed = g_pl.cur >= 0 && pl_load(g_pl.cur, trk, NULL);
     }
 
     GuiWindow gui;
@@ -470,9 +470,10 @@ int main(int argc, char *argv[]) {
             (trk->total_frames - g_eng.cur_frame) * 1152.0 / trk->sample_rate < 8.0) {
             static Track ahead;
             memset(&ahead, 0, sizeof(ahead));
-            pthread_mutex_unlock(&g_lock);
-            int ok = pl_load(upcoming, &ahead);   /* the list changes only on this thread */
-            pthread_mutex_lock(&g_lock);
+            int shared = pl_shares(upcoming, trk);   /* the next of a sheet's tracks: quick, so under the lock */
+            if (!shared) pthread_mutex_unlock(&g_lock);
+            int ok = pl_load(upcoming, &ahead, shared ? trk : NULL);   /* the list changes only on this thread */
+            if (!shared) pthread_mutex_lock(&g_lock);
             if (ok) {
                 g_eng.next = ahead;
                 g_eng.next_ready = 1;

@@ -465,8 +465,10 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
 }
 
 /* Read list item i into t: its file, and for a CUE sheet's track only its stretch
- * of it, under the sheet's names. t is replaced only on success. */
-int pl_load(int i, Track *t) {
+ * of it, under the sheet's names. If playing holds that same file, for another of
+ * the sheet's tracks, it is shared rather than read again (the caller holds the
+ * lock). t is replaced only on success. */
+int pl_load(int i, Track *t, Track *playing) {
     if (i < 0 || i >= g_pl.n) return 0;
     char path[1024];
     PlCue cue;
@@ -475,7 +477,7 @@ int pl_load(int i, Track *t) {
     if (cued) cue = *g_pl.it[i].cue;
     static Track loaded;
     memset(&loaded, 0, sizeof(loaded));
-    if (!load_track(path, &loaded)) return 0;
+    if (!(pl_shares(i, playing) ? track_share(playing, &loaded) : load_track(path, &loaded))) return 0;
     if (cued) {
         double rate = loaded.sample_rate;
         long first = lround(cue.start * rate / 75.0), last = (cue.end >= 0) ? lround(cue.end * rate / 75.0) : 0;
@@ -498,6 +500,13 @@ int pl_load(int i, Track *t) {
     *t = loaded;
     memset(&loaded, 0, sizeof(loaded));
     return 1;
+}
+
+/* Can list item i be had from the track playing, without reading its file? So it
+ * can when both are a CUE sheet's tracks of the same file. */
+int pl_shares(int i, const Track *playing) {
+    return playing && i >= 0 && i < g_pl.n && g_pl.it[i].cue && playing->buf && playing->range[1] != 0 &&
+           !strcmp(playing->path, g_pl.it[i].path);
 }
 
 /* Is t what list item i plays? (A CUE sheet's tracks share one file.) */
@@ -830,9 +839,10 @@ int engine_jump(int idx, int dir) {
     while (idx >= 0) {
         static Track tmp;
         memset(&tmp, 0, sizeof(tmp));
-        pthread_mutex_unlock(&g_lock);
-        int ok = pl_load(idx, &tmp);
-        pthread_mutex_lock(&g_lock);
+        int shared = pl_shares(idx, &g_eng.trk);   /* another of a sheet's tracks: quick, so under the lock */
+        if (!shared) pthread_mutex_unlock(&g_lock);
+        int ok = pl_load(idx, &tmp, shared ? &g_eng.trk : NULL);
+        if (!shared) pthread_mutex_lock(&g_lock);
         if (ok) {
             track_free(&g_eng.trk);
             g_eng.trk = tmp;

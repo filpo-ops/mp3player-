@@ -43,6 +43,11 @@ typedef struct {
      * block, the rest of the way in skip_start), and the range kept, in CD frames */
     long base;
     int range[2];
+    /* the whole file's length, before any range */
+    long whole_samples, whole_skip;
+    int whole_frames;
+    /* buf and the indexes, when held with other tracks (a CUE sheet's), and by how many */
+    int *shares;
     /* Ogg Vorbis: the decoder; and a cover decoded out of a comment */
     struct VorbisDec *vorbis;
     uint8_t *art_buf;
@@ -60,6 +65,7 @@ void flac_comments(Track *t, const uint8_t *d, size_t len);
 void track_free(Track *t);
 /* Read a file of any format into out (freeing what out held); 0 when it will not play */
 int load_track(const char *path, Track *out);
+int track_share(Track *src, Track *out);
 /* The same from size bytes in buf, which must have 16 more bytes of room after
  * them; the track takes buf over (and frees it on failure). path is for the title. */
 int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out);

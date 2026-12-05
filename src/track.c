@@ -609,13 +609,55 @@ static int mp3_open(Track *t) {
 
 void track_free(Track *t) {
     vorbis_close(t->vorbis);
-    free(t->art_buf);
-    free(t->buf);
-    free(t->offsets);
-    free(t->seek);
     free(t->work);
     free(t->cache);
+    if (!t->shares || --*t->shares == 0) {
+        free(t->art_buf);
+        free(t->buf);
+        free(t->offsets);
+        free(t->seek);
+        free(t->shares);
+    }
     memset(t, 0, sizeof(*t));
+}
+
+/* out becomes the same file as src, whole, without reading it again: the file and
+ * its indexes are shared (and freed with the last track holding them), only what
+ * decoding changes is out's own. For a CUE sheet's next track, from the one that
+ * plays. Not to be called while src is being decoded on another thread. */
+int track_share(Track *src, Track *out) {
+    if (!src->buf) return 0;
+    if (!src->shares) {
+        src->shares = (int *)malloc(sizeof(int));
+        if (!src->shares) return 0;
+        *src->shares = 1;
+    }
+    Track t = *src;
+    t.work = t.cache = NULL;
+    t.vorbis = NULL;
+    t.cached_frame = -1;
+    t.cached_len = 0;
+    if (t.format == FMT_FLAC) {
+        t.work = (int32_t *)malloc(sizeof(int32_t) * 65536 * (size_t)t.file_channels);
+        t.cache = (int32_t *)malloc(sizeof(int32_t) * 65536 * 2);
+        if (!t.work || !t.cache) { free(t.work); free(t.cache); return 0; }
+    } else if (t.format == FMT_OGG) {
+        int rate, channels;
+        long total;
+        const uint8_t *comments;
+        size_t comments_len;
+        t.vorbis = vorbis_open(t.buf, t.size, &rate, &channels, &total, &comments, &comments_len);
+        if (!t.vorbis) return 0;
+    }
+    (*src->shares)++;
+    t.base = 0;
+    t.skip_start = t.whole_skip;
+    t.total_samples = t.whole_samples;
+    t.total_frames = t.whole_frames;
+    t.range[0] = t.range[1] = 0;
+    track_free(out);
+    *out = t;
+    return 1;
 }
 
 /* Load any supported file; out is replaced only on success */
@@ -679,6 +721,9 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
         t.replay_gain = t.tags.replay_gain;
         t.has_replay_gain = 1;
     }
+    t.whole_samples = t.total_samples;
+    t.whole_skip = t.skip_start;
+    t.whole_frames = t.total_frames;
     track_free(out);
     *out = t;
     return 1;
@@ -723,9 +768,13 @@ int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
     return target;
 }
 
-/* Keep only count samples from sample first on (count 0: to the end), as for a CUE
- * sheet's track inside an album's one file. Returns 0 when nothing is left. */
+/* Keep only count samples of the file from sample first on (count 0: to the end), as
+ * for a CUE sheet's track inside an album's one file. Returns 0 when nothing is left. */
 int track_set_range(Track *t, long first, long count) {
+    t->base = 0;
+    t->skip_start = t->whole_skip;
+    t->total_samples = t->whole_samples;
+    t->total_frames = t->whole_frames;
     if (first < 0) first = 0;
     if (first >= t->total_samples) return 0;
     if (count <= 0 || count > t->total_samples - first) count = t->total_samples - first;
