@@ -34,7 +34,7 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
         for (int ch = 0; ch < 2; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &g, xr[ch], sb_samples);
-            polyphase_synthesis(dec, ch, 2, sb_samples, &dec->pcm_out[gr * 576 * 2]);
+            polyphase_synthesis(dec, ch, 2, sb_samples, gr * 576 * 2);
         }
     }
 }
@@ -61,7 +61,7 @@ static void engine_wake_ui(void) {
 
 void *engine_main(void *arg) {
     (void)arg;
-    static int16_t vol_pcm[1152 * 2];
+    static int32_t vol_pcm[1152 * 2];
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
@@ -121,8 +121,8 @@ void *engine_main(void *arg) {
         if (hdr.valid) g_eng.hdr = hdr;
         g_eng.cur_frame++;
         if (n <= 0) continue;
-        /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
-        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
+        /* The 24-bit samples, copied so dec stays clean at full scale for the oscilloscope */
+        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm24[from * ch + i];
         eq_process(vol_pcm, n, ch, rate > 0 ? rate : 44100);
         float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
         if (rg_scale > 2.0f) rg_scale = 2.0f;

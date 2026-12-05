@@ -976,8 +976,7 @@ void imdct_granule(Mp3Decoder *dec, int ch, const GranuleInfo *g, const float xr
     }
 }
 
-void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
-                                const float sb_samples[18][32], int16_t *pcm_base) {
+void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels, const float sb_samples[18][32], int at) {
     float *V = dec->synth_buf[ch];
     int offset = dec->synth_offset[ch];
     for (int s = 0; s < 18; s++) {
@@ -998,12 +997,17 @@ void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels,
             }
             /* Clamped while still a float: a damaged frame can give values no int
              * holds, or NaN, and converting those is undefined */
-            float scaled = pcm_f * 32768.0f;
-            int32_t val;
+            float scaled = pcm_f * 32768.0f, hi = pcm_f * 8388608.0f;
+            int32_t val, val24;
             if (scaled >= 32767.0f)      val = 32767;
             else if (scaled > -32768.0f) val = (int32_t)(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
             else                         val = -32768;
-            pcm_base[(s * 32 + j) * channels + ch] = (int16_t)val;
+            if (hi >= 8388607.0f)        val24 = 8388607;
+            else if (hi > -8388608.0f)   val24 = (int32_t)(hi + (hi >= 0.0f ? 0.5f : -0.5f));
+            else                         val24 = -8388608;
+            int k = at + (s * 32 + j) * channels + ch;
+            dec->pcm_out[k] = (int16_t)val;
+            dec->pcm24[k] = val24;
         }
     }
     dec->synth_offset[ch] = offset;
@@ -1054,9 +1058,10 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
     }
 
     int granules = hdr->lsf ? 1 : 2;
-    int16_t *out = &dec->pcm_out[first_gr * 576 * hdr->channels];
+    int out = first_gr * 576 * hdr->channels;
     if (!have_data) {
-        memset(out, 0, sizeof(int16_t) * 576 * (size_t)(granules * hdr->channels));
+        memset(&dec->pcm_out[out], 0, sizeof(int16_t) * 576 * (size_t)(granules * hdr->channels));
+        memset(&dec->pcm24[out], 0, sizeof(int32_t) * 576 * (size_t)(granules * hdr->channels));
         return 0;
     }
 
@@ -1094,7 +1099,7 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
         for (int ch = 0; ch < hdr->channels; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &si.gr[gr][ch], xr[ch], sb_samples);
-            polyphase_synthesis(dec, ch, hdr->channels, sb_samples, &out[gr * 576 * hdr->channels]);
+            polyphase_synthesis(dec, ch, hdr->channels, sb_samples, out + gr * 576 * hdr->channels);
         }
     }
     return 1;

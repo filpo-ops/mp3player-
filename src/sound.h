@@ -28,7 +28,8 @@ extern const char *const EQ_LABELS[EQ_BANDS];
 extern EqState g_eq;
 
 void eq_reset(void);
-void eq_process(int16_t *pcm, int samples, int channels, int sample_rate);
-void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale, int *seek_fade);
+/* Both work on 24-bit samples, interleaved */
+void eq_process(int32_t *pcm, int samples, int channels, int sample_rate);
+void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade);
 
 #endif

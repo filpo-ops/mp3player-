@@ -60,7 +60,7 @@ static void eq_update_coeffs(int sample_rate) {
     }
 }
 
-void eq_process(int16_t *pcm, int samples, int channels, int sample_rate) {
+void eq_process(int32_t *pcm, int samples, int channels, int sample_rate) {
     if (!g_eq.enabled) return;
     int active = 0;
     for (int b = 0; b < EQ_BANDS; b++) if (g_eq.gain_db[b] != 0) { active = 1; break; }
@@ -77,14 +77,13 @@ void eq_process(int16_t *pcm, int samples, int channels, int sample_rate) {
                 eq->d2[c] = eq->b2 * x - eq->a2 * y;
                 x = y;
             }
-            int32_t val = (int32_t)lrintf(x);
-            pcm[i * channels + c] = (int16_t)(val > 32767 ? 32767 : val < -32768 ? -32768 : val);
+            pcm[i * channels + c] = (x >= 8388607.0f) ? 8388607 : (x > -8388608.0f) ? (int32_t)lrintf(x) : -8388608;
         }
     }
 }
 
 /* Scale a block by volume and ReplayGain, with soft easing and seek fade-in */
-void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
+void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
     static float last = 1.0f;
     float v = g_muted ? 0.0f : (float)g_volume / 100.0f;
     float gain = v * v * v * rg_scale;
@@ -97,8 +96,8 @@ void volume_apply_block(int16_t *pcm, int samples, int channels, float rg_scale,
         }
         float total_g = g * fade;
         for (int c = 0; c < channels; c++) {
-            int32_t val = (int32_t)lrintf((float)pcm[i * channels + c] * total_g);
-            pcm[i * channels + c] = (int16_t)(val > 32767 ? 32767 : val < -32768 ? -32768 : val);
+            float x = (float)pcm[i * channels + c] * total_g;
+            pcm[i * channels + c] = (x >= 8388607.0f) ? 8388607 : (x > -8388608.0f) ? (int32_t)lrintf(x) : -8388608;
         }
     }
     last = gain;

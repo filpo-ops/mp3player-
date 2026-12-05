@@ -647,6 +647,7 @@ static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3Fra
             *hdr = h;
         } else {
             memset(&dec->pcm_out[k * 576 * trk->channels], 0, sizeof(int16_t) * 576 * (size_t)trk->channels);
+            memset(&dec->pcm24[k * 576 * trk->channels], 0, sizeof(int32_t) * 576 * (size_t)trk->channels);
         }
     }
     return ok;
@@ -690,7 +691,7 @@ int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) 
     return n;
 }
 
-/* Block idx for playback: 16-bit PCM in dec->pcm_out, the spectrum in
+/* Block idx for playback: 24-bit PCM in dec->pcm24 and 16-bit in dec->pcm_out, the spectrum in
  * dec->subband_energy, and a header describing the stream for the GUI. Returns
  * how many samples to play, starting at sample *from of the block. */
 int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from) {
@@ -701,24 +702,11 @@ int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, in
     static Analysis vis;
     static int32_t blk[1152 * 2];
     static float mono[1152];
-    static uint32_t dither_prng = 0x9E3779B9u;
     int ch = t->channels, n = pcm_block(t, idx, blk);
     for (int i = 0; i < 1152; i++) {
         for (int c = 0; c < ch; c++) {
-            int32_t s = 0;
-            if (i < n) {
-                int32_t raw = blk[i * ch + c];
-                if (t->bits > 16 || t->is_float) {
-                    /* TPDF dither: two uniform random numbers (-128..+127), triangular sum */
-                    dither_prng = dither_prng * 1664525u + 1013904223u;
-                    int32_t r1 = (int32_t)(dither_prng & 0xFF) - 128;
-                    dither_prng = dither_prng * 1664525u + 1013904223u;
-                    int32_t r2 = (int32_t)(dither_prng & 0xFF) - 128;
-                    s = (raw + (r1 + r2)) >> 8;
-                } else {
-                    s = (raw + 128) >> 8;
-                }
-            }
+            int32_t raw = (i < n) ? blk[i * ch + c] : 0, s = (raw + 128) >> 8;
+            dec->pcm24[i * ch + c] = raw;
             dec->pcm_out[i * ch + c] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
         }
         mono[i] = (i < n) ? (float)blk[i * ch] / 8388608.0f : 0.0f;

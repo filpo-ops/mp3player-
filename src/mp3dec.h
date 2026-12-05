@@ -50,7 +50,8 @@ typedef struct {
     float synth_buf[2][1024];
     int synth_offset[2];
     float subband_energy[32];
-    int16_t pcm_out[1152 * 2];
+    int16_t pcm_out[1152 * 2];   /* the last block, 16-bit: what the visualizers draw */
+    int32_t pcm24[1152 * 2];     /* the same at 24 bits: what is played */
     int last_global_gain;
     int last_block_type;
     int last_main_data_begin;
@@ -75,7 +76,8 @@ extern uint16_t g_crc16[256];
 void init_dsp_tables(void);
 int parse_frame_header(const uint8_t *hdr, Mp3FrameHeader *out);
 void imdct_granule(Mp3Decoder *dec, int ch, const GranuleInfo *g, const float xr[576], float sb_samples[18][32]);
-void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels, const float sb_samples[18][32], int16_t *pcm_base);
+/* 18 x 32 subband samples of channel ch into pcm_out and pcm24, from sample index at */
+void polyphase_synthesis(Mp3Decoder *dec, int ch, int channels, const float sb_samples[18][32], int at);
 void subband_meter(Mp3Decoder *dec, const float xr[576]);
 /* Decode a frame into dec->pcm_out from granule first_gr on (MPEG-1 has two, MPEG-2 one);
  * 0 when the bit reservoir did not yet hold its data */

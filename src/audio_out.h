@@ -9,11 +9,15 @@ typedef struct {
     FILE *pipe_fp;
     int sample_rate;
     int channels;
+    int bits;      /* what the sink takes: 32 (24-bit samples in the top bits), or 16 */
     int broken;
+    uint32_t dither;
 } RawAudioOut;
 
 void audio_init(RawAudioOut *ao, int sample_rate, int channels);
-int audio_write(RawAudioOut *ao, const int16_t *pcm, int samples, int channels);
+/* samples x channels of 24-bit sound; 0 when there is no working sink, so the
+ * caller must keep time itself */
+int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels);
 void audio_close(RawAudioOut *ao);
 
 #endif

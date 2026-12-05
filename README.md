@@ -18,8 +18,10 @@ The window is a frameless pixel-art player drawn by the program itself, with a
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
   changed.
-- **Sound:** volume on a cubic curve, ReplayGain, a 5-band equalizer with presets,
-  TPDF dither for high-resolution sources and a short fade-in after seeks.
+- **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
+  play bit for bit and turning the volume down loses nothing; volume on a cubic
+  curve, ReplayGain, a 5-band equalizer with presets and a short fade-in after
+  seeks. A sound device that only takes 16 bits gets TPDF dither.
 - **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
 - **Desktop integration:** media keys and the desktop media widget through MPRIS,
