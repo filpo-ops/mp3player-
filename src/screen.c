@@ -12,6 +12,7 @@
 #include "plpanel.h"
 #include "engine.h"
 #include "sound.h"
+#include "tempo.h"
 
 typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
 
@@ -25,6 +26,7 @@ static void modes_text(char *out, size_t max) {
     } else if (g_eng.sleep_end) {
         n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
     }
+    if (g_eng.speed_step) n += (size_t)snprintf(out + n, max - n, "%s%gX", n ? "  " : "// ", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
     if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
     (void)n;
 }

@@ -1,8 +1,9 @@
-/* The sound on its way out: volume, the equalizer, and the words written to the
- * sink, 32-bit or dithered down to 16 */
+/* The sound on its way out: volume, the equalizer, the speed, and the words written
+ * to the sink, 32-bit or dithered down to 16 */
 #include "test.h"
 #include "audio_out.h"
 #include "sound.h"
+#include "tempo.h"
 
 #define RATE 48000
 
@@ -103,5 +104,36 @@ int main(void) {
     mean /= n - 2;
     CHECK(worst <= 1.5 && fabs(mean) < 0.05, "dither: off by up to %.2f, %.3f on average", worst, mean);
     CHECK(w16[0] == 32767 && w16[1] == -32768, "full scale stays full scale: %d %d", w16[0], w16[1]);
+
+    /* Speed: a 440 Hz tone, fed in blocks as the engine does, comes out as long as
+     * the speed makes it, at the same pitch and a steady level */
+    static const double speeds[3] = { 0.75, 1.5, 2.0 };
+    for (int k = 0; k < 3; k++) {
+        static int32_t tone[RATE * 2 * 2], stretched[RATE * 6];
+        int n = RATE * 2;
+        for (int i = 0; i < n; i++) tone[i * 2] = tone[i * 2 + 1] = (int32_t)lrint(0.4 * 8388607.0 * sin(2 * M_PI * 440 * i / RATE));
+        Tempo *t = tempo_new();
+        long got = 0;
+        for (int i = 0; i < n; i += 1152)
+            got += tempo_process(t, tone + i * 2, n - i < 1152 ? n - i : 1152, 2, RATE, speeds[k], stretched + got * 2, 4096);
+        tempo_free(t);
+        double want = n / speeds[k];
+        CHECK(got <= want && got > want - RATE * 0.05, "speed %.2f: %ld samples out of %d, wanted %.0f", speeds[k], got, n, want);
+        long first = -1, last = -1;
+        int crossings = 0;
+        for (long i = got / 4; i < got * 3 / 4; i++)
+            if (stretched[(i - 1) * 2] < 0 && stretched[i * 2] >= 0) { if (first < 0) first = i; last = i; crossings++; }
+        double freq = (crossings - 1) * (double)RATE / (double)(last - first);
+        CHECK(fabs(freq - 440.0) < 1.0, "speed %.2f: the tone is at %.1f Hz", speeds[k], freq);
+        double lo = 1e9, hi = -1e9;
+        for (long s = got / 4; s + RATE / 100 < got * 3 / 4; s += RATE / 100) {
+            double e = 0;
+            for (int i = 0; i < RATE / 100; i++) e += (double)stretched[(s + i) * 2] * stretched[(s + i) * 2];
+            e = 20 * log10(sqrt(e / (RATE / 100)) / (0.4 * 8388607.0 / sqrt(2.0)));
+            if (e < lo) lo = e;
+            if (e > hi) hi = e;
+        }
+        CHECK(lo > -0.5 && hi < 0.5, "speed %.2f: the level goes from %+.2f to %+.2f dB", speeds[k], lo, hi);
+    }
     return test_done("sound");
 }

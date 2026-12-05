@@ -402,6 +402,8 @@ void handle_key(uint32_t key) {
     case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
     case 'z':        g_gui_action = 60; break;                        /* Sleep timer */
     case 'b':        g_gui_action = 61; break;                        /* A-B loop */
+    case '[':        g_gui_action = 62; break;                        /* Slower */
+    case ']':        g_gui_action = 63; break;                        /* Faster */
     case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
     case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
     case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;

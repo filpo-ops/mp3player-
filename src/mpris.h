@@ -11,7 +11,7 @@ typedef struct {
     uint8_t in[262144];
     size_t in_len, skip;
     uint32_t got_reply_serial, got_reply_value; /* for the handshake's method calls */
-    int last_paused, last_volume, last_repeat, last_shuffle, last_n;
+    int last_paused, last_volume, last_repeat, last_shuffle, last_n, last_speed;
     unsigned last_track;
     int synced;
 } Bus;

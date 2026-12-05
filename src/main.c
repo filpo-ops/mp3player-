@@ -38,6 +38,7 @@
 #include "screen.h"
 #include "sound.h"
 #include "state.h"
+#include "tempo.h"
 #include "track.h"
 #include "writer.h"
 #include "x11.h"
@@ -324,6 +325,13 @@ int main(int argc, char *argv[]) {
                     g_eng.loop_state = 1;
                     snprintf(note, sizeof(note), "LOOP FROM %s", a);
                 }
+                osd_show(note);
+            } else if (act == 62 || act == 63) {
+                /* Speed: a step slower or faster, at the same pitch */
+                int s = g_eng.speed_step + (act == 63 ? 1 : -1);
+                if (s >= -TEMPO_NORMAL && s < TEMPO_STEPS - TEMPO_NORMAL) g_eng.speed_step = s;
+                char note[24];
+                snprintf(note, sizeof(note), "SPEED %gX", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
                 osd_show(note);
             } else if (act == 60) {
                 /* The sleep timer: off, in 15 to 120 minutes, at the end of the track, off */

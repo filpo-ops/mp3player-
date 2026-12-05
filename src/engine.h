@@ -31,6 +31,8 @@ typedef struct {
     float sleep_fade;
     /* The A-B loop: 0 off, 1 with A marked, 2 looping; its blocks */
     int loop_state, loop_a, loop_b;
+    /* The speed: an offset from TEMPO_NORMAL in TEMPO_SPEED, 0 for as recorded */
+    int speed_step;
 } Engine;
 
 extern const char *const REPEAT_KEY[3];

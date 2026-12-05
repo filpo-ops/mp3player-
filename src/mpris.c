@@ -5,6 +5,7 @@
 #include "playlist.h"
 #include "sound.h"
 #include "tags.h"
+#include "tempo.h"
 #include "track.h"
 
 /* ============================================================================
@@ -202,9 +203,9 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     int have = g_eng.trk.path[0] != '\0';
     PROP_S("PlaybackStatus", g_eng.paused ? "Paused" : "Playing")
     PROP_S("LoopStatus", g_repeat == REPEAT_ONE ? "Track" : g_repeat == REPEAT_ALL ? "Playlist" : "None")
-    PROP_D("Rate", 1.0)
-    PROP_D("MinimumRate", 1.0)
-    PROP_D("MaximumRate", 1.0)
+    PROP_D("Rate", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step])
+    PROP_D("MinimumRate", TEMPO_SPEED[0])
+    PROP_D("MaximumRate", TEMPO_SPEED[TEMPO_STEPS - 1])
     PROP_B("Shuffle", g_shuffle)
     PROP_D("Volume", g_muted ? 0.0 : g_volume / 100.0)
     PROP_B("CanGoNext", g_pl.n > 0)
@@ -350,6 +351,16 @@ static void mpris_method(const char *member, const char *sig, const char *sender
         } else if (!strcmp(name, "Shuffle") && !strcmp(vs, "b")) {
             uint32_t v = rd_u32(r);
             if (!r->bad) g_shuffle = v != 0;
+        } else if (!strcmp(name, "Rate") && !strcmp(vs, "d")) {
+            /* the nearest speed offered; 0 means pause, as the specification has it */
+            double v = rd_f64(r);
+            if (!r->bad && v == 0.0 && !g_eng.paused) g_gui_action = 1;
+            if (!r->bad && v > 0.0) {
+                int best = 0;
+                for (int i = 1; i < TEMPO_STEPS; i++)
+                    if (fabs(log(TEMPO_SPEED[i] / v)) < fabs(log(TEMPO_SPEED[best] / v))) best = i;
+                g_eng.speed_step = best - TEMPO_NORMAL;
+            }
         } else if (strcmp(name, "Rate")) {
             err = "org.freedesktop.DBus.Error.PropertyReadOnly";
         }
@@ -578,7 +589,9 @@ void mpris_sync(void) {
     int ch_status = fresh || paused != g_bus.last_paused, ch_vol = fresh || vol != g_bus.last_volume;
     int ch_loop = fresh || g_repeat != g_bus.last_repeat, ch_shuffle = fresh || g_shuffle != g_bus.last_shuffle;
     int ch_track = fresh || track != g_bus.last_track, ch_n = fresh || g_pl.n != g_bus.last_n;
-    if (!(ch_status || ch_vol || ch_loop || ch_shuffle || ch_track || ch_n)) return;
+    int ch_rate = fresh || g_eng.speed_step != g_bus.last_speed;
+    if (!(ch_status || ch_vol || ch_loop || ch_shuffle || ch_track || ch_n || ch_rate)) return;
+    g_bus.last_speed = g_eng.speed_step;
     g_bus.synced = 1;
     g_bus.last_paused = paused;
     g_bus.last_volume = vol;
@@ -600,6 +613,7 @@ void mpris_sync(void) {
     CHANGED(ch_track, "CanSeek")
     CHANGED(ch_n, "CanGoNext")
     CHANGED(ch_n, "CanGoPrevious")
+    CHANGED(ch_rate, "Rate")
 #undef CHANGED
     db_array_end(&body, at, start);
     size_t s2, a2 = db_array_begin(&body, 4, &s2); /* no properties merely invalidated */

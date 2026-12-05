@@ -1,6 +1,7 @@
 /* The playback engine: decoding and the sound output on their own thread, under one lock shared with the window */
 #include "engine.h"
 #include "sound.h"
+#include "tempo.h"
 
 /* Built-in Stage 4/5 IMDCT + Polyphase Synthesizer Demo when no MP3 file is loaded yet */
 static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_idx) {
@@ -61,7 +62,10 @@ static void engine_wake_ui(void) {
 
 void *engine_main(void *arg) {
     (void)arg;
-    static int32_t vol_pcm[1152 * 2];
+    static int32_t vol_pcm[1152 * 2], stretched[4096 * 2];
+    Tempo *tempo = tempo_new();
+    int expect_frame = -1;           /* the block that follows on from the last one played */
+    unsigned expect_serial = g_eng.serial;
     sigset_t all;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
@@ -100,6 +104,8 @@ void *engine_main(void *arg) {
                 g_eng.hdr = t->first_hdr;
                 g_eng.loop_state = 0;
                 track_start(&g_eng.dec, &g_eng.trk);
+                expect_frame = 0;   /* the sound runs on into it */
+                expect_serial = g_eng.serial + 1;
                 if (!same) {
                     g_eng.seek_fade = 256;
                     eq_reset();
@@ -131,6 +137,11 @@ void *engine_main(void *arg) {
             continue;
         }
 
+        /* A jump (a seek, another track, the loop) breaks the stream the speed change works on */
+        if (g_eng.cur_frame != expect_frame || g_eng.serial != expect_serial) tempo_reset(tempo);
+        expect_frame = g_eng.cur_frame + 1;
+        expect_serial = g_eng.serial;
+
         Mp3FrameHeader hdr = t->first_hdr;
         int from = 0, n = 1152;
         if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
@@ -140,14 +151,22 @@ void *engine_main(void *arg) {
         if (n <= 0) continue;
         /* The 24-bit samples, copied so dec stays clean at full scale for the oscilloscope */
         for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm24[from * ch + i];
-        eq_process(vol_pcm, n, ch, rate > 0 ? rate : 44100);
+        int32_t *pcm = vol_pcm;
+        if (g_eng.speed_step != 0 && rate > 0) {
+            /* Faster or slower: the samples that come out of the time stretch, if any yet */
+            double speed = TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step];
+            n = tempo_process(tempo, vol_pcm, n, ch, rate, speed, stretched, 4096);
+            pcm = stretched;
+            if (n <= 0) continue;
+        }
+        eq_process(pcm, n, ch, rate > 0 ? rate : 44100);
         float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
         if (rg_scale > 2.0f) rg_scale = 2.0f;
         rg_scale *= 1.0f - g_eng.sleep_fade;
-        volume_apply_block(vol_pcm, n, ch, rg_scale, &g_eng.seek_fade);
+        volume_apply_block(pcm, n, ch, rg_scale, &g_eng.seek_fade);
 
         pthread_mutex_unlock(&g_lock);
-        if (!audio_write(&g_eng.ao, vol_pcm, n, ch)) {
+        if (!audio_write(&g_eng.ao, pcm, n, ch)) {
             /* No audio sink to block on: keep real time with the clock instead */
             deadline += (double)n / rate;
             double wait = deadline - now_seconds();
@@ -157,6 +176,7 @@ void *engine_main(void *arg) {
         pthread_mutex_lock(&g_lock);
     }
     pthread_mutex_unlock(&g_lock);
+    tempo_free(tempo);
     return NULL;
 }
 
