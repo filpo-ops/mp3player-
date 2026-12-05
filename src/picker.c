@@ -19,8 +19,8 @@ void picker_open(FilePicker *pk, int multi, int purpose) {
                  "exec 2>/dev/null; "
                  "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (%s)'%s; "
                  "elif command -v zenity >/dev/null; then exec zenity --file-selection%s --file-filter='Audio | %s'; fi",
-                 "*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF", multi ? " --multiple --separate-output" : "",
-                 multi ? " --multiple --separator='\n'" : "", "*.mp3 *.flac *.wav *.aif *.aiff *.MP3 *.FLAC *.WAV *.AIF *.AIFF");
+                 "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA", multi ? " --multiple --separate-output" : "",
+                 multi ? " --multiple --separator='\n'" : "", "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA");
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }

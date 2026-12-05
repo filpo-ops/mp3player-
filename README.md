@@ -1,17 +1,18 @@
 # MP3 Player
 
 A music player and audio converter for Linux written from scratch in plain C. It
-has no third-party libraries: it uses only libc, libm and pthreads. The MP3
-decoder, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG decoders, the
-X11 client and the D-Bus client are all in `src/`.
+has no third-party libraries: it uses only libc, libm and pthreads. The MP3 and
+Vorbis decoders, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG
+decoders, the X11 client and the D-Bus client are all in `src/`.
 
 The window is a frameless pixel-art player drawn by the program itself, with a
 32-band spectrum, an oscilloscope, a seven-segment clock and procedurally drawn art.
 
 ## Features
 
-- **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), FLAC, WAV and AIFF, with gapless joins
-  between tracks (LAME / Lavc encoder delay and padding are trimmed).
+- **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), Ogg Vorbis, FLAC,
+  WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder delay
+  and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders. The list has shuffle, repeat (off / all / one) and search, and it
   is saved between runs, along with the playing position.
@@ -91,6 +92,7 @@ In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S and
 
 ## Limitations
 
-- MP3 means Layer III; Layer I and II files and Ogg are not supported.
+- MP3 means Layer III: Layer I and II files are not supported, nor is Opus. The
+  converter reads Ogg Vorbis but does not write it.
 - The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
   at the same bitrate it sounds worse than LAME.

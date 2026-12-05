@@ -1,12 +1,13 @@
 /* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
 #include "track.h"
 #include "filterbank.h"
+#include "vorbis.h"
 
 /* ============================================================================
  * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
  * ============================================================================ */
-const char *const FMT_NAME[FMT_COUNT] = { "MP3", "WAV", "AIFF", "FLAC" };
-const char *const FMT_EXT[FMT_COUNT]  = { ".mp3", ".wav", ".aiff", ".flac" };
+const char *const FMT_NAME[FMT_KINDS] = { "MP3", "WAV", "AIFF", "FLAC", "OGG" };
+const char *const FMT_EXT[FMT_KINDS]  = { ".mp3", ".wav", ".aiff", ".flac", ".ogg" };
 
 /* What a playable PCM stream can be: rates from 1 kHz to 768 kHz, up to 64 channels */
 static int pcm_params_ok(long rate, long channels) {
@@ -322,6 +323,28 @@ static int flac_decode(Track *t, int fi) {
     return 1;
 }
 
+static void flac_picture(Track *t, const uint8_t *d, size_t len);
+
+/* Base64 text into bytes (out has room for len * 3 / 4); the count, or 0 */
+static size_t base64_decode(const uint8_t *in, size_t len, uint8_t *out) {
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        int c = in[i], v = (c >= 'A' && c <= 'Z') ? c - 'A' : (c >= 'a' && c <= 'z') ? c - 'a' + 26 :
+                           (c >= '0' && c <= '9') ? c - '0' + 52 : (c == '+') ? 62 : (c == '/') ? 63 : -1;
+        if (c == '=') break;
+        if (v < 0) continue;
+        acc = acc << 6 | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[n++] = (uint8_t)(acc >> bits);
+        }
+    }
+    return n;
+}
+
 void flac_comments(Track *t, const uint8_t *d, size_t len) {
     if (len < 8) return;
     size_t p = 4 + le32(d);
@@ -348,6 +371,11 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
             text_utf8(d + p + 22, cl - 22, num, sizeof(num));
             t->tags.replay_gain = (float)atof(num);
             t->tags.has_replay_gain = 1;
+        }
+        /* Ogg keeps its cover here: a FLAC picture block in base64 */
+        if (cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->art_buf) {
+            t->art_buf = (uint8_t *)malloc((cl - 23) * 3 / 4 + 16);
+            if (t->art_buf) flac_picture(t, t->art_buf, base64_decode(d + p + 23, cl - 23, t->art_buf));
         }
         p += cl;
     }
@@ -462,12 +490,30 @@ static int flac_block(Track *t, long first, int n, int32_t *out) {
 }
 
 /* Block idx of a WAV / AIFF / FLAC track; returns the samples per channel in it */
+/* Ogg Vorbis: the decoder does the work; the comment header gives the tags */
+static int ogg_open(Track *t) {
+    int rate = 0, channels = 0;
+    long total = 0;
+    const uint8_t *comments = NULL;
+    size_t comments_len = 0;
+    t->vorbis = vorbis_open(t->buf, t->size, &rate, &channels, &total, &comments, &comments_len);
+    if (!t->vorbis) return 0;
+    t->format = FMT_OGG;
+    t->sample_rate = rate;
+    t->file_channels = channels;
+    t->bits = 24;
+    t->total_samples = total;
+    if (comments) flac_comments(t, comments, comments_len);
+    return 1;
+}
+
 static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     long first = (long)idx * 1152;
     long left = t->total_samples - first;
     if (left <= 0) return 0;
     int n = (left > 1152) ? 1152 : (int)left;
     if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
+    if (t->format == FMT_OGG) return vorbis_read(t->vorbis, first, n, out);
     size_t stride = (size_t)t->sample_bytes * t->file_channels;
     const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
     for (int i = 0; i < n; i++, p += stride)
@@ -563,6 +609,8 @@ static int mp3_open(Track *t) {
 }
 
 void track_free(Track *t) {
+    vorbis_close(t->vorbis);
+    free(t->art_buf);
     free(t->buf);
     free(t->offsets);
     free(t->seek);
@@ -594,7 +642,7 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
     memset(t.buf + t.size, 0, 16);
     snprintf(t.path, sizeof(t.path), "%s", path);
 
-    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
+    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
         track_free(&t);
         return 0;
     }
@@ -602,7 +650,7 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
     t.channels = (t.file_channels > 1) ? 2 : 1;
     if (t.format != FMT_MP3) {
         t.total_frames = (int)((t.total_samples + 1151) / 1152);
-        if (t.format == FMT_FLAC) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
+        if (t.format == FMT_FLAC || t.format == FMT_OGG) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
         else                      t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
         /* The stream description the GUI shows until the first block plays */
         t.first_hdr.valid = 1;
@@ -610,7 +658,8 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
         t.first_hdr.channels = t.channels;
         t.first_hdr.channel_mode = (t.channels == 1) ? 3 : 0;
         t.first_hdr.bitrate = t.kbps * 1000;
-        if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
+        if (t.format == FMT_OGG) snprintf(t.kind, sizeof(t.kind), "OGG VORBIS");
+        else if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {
         snprintf(t.kind, sizeof(t.kind), "%s L3", !t.first_hdr.lsf ? "MPEG-1" : t.first_hdr.version == 2 ? "MPEG-2" : "MPEG-2.5");

@@ -6,7 +6,8 @@
 #include "mp3dec.h"
 #include "tags.h"
 
-enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT };
+/* FMT_COUNT counts the formats the converter can write; Ogg Vorbis is only read */
+enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT, FMT_OGG = FMT_COUNT, FMT_KINDS };
 
 /* One FLAC frame in the seek index */
 typedef struct { size_t offset; uint64_t first; } FlacSeek;
@@ -38,13 +39,16 @@ typedef struct {
     int32_t *cache;              /* that frame, interleaved, 24-bit */
     /* MP3: samples of the encoder's delay and padding to cut, from the LAME tag */
     long skip_start;
+    /* Ogg Vorbis: the decoder; and a cover decoded out of a comment */
+    struct VorbisDec *vorbis;
+    uint8_t *art_buf;
     float replay_gain;
     int has_replay_gain;
     ExtraTags tags;
 } Track;
 
-extern const char *const FMT_NAME[FMT_COUNT];
-extern const char *const FMT_EXT[FMT_COUNT];
+extern const char *const FMT_NAME[FMT_KINDS];
+extern const char *const FMT_EXT[FMT_KINDS];
 
 int wav_open(Track *t);
 int aiff_open(Track *t);

@@ -67,7 +67,7 @@ static int decode_to_file(const char *in_path, const char *out_path) {
 /* Headless conversion: the output format follows the output file's extension */
 static int convert_cli(const char *in_path, const char *out_path, int kbps) {
     int format = format_from_path(out_path);
-    if (format < 0) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
+    if (format < 0 || format >= FMT_COUNT) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
     int valid = 0;
     for (int b = 1; b < 15; b++) valid |= (BITRATE_TAB[b] == kbps);
     if (format == FMT_MP3 && !valid) { fprintf(stderr, "MP3 bitrates: 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n"); return 1; }

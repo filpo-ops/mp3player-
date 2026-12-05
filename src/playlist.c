@@ -1,5 +1,6 @@
 /* The playlist: its items, shuffle and repeat walks, adding files and folders, and jumping the engine to an item */
 #include "playlist.h"
+#include "vorbis.h"
 #include "convert.h"
 #include "engine.h"
 #include "mp3dec.h"
@@ -299,7 +300,18 @@ void pl_probe(PlItem *it) {
         if (!memcmp(b, "ID3", 3)) {
             pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
         }
-        if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
+        if (pos == 0 && !memcmp(b, "OggS", 4)) {
+            int rate, channels;
+            long total;
+            const uint8_t *comments;
+            size_t comments_len;
+            VorbisDec *v = vorbis_open(b, size, &rate, &channels, &total, &comments, &comments_len);
+            if (v) {
+                seconds = total / rate;
+                if (comments) flac_comments(&t, comments, comments_len);
+                vorbis_close(v);
+            }
+        } else if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
             pos += 4;
             for (int last = 0; !last && pos + 4 <= size; ) {
                 const uint8_t *m = b + pos;
@@ -334,6 +346,7 @@ void pl_probe(PlItem *it) {
     if (seconds >= 0) it->secs = (int)seconds;
     if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
     else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+    free(t.art_buf);   /* a cover out of a comment: not wanted here */
     munmap(map, size);
 }
 /* Replace the playing track with list item idx. The file is read with the lock
