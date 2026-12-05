@@ -20,6 +20,7 @@
 #include "mp3dec.h"
 #include "filterbank.h"
 #include "track.h"
+#include "bitwriter.h"
 
 /* The X window is a canvas larger than the player panel: the pixel art pokes out
  * past the panel edges into the margin, and the SHAPE extension cuts away every
@@ -70,43 +71,6 @@ static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_i
     }
 }
 
-/* ============================================================================
- * ENCODERS: WAV, AIFF, FLAC (LOSSLESS) & MPEG-1 LAYER III (LOSSY)
- * ============================================================================ */
-
-/* MSB-first bit writer into a growing buffer */
-typedef struct {
-    uint8_t *buf;
-    size_t len, cap;
-    uint64_t acc;
-    int nacc;
-} BitWriter;
-
-static void bw_put(BitWriter *w, uint32_t v, int n) {
-    if (n == 0) return;
-    w->acc = (w->acc << n) | (v & (uint32_t)((1ull << n) - 1));
-    w->nacc += n;
-    while (w->nacc >= 8) {
-        if (w->len == w->cap) {
-            size_t cap = w->cap ? w->cap * 2 : 4096;
-            uint8_t *grown = (uint8_t *)realloc(w->buf, cap);
-            if (!grown) { w->nacc = 0; return; }
-            w->buf = grown;
-            w->cap = cap;
-        }
-        w->nacc -= 8;
-        w->buf[w->len++] = (uint8_t)(w->acc >> w->nacc);
-    }
-}
-
-static void bw_align(BitWriter *w) {
-    if (w->nacc) bw_put(w, 0, 8 - w->nacc);
-}
-
-static void put_le16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put_le32(uint8_t *p, uint32_t v) { put_le16(p, v); put_le16(p + 2, v >> 16); }
-static void put_be16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static void put_be32(uint8_t *p, uint32_t v) { put_be16(p, v >> 16); put_be16(p + 2, v); }
 
 /* ---- MD5 (RFC 1321), the checksum FLAC keeps of the decoded audio ---- */
 typedef struct { uint32_t h[4]; uint64_t len; uint8_t buf[64]; } Md5;
