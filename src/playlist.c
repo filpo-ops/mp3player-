@@ -138,6 +138,19 @@ static int latin1_utf8(const char *in, char *out, size_t max) {
     return 1;
 }
 
+/* Drop the . folders and doubled slashes from a path, in place. (.. stays: through a
+ * link it need not mean the folder the text before it names.) */
+static void path_tidy(char *p) {
+    char *w = p;
+    for (const char *r = p; *r; ) {
+        if (*r == '/' && w > p && w[-1] == '/') { r++; continue; }
+        if (*r == '.' && (r == p || r[-1] == '/') && (r[1] == '/' || !r[1]) && r != p) { r += r[1] ? 2 : 1; continue; }
+        *w++ = *r++;
+    }
+    if (w > p + 1 && w[-1] == '/') w--;
+    *w = '\0';
+}
+
 /* One entry of a list: a path, absolute or from the list's folder, or a file URL.
  * Other URLs (streams) are passed over. A label and length the list gives go to the
  * item, until its tags are read. Returns the tracks added. */
@@ -154,6 +167,7 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     } else {
         int n = (entry[0] == '/') ? snprintf(path, sizeof(path), "%s", entry) : snprintf(path, sizeof(path), "%s/%s", dir, entry);
         if (n < 0 || (size_t)n >= sizeof(path)) return 0;
+        path_tidy(path);
         struct stat st;
         if (stat(path, &st) != 0) {
             /* Written on Windows: backslashes for slashes, and names in Latin-1 */
@@ -242,6 +256,52 @@ static int add_list(const char *path, int count_only, int level) {
     }
     free(text);
     return added;
+}
+
+/* The deepest folder holding every item, or "" when that is only the root */
+void pl_common_dir(char *out, size_t max) {
+    out[0] = '\0';
+    if (!g_pl.n) return;
+    size_t len = strlen(g_pl.it[0].path);
+    for (int i = 0; i < g_pl.n; i++) {
+        const char *p = g_pl.it[i].path, *q = g_pl.it[0].path;
+        size_t k = 0;
+        while (k < len && p[k] && p[k] == q[k]) k++;
+        len = k;
+    }
+    while (len > 0 && g_pl.it[0].path[len] != '/') len--;   /* back to a whole folder name */
+    if (len > 0 && len < max) snprintf(out, max, "%.*s", (int)len, g_pl.it[0].path);
+}
+
+/* The list as an M3U8 file: the tracks inside the file's folder by their path from
+ * it, so the folder can move with them, the others by their whole path. Returns
+ * the tracks written, or -1. */
+int pl_save_m3u(const char *path) {
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return -1;
+    const char *slash = strrchr(path, '/');
+    size_t dlen = slash ? (size_t)(slash - path) : 0;
+    int n = 0;
+    fprintf(f, "#EXTM3U\n");
+    for (int i = 0; i < g_pl.n; i++) {
+        const PlItem *it = &g_pl.it[i];
+        const char *p = it->path, *dot = "";
+        if (strchr(p, '\n') || strchr(p, '\r')) continue;
+        if (slash && !strncmp(p, path, dlen) && p[dlen] == '/') {
+            p += dlen + 1;
+            /* a name a reader would take for a comment, a URL or padding keeps a ./ */
+            if (p[0] == '#' || p[0] == ' ' || p[0] == '\t' || strstr(p, "://") || !strncasecmp(p, "file:", 5)) dot = "./";
+        }
+        fprintf(f, "#EXTINF:%d,%.*s\n%s%s\n", it->secs, (int)strcspn(it->label, "\r\n"), it->label, dot, p);
+        n++;
+    }
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return n;
 }
 
 /* Add a file, or the audio files of a folder and (when deep) its subfolders in

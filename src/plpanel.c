@@ -6,6 +6,7 @@
 const GuiRect R_PL_PANEL = PANEL_RECT(12, 132, 696, 178);
 const GuiRect R_PL_LIST  = PANEL_RECT(26, 160, 652, PL_ROWS * PL_ROW_H);
 const GuiRect R_PL_BAR   = PANEL_RECT(682, 160, 12, PL_ROWS * PL_ROW_H);
+const GuiRect R_PL_SAVE  = PANEL_RECT(508, 136, 46, 16);
 const GuiRect R_PL_ADD   = PANEL_RECT(560, 136, 46, 16);
 const GuiRect R_PL_CLEAR = PANEL_RECT(612, 136, 58, 16);
 const GuiRect R_PL_CLOSE = PANEL_RECT(676, 136, 24, 16);
@@ -66,8 +67,10 @@ void gui_playlist(int cur_sec) {
     }
 
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 140, 520, "PLAYLIST", sub);
-    int push = gui_button(&R_PL_ADD, &BTN_DARK);
+    gui_heading(ox + 24, oy + 140, 472, "PLAYLIST", sub);
+    int push = gui_button(&R_PL_SAVE, &BTN_DARK);
+    gui_text(R_PL_SAVE.x + (R_PL_SAVE.w - TEXT_W("SAVE", 1)) / 2 + push, R_PL_SAVE.y + 4 + push, "SAVE", C_LIME, 1);
+    push = gui_button(&R_PL_ADD, &BTN_DARK);
     gui_text(R_PL_ADD.x + (R_PL_ADD.w - TEXT_W("ADD", 1)) / 2 + push, R_PL_ADD.y + 4 + push, "ADD", C_CYAN, 1);
     push = gui_button(&R_PL_CLEAR, &BTN_DARK);
     gui_text(R_PL_CLEAR.x + (R_PL_CLEAR.w - TEXT_W("CLEAR", 1)) / 2 + push, R_PL_CLEAR.y + 4 + push, "CLEAR", C_PINK, 1);

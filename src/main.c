@@ -302,6 +302,14 @@ int main(int argc, char *argv[]) {
                 picker_open(&picker, 1, PICK_ADD);
             } else if (act == 53) {
                 g_albumart.show_big = !g_albumart.show_big;
+            } else if (act == 54) {
+                /* Save the list: offered in the folder that holds all of it */
+                char suggest[1100], dir[1024];
+                pl_common_dir(dir, sizeof(dir));
+                const char *home = getenv("HOME");
+                snprintf(suggest, sizeof(suggest), "%s/playlist.m3u8", dir[0] ? dir : home ? home : ".");
+                if (g_pl.n) picker_save_list(&picker, suggest);
+                else osd_show("THE LIST IS EMPTY");
             } else if (act >= 2000 && act - 2000 < g_pl.n) {
                 int i = act - 2000;
                 g_pl.it[i].bad = 0; /* asked for by name: worth another try */
@@ -343,6 +351,16 @@ int main(int argc, char *argv[]) {
                 conv_choose(&g_conv, picker.out);
             } else if (picker.purpose == PICK_OPEN) {
                 to_load = picker.out;
+            } else if (picker.purpose == PICK_SAVE_LIST) {
+                /* without .m3u or .m3u8 at the end of its name, it gets .m3u8 */
+                char path[1100], note[32];
+                const char *dot = strrchr(picker.out, '.');
+                int named = dot && !strchr(dot, '/') && (!strcasecmp(dot, ".m3u") || !strcasecmp(dot, ".m3u8"));
+                snprintf(path, sizeof(path), "%.*s%s", (int)sizeof(path) - 8, picker.out, named ? "" : ".m3u8");
+                int n = strlen(picker.out) < sizeof(path) - 8 ? pl_save_m3u(path) : -1;
+                if (n < 0) snprintf(note, sizeof(note), "CANNOT SAVE THERE");
+                else       snprintf(note, sizeof(note), "SAVED %d TRACK%s", n, n == 1 ? "" : "S");
+                osd_show(note);
             } else {
                 /* Add: the files chosen, one per line, onto the end of the list */
                 int before = g_pl.n, added = 0;

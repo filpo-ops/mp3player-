@@ -16,7 +16,7 @@ The window is a frameless pixel-art player drawn by the program itself, with a
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders, or open an M3U / M3U8 / PLS playlist. The list has shuffle, repeat
   (off / all / one) and search, and it is saved between runs, along with the
-  playing position.
+  playing position. SAVE writes it out as an M3U8 file.
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
   changed.
@@ -87,7 +87,9 @@ The volume, modes, equalizer, last track and playlist are saved in
 | Q | Quit |
 
 With the mouse you can click a playlist row to play it. Right-click a row, or
-click its X, to remove it. The wheel scrolls lists, changes the volume over the
+click its X, to remove it. In the playlist panel, SAVE writes the list to an
+M3U8 file: the tracks in that file's folder are named from it, so the folder
+can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
 
 In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S and Q.

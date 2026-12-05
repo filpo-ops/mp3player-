@@ -100,6 +100,7 @@ int handle_mouse_click(int button, int mx, int my) {
             return 1;
         }
         if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, 51); return 1; }
+        if (in_rect(&R_PL_SAVE, mx, my))  { gui_press(&R_PL_SAVE, 54); return 1; }
         if (in_rect(&R_PL_LIST, mx, my)) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
             if (row < g_pl_matched_n) {

@@ -1,7 +1,12 @@
 /* The desktop's file dialog (kdialog or zenity) run as a child process, polled without blocking */
 #include "picker.h"
 
-void picker_open(FilePicker *pk, int multi, int purpose) {
+#define AUDIO_PATTERNS "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.m3u *.m3u8 *.pls " \
+                       "*.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA *.M3U *.M3U8 *.PLS"
+
+/* Run the dialog command cmd in a shell, its output into a pipe; start, if given,
+ * is in $PICK_START for it, so no quoting is needed */
+static void picker_spawn(FilePicker *pk, const char *cmd, const char *start, int multi, int purpose) {
     if (pk->pid > 0) return;
     pk->purpose = purpose;
     int fds[2];
@@ -12,15 +17,7 @@ void picker_open(FilePicker *pk, int multi, int purpose) {
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
         close(fds[1]);
-        /* exec replaces the shell, so killing pid closes the dialog itself; zenity's
-         * separator is a quoted newline */
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd),
-                 "exec 2>/dev/null; "
-                 "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (%s)'%s; "
-                 "elif command -v zenity >/dev/null; then exec zenity --file-selection%s --file-filter='Audio | %s'; fi",
-                 "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.m3u *.m3u8 *.pls *.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA *.M3U *.M3U8 *.PLS", multi ? " --multiple --separate-output" : "",
-                 multi ? " --multiple --separator='\n'" : "", "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.m3u *.m3u8 *.pls *.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA *.M3U *.M3U8 *.PLS");
+        if (start) setenv("PICK_START", start, 1);
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }
@@ -30,6 +27,29 @@ void picker_open(FilePicker *pk, int multi, int purpose) {
     pk->fd = fds[0];
     pk->len = 0;
     pk->multi = multi;
+}
+
+void picker_open(FilePicker *pk, int multi, int purpose) {
+    /* exec replaces the shell, so killing pid closes the dialog itself; zenity's
+     * separator is a quoted newline */
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+             "exec 2>/dev/null; "
+             "if command -v kdialog >/dev/null; then exec kdialog --getopenfilename \"$HOME\" 'Audio (%s)'%s; "
+             "elif command -v zenity >/dev/null; then exec zenity --file-selection%s --file-filter='Audio | %s'; fi",
+             AUDIO_PATTERNS, multi ? " --multiple --separate-output" : "",
+             multi ? " --multiple --separator='\n'" : "", AUDIO_PATTERNS);
+    picker_spawn(pk, cmd, NULL, multi, purpose);
+}
+
+/* A dialog asking where to save a playlist, suggesting the path suggest */
+void picker_save_list(FilePicker *pk, const char *suggest) {
+    picker_spawn(pk,
+                 "exec 2>/dev/null; "
+                 "if command -v kdialog >/dev/null; then exec kdialog --getsavefilename \"$PICK_START\" 'Playlist (*.m3u8 *.m3u)'; "
+                 "elif command -v zenity >/dev/null; then exec zenity --file-selection --save --confirm-overwrite "
+                 "--filename=\"$PICK_START\" --file-filter='Playlist | *.m3u8 *.m3u'; fi",
+                 suggest, 0, PICK_SAVE_LIST);
 }
 
 static void picker_finish(FilePicker *pk) {

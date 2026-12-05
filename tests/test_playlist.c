@@ -104,6 +104,43 @@ int main(void) {
     int got = pl_add_path(sname, 1, 0, 0);
     CHECK(got > 0 && got <= 16 && g_pl.n == got, "a list naming itself: %d tracks", got);
 
+    /* Saving: names from the list's folder (a ./ before one that looks like a
+     * comment), the rest whole; read back, the same list */
+    char hit[800], outside[800], saved[800], dir_common[1024];
+    snprintf(hit, sizeof(hit), "%s/#1 Hit.mp3", dir);
+    snprintf(outside, sizeof(outside), "%s", test_tmp("outside.flac"));
+    snprintf(saved, sizeof(saved), "%s/saved.m3u8", dir);
+    touch(hit);
+    touch(outside);
+    pl_clear();
+    snprintf(path, sizeof(path), "%s/01 Intro.mp3", dir);
+    pl_append(path);
+    pl_append(hit);
+    snprintf(path, sizeof(path), "%s/Disc 2/1 More.aiff", dir);
+    pl_append(path);
+    snprintf(g_pl.it[0].label, sizeof(g_pl.it[0].label), "A - B");
+    g_pl.it[0].secs = 61;
+    pl_common_dir(dir_common, sizeof(dir_common));
+    CHECK(!strcmp(dir_common, dir), "common folder: '%s'", dir_common);
+    pl_append(outside);
+    pl_common_dir(dir_common, sizeof(dir_common));
+    CHECK(!strcmp(dir_common, t_dir), "common folder with one outside: '%s'", dir_common);
+    CHECK(pl_save_m3u(saved) == 4, "saving four tracks");
+    FILE *f = fopen(saved, "rb");
+    size_t len = f ? fread(text, 1, sizeof(text) - 1, f) : 0;
+    if (f) fclose(f);
+    text[len] = '\0';
+    char want[2048];
+    snprintf(want, sizeof(want), "#EXTM3U\n#EXTINF:61,A - B\n01 Intro.mp3\n#EXTINF:-1,#1 Hit\n./#1 Hit.mp3\n"
+             "#EXTINF:-1,1 More\nDisc 2/1 More.aiff\n#EXTINF:-1,outside\n%s\n", outside);
+    CHECK(!strcmp(text, want), "the saved list:\n%s", text);
+    pl_clear();
+    CHECK(pl_add_path(saved, 1, 0, 0) == 4 && g_pl.n == 4 && !strcmp(g_pl.it[1].path, hit) &&
+          !strcmp(g_pl.it[3].path, outside) && g_pl.it[0].secs == 61 && !strcmp(g_pl.it[0].label, "A - B"),
+          "read back: %s", labels());
+    unlink(hit);
+    unlink(saved);
+
     /* Opening a list makes it the list, from its first track */
     pl_set_folder(pname);
     CHECK(g_pl.n == 2 && g_pl.cur == 0, "opening a list: %d items, at %d", g_pl.n, g_pl.cur);
