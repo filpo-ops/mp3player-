@@ -34,6 +34,7 @@ void state_save(const Track *trk, double position) {
         fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
     if (trk->path[0] && pl_item_is(g_pl.cur, trk)) fprintf(f, "item=%d\n", g_pl.cur);   /* which, of a CUE sheet's tracks */
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
+    fprintf(f, "crossfade=%d\n", g_eng.xfade);
     fprintf(f, "eq_on=%d\neq_bands=%d,%d,%d,%d,%d\nreplaygain=%d\n",
             g_eq.enabled, g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2], g_eq.gain_db[3], g_eq.gain_db[4], g_replay_gain);
     if (fclose(f) == 0) rename(tmp, path);
@@ -128,6 +129,7 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
         else if (!strcmp(line, "shuffle"))  g_shuffle = atoi(val) != 0;
         else if (!strcmp(line, "eq_on"))    g_eq.enabled = atoi(val) != 0;
         else if (!strcmp(line, "replaygain")) g_replay_gain = atoi(val) != 0;
+        else if (!strcmp(line, "crossfade")) g_eng.xfade = (atoi(val) / 2 * 2 < 0) ? 0 : (atoi(val) / 2 * 2 > 8) ? 8 : atoi(val) / 2 * 2;
         else if (!strcmp(line, "eq_bands")) {
             sscanf(val, "%d,%d,%d,%d,%d", &g_eq.gain_db[0], &g_eq.gain_db[1], &g_eq.gain_db[2], &g_eq.gain_db[3], &g_eq.gain_db[4]);
             for (int b = 0; b < EQ_BANDS; b++) {

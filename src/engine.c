@@ -55,6 +55,21 @@ pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 
 Engine g_eng = { .wake_fd = { -1, -1 } };
 
+/* A track's ReplayGain, when it is on, as a factor (at most 2) */
+static float track_gain(const Track *t) {
+    float g = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
+    return g > 2.0f ? 2.0f : g;
+}
+
+/* Can t fade into next? Not when one runs straight on into the other (a CUE sheet's
+ * tracks of one file), not into itself, and not with the sleep timer or the loop
+ * waiting at the end; and only between sounds of one format */
+static int can_crossfade(const Track *t, const Track *next) {
+    int straight_on = !strcmp(next->path, t->path) && t->range[1] > 0 && next->range[0] == t->range[1];
+    return next->sample_rate == t->sample_rate && next->channels == t->channels && !straight_on &&
+           g_repeat != REPEAT_ONE && !g_eng.sleep_end && g_eng.loop_state != 2 && t->total_frames > 0;
+}
+
 static void engine_wake_ui(void) {
     char c = 1;
     if (g_eng.wake_fd[1] >= 0 && write(g_eng.wake_fd[1], &c, 1) < 0) { /* the pipe is already full of wake-ups */ }
@@ -62,7 +77,8 @@ static void engine_wake_ui(void) {
 
 void *engine_main(void *arg) {
     (void)arg;
-    static int32_t vol_pcm[1152 * 2], stretched[4096 * 2];
+    static int32_t vol_pcm[1152 * 2], stretched[4096 * 2], xbuf[1152 * 2 * 2];
+    static Mp3Decoder dec2;          /* the next track's, during a crossfade */
     Tempo *tempo = tempo_new();
     int expect_frame = -1;           /* the block that follows on from the last one played */
     unsigned expect_serial = g_eng.serial;
@@ -100,11 +116,18 @@ void *engine_main(void *arg) {
                 *t = g_eng.next;
                 memset(&g_eng.next, 0, sizeof(g_eng.next));
                 g_eng.next_ready = 0;
-                g_eng.cur_frame = 0;
                 g_eng.hdr = t->first_hdr;
                 g_eng.loop_state = 0;
-                track_start(&g_eng.dec, &g_eng.trk);
-                expect_frame = 0;   /* the sound runs on into it */
+                if (g_eng.fading) {
+                    /* faded in already: it goes on from where the fade got to */
+                    g_eng.cur_frame = g_eng.next_frame;
+                    memcpy(&g_eng.dec, &dec2, sizeof(dec2));
+                    g_eng.fading = 0;
+                } else {
+                    g_eng.cur_frame = 0;
+                    track_start(&g_eng.dec, &g_eng.trk);
+                }
+                expect_frame = g_eng.cur_frame;   /* the sound runs on into it */
                 expect_serial = g_eng.serial + 1;
                 if (!same) {
                     g_eng.seek_fade = 256;
@@ -137,20 +160,73 @@ void *engine_main(void *arg) {
             continue;
         }
 
-        /* A jump (a seek, another track, the loop) breaks the stream the speed change works on */
-        if (g_eng.cur_frame != expect_frame || g_eng.serial != expect_serial) tempo_reset(tempo);
-        expect_frame = g_eng.cur_frame + 1;
-        expect_serial = g_eng.serial;
+        int n = 1152;
+        float rg_scale = track_gain(t);
+        if (g_eng.xlen > 0 && !g_eng.fading) {
+            /* The track faded in: what was decoded of it during the fade and not played yet */
+            n = g_eng.xlen;
+            memcpy(vol_pcm, xbuf, sizeof(int32_t) * (size_t)n * ch);
+            g_eng.xlen = 0;
+        } else {
+            /* A jump (a seek, another track, the loop) breaks the stream the speed change
+             * works on, and ends a crossfade */
+            if (g_eng.cur_frame != expect_frame || g_eng.serial != expect_serial) {
+                tempo_reset(tempo);
+                g_eng.fading = 0;
+                g_eng.xlen = 0;
+            }
+            expect_frame = g_eng.cur_frame + 1;
+            expect_serial = g_eng.serial;
 
-        Mp3FrameHeader hdr = t->first_hdr;
-        int from = 0, n = 1152;
-        if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
-        else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
-        if (hdr.valid) g_eng.hdr = hdr;
-        g_eng.cur_frame++;
-        if (n <= 0) continue;
-        /* The 24-bit samples, copied so dec stays clean at full scale for the oscilloscope */
-        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm24[from * ch + i];
+            /* Crossfade: the next track starts this far from the end of this one */
+            if (!g_eng.fading && g_eng.xfade > 0 && g_eng.next_ready && can_crossfade(t, &g_eng.next)) {
+                long left = t->skip_start + t->total_samples - (long)g_eng.cur_frame * 1152, want = (long)g_eng.xfade * rate;
+                if (want > t->total_samples / 2) want = t->total_samples / 2;
+                if (want > g_eng.next.total_samples / 2) want = g_eng.next.total_samples / 2;
+                if (left > 0 && left <= want) {
+                    g_eng.fading = 1;
+                    g_eng.fade_len = left;
+                    g_eng.fade_done = 0;
+                    g_eng.next_frame = 0;
+                    g_eng.xlen = 0;
+                    track_start(&dec2, &g_eng.next);
+                }
+            }
+
+            Mp3FrameHeader hdr = t->first_hdr;
+            int from = 0;
+            if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
+            else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
+            if (hdr.valid) g_eng.hdr = hdr;
+            g_eng.cur_frame++;
+            if (n <= 0) continue;
+            /* The 24-bit samples, copied so dec stays clean at full scale for the oscilloscope */
+            for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm24[from * ch + i];
+
+            if (g_eng.fading) {
+                /* The next track comes in as this one goes, equal in power, each at its own ReplayGain */
+                while (g_eng.xlen < n && g_eng.next_frame < g_eng.next.total_frames) {
+                    Mp3FrameHeader h2;
+                    int f2 = 0, n2 = track_play_block(&g_eng.next, &dec2, g_eng.next_frame++, &h2, &f2);
+                    if (n2 > 0) memcpy(xbuf + (size_t)g_eng.xlen * ch, dec2.pcm24 + f2 * ch, sizeof(int32_t) * (size_t)n2 * ch);
+                    if (n2 > 0) g_eng.xlen += n2;
+                }
+                float gain_out = rg_scale, gain_in = track_gain(&g_eng.next);
+                for (int i = 0; i < n; i++) {
+                    double p = (double)(g_eng.fade_done + i) / (double)g_eng.fade_len;
+                    double go = cos(M_PI / 2 * (p < 1.0 ? p : 1.0)) * gain_out, gi = sin(M_PI / 2 * (p < 1.0 ? p : 1.0)) * gain_in;
+                    for (int c = 0; c < ch; c++) {
+                        double v = vol_pcm[i * ch + c] * go + (i < g_eng.xlen ? xbuf[i * ch + c] : 0) * gi;
+                        vol_pcm[i * ch + c] = (v >= 8388607.0) ? 8388607 : (v <= -8388608.0) ? -8388608 : (int32_t)lrint(v);
+                    }
+                }
+                int used = n < g_eng.xlen ? n : g_eng.xlen;
+                memmove(xbuf, xbuf + (size_t)used * ch, sizeof(int32_t) * (size_t)(g_eng.xlen - used) * ch);
+                g_eng.xlen -= used;
+                g_eng.fade_done += n;
+                rg_scale = 1.0f;   /* in the mix already */
+            }
+        }
         int32_t *pcm = vol_pcm;
         if (g_eng.speed_step != 0 && rate > 0) {
             /* Faster or slower: the samples that come out of the time stretch, if any yet */
@@ -160,8 +236,6 @@ void *engine_main(void *arg) {
             if (n <= 0) continue;
         }
         eq_process(pcm, n, ch, rate > 0 ? rate : 44100);
-        float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
-        if (rg_scale > 2.0f) rg_scale = 2.0f;
         rg_scale *= 1.0f - g_eng.sleep_fade;
         volume_apply_block(pcm, n, ch, rg_scale, &g_eng.seek_fade);
 

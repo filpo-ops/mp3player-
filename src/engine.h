@@ -33,6 +33,11 @@ typedef struct {
     int loop_state, loop_a, loop_b;
     /* The speed: an offset from TEMPO_NORMAL in TEMPO_SPEED, 0 for as recorded */
     int speed_step;
+    /* Crossfade: its length in seconds, 0 for none. While one runs, the next track is
+     * decoded alongside: the block of it due, its samples not yet played, and the
+     * fade's length and progress in samples. */
+    int xfade, fading, next_frame, xlen;
+    long fade_len, fade_done;
 } Engine;
 
 extern const char *const REPEAT_KEY[3];

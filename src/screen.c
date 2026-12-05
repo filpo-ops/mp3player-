@@ -27,6 +27,7 @@ static void modes_text(char *out, size_t max) {
         n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
     }
     if (g_eng.speed_step) n += (size_t)snprintf(out + n, max - n, "%s%gX", n ? "  " : "// ", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
+    if (g_eng.xfade) n += (size_t)snprintf(out + n, max - n, "%sFADE %dS", n ? "  " : "// ", g_eng.xfade);
     if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
     (void)n;
 }

@@ -858,7 +858,7 @@ void gui_present(GuiWindow *win) {
             printf("\033[0m\n");
         }
         printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
-        printf(" [Z] Sleep timer  [B] A-B loop  [ [ / ] ] Speed\033[K\n");
+        printf(" [Z] Sleep timer  [B] A-B loop  [ [ / ] ] Speed  [X] Crossfade\033[K\n");
         fflush(stdout);
     }
 }
@@ -903,6 +903,7 @@ void gui_poll(GuiWindow *win) {
             else if (ch == 'b' || ch == 'B') g_gui_action = 61;
             else if (ch == '[') g_gui_action = 62;
             else if (ch == ']') g_gui_action = 63;
+            else if (ch == 'x' || ch == 'X') g_gui_action = 64;
             else if (ch == 'q' || ch == 'Q') g_gui_action = 5;
         }
         if (r == 0) win->stdin_eof = 1;

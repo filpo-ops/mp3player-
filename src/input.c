@@ -404,6 +404,7 @@ void handle_key(uint32_t key) {
     case 'b':        g_gui_action = 61; break;                        /* A-B loop */
     case '[':        g_gui_action = 62; break;                        /* Slower */
     case ']':        g_gui_action = 63; break;                        /* Faster */
+    case 'x':        g_gui_action = 64; break;                        /* Crossfade */
     case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
     case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
     case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;

@@ -326,6 +326,13 @@ int main(int argc, char *argv[]) {
                     snprintf(note, sizeof(note), "LOOP FROM %s", a);
                 }
                 osd_show(note);
+            } else if (act == 64) {
+                /* Crossfade: off, 2, 4, 6, 8 seconds */
+                char note[24];
+                g_eng.xfade = (g_eng.xfade >= 8) ? 0 : g_eng.xfade + 2;
+                if (g_eng.xfade) snprintf(note, sizeof(note), "CROSSFADE %d S", g_eng.xfade);
+                else             snprintf(note, sizeof(note), "CROSSFADE OFF");
+                osd_show(note);
             } else if (act == 62 || act == 63) {
                 /* Speed: a step slower or faster, at the same pitch */
                 int s = g_eng.speed_step + (act == 63 ? 1 : -1);
@@ -530,12 +537,12 @@ int main(int argc, char *argv[]) {
 
         /* Read the next track ahead of time, so the two join without a gap */
         int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
-        if (g_eng.next_ready && (upcoming < 0 || !pl_item_is(upcoming, &g_eng.next))) {
+        if (g_eng.next_ready && !g_eng.fading && (upcoming < 0 || !pl_item_is(upcoming, &g_eng.next))) {
             track_free(&g_eng.next);
             g_eng.next_ready = 0;
         }
         if (!g_eng.next_ready && upcoming >= 0 && upcoming != g_pl.cur && trk->sample_rate > 0 &&
-            (trk->total_frames - g_eng.cur_frame) * 1152.0 / trk->sample_rate < 8.0) {
+            (trk->total_frames - g_eng.cur_frame) * 1152.0 / trk->sample_rate < 8.0 + g_eng.xfade) {
             static Track ahead;
             memset(&ahead, 0, sizeof(ahead));
             int shared = pl_shares(upcoming, trk);   /* the next of a sheet's tracks: quick, so under the lock */

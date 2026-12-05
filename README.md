@@ -82,6 +82,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | Z | Sleep timer: 15, 30, 45, 60, 90 or 120 minutes, or the end of the track, then off |
 | B | A-B loop: mark A, then B (it loops between them), then off |
 | [ / ] | Slower / faster: 0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75 or 2 times, at the same pitch |
+| X | Crossfade between tracks: off, 2, 4, 6 or 8 seconds (kept between runs) |
 | O | Open the file browser |
 | L | Playlist (Page Up / Down scroll, Delete removes the row under the pointer) |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
@@ -99,7 +100,7 @@ can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
 
 In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S, Z,
-B, [ / ] and Q.
+B, [ / ], X and Q.
 
 The sleep timer shows in the title bar with the minutes left. When it goes off the
 sound fades out over 8 seconds and pauses; set to the end of the track, it
