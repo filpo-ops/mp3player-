@@ -1,0 +1,130 @@
+/* The playlist panel: rows, scroll bar and the search that narrows them */
+#include "plpanel.h"
+#include "controls.h"
+#include "playlist.h"
+
+const GuiRect R_PL_PANEL = PANEL_RECT(12, 132, 696, 178);
+const GuiRect R_PL_LIST  = PANEL_RECT(26, 160, 652, PL_ROWS * PL_ROW_H);
+const GuiRect R_PL_BAR   = PANEL_RECT(682, 160, 12, PL_ROWS * PL_ROW_H);
+const GuiRect R_PL_ADD   = PANEL_RECT(560, 136, 46, 16);
+const GuiRect R_PL_CLEAR = PANEL_RECT(612, 136, 58, 16);
+const GuiRect R_PL_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
+/* Playlist search / fuzzy filter */
+char g_pl_filter[64] = "";
+int g_pl_filtering = 0;
+int *g_pl_matches = NULL;
+int g_pl_matched_n = 0;
+
+void pl_update_filter(void) {
+    if (!g_pl_matches || g_pl.cap > 0) {
+        int cap = g_pl.cap ? g_pl.cap : 128;
+        int *grown = (int *)realloc(g_pl_matches, sizeof(int) * (size_t)cap);
+        if (grown) g_pl_matches = grown;
+    }
+    g_pl_matched_n = 0;
+    if (!g_pl_matches) return;
+    if (!g_pl_filter[0]) {
+        for (int i = 0; i < g_pl.n; i++) g_pl_matches[g_pl_matched_n++] = i;
+    } else {
+        for (int i = 0; i < g_pl.n; i++) {
+            if (strcasestr(g_pl.it[i].label, g_pl_filter) || strcasestr(g_pl.it[i].path, g_pl_filter)) {
+                g_pl_matches[g_pl_matched_n++] = i;
+            }
+        }
+    }
+    int top = g_pl_matched_n - PL_ROWS;
+    if (g_pl.scroll > top) g_pl.scroll = top;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
+}
+
+void pl_clamp_scroll(void) {
+    int top = (g_pl_filtering || g_pl_filter[0] ? g_pl_matched_n : g_pl.n) - PL_ROWS;
+    if (g_pl.scroll > top) g_pl.scroll = top;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
+}
+
+void gui_playlist(int cur_sec) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    char sub[80], len[16], num[12];
+    long total = 0;
+    int unknown = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (g_pl.it[i].secs >= 0) total += g_pl.it[i].secs;
+        else unknown = 1;
+    }
+    fmt_time(len, sizeof(len), (int)total);
+    pl_update_filter();
+
+    if (g_pl_filtering || g_pl_filter[0]) {
+        double now = now_seconds();
+        unsigned tick = (unsigned)(now * 20.0);
+        snprintf(sub, sizeof(sub), "FIND: %s%s (%d / %d)", g_pl_filter, (tick % 20 < 10) ? "_" : " ", g_pl_matched_n, g_pl.n);
+    } else {
+        if (g_pl.n == 0) snprintf(sub, sizeof(sub), "EMPTY");
+        else snprintf(sub, sizeof(sub), "%d TRACK%s  %s%s", g_pl.n, g_pl.n == 1 ? "" : "S", unknown ? "~" : "", len);
+    }
+
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 520, "PLAYLIST", sub);
+    int push = gui_button(&R_PL_ADD, &BTN_DARK);
+    gui_text(R_PL_ADD.x + (R_PL_ADD.w - TEXT_W("ADD", 1)) / 2 + push, R_PL_ADD.y + 4 + push, "ADD", C_CYAN, 1);
+    push = gui_button(&R_PL_CLEAR, &BTN_DARK);
+    gui_text(R_PL_CLEAR.x + (R_PL_CLEAR.w - TEXT_W("CLEAR", 1)) / 2 + push, R_PL_CLEAR.y + 4 + push, "CLEAR", C_PINK, 1);
+    push = gui_button(&R_PL_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_PL_CLOSE.x + 7 + push, R_PL_CLOSE.y + 3 + push, C_ICE, 2);
+
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    if (g_pl_matched_n == 0) {
+        const char *hint = g_pl_filter[0] ? "NO MATCHING TRACKS FOUND [ESC] CLEAR" : "DROP FILES OR FOLDERS HERE, OR PRESS ADD";
+        gui_text(R_PL_LIST.x + (R_PL_LIST.w - TEXT_W(hint, 1)) / 2, R_PL_LIST.y + 64, hint, C_MUTED, 1);
+        return;
+    }
+    for (int r = 0; r < PL_ROWS && g_pl.scroll + r < g_pl_matched_n; r++) {
+        int i = g_pl_matches[g_pl.scroll + r], y = R_PL_LIST.y + r * PL_ROW_H;
+        const PlItem *it = &g_pl.it[i];
+        GuiRect row = { R_PL_LIST.x, y, R_PL_LIST.w, PL_ROW_H };
+        int here = gui_hover(&row), cur = (i == g_pl.cur);
+        if (cur) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
+        else if (here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
+        uint32_t ink = it->bad ? C_RED : cur ? C_YELLOW : here ? C_WHITE : C_ICE;
+
+        snprintf(num, sizeof(num), "%d", i + 1);
+        if (cur) {
+            gui_rect(row.x + 20, y + 3, 4, 8, C_YELLOW);
+            gui_rect(row.x + 24, y + 5, 2, 4, C_YELLOW);
+        } else {
+            gui_small(row.x + 30 - SMALL_W(num), y + 4, num, C_MUTED);
+        }
+
+        /* Length flush right; the playing track counts up; under the pointer, X removes */
+        int right = row.x + row.w - 4;
+        if (here) {
+            gui_icon(&ICON_CLOSE, right - 10, y + 2, C_PINK, 2);
+            right -= 16;
+        }
+        char time_text[48] = "";
+        if (it->bad) snprintf(time_text, sizeof(time_text), "UNREADABLE");
+        else if (cur) {
+            char now[16];
+            fmt_time(now, sizeof(now), cur_sec);
+            if (it->secs >= 0) { fmt_time(len, sizeof(len), it->secs); snprintf(time_text, sizeof(time_text), "%s / %s", now, len); }
+            else snprintf(time_text, sizeof(time_text), "%s", now);
+        } else if (it->secs >= 0) fmt_time(time_text, sizeof(time_text), it->secs);
+        else snprintf(time_text, sizeof(time_text), "--:--");
+        gui_small(right - SMALL_W(time_text), y + 4, time_text, it->bad ? C_RED : cur ? C_YELLOW : C_DIM);
+
+        g_clip = (GuiRect){ row.x + 38, y, right - SMALL_W(time_text) - 10 - (row.x + 38), PL_ROW_H };
+        gui_text(row.x + 38, y + 3, it->label, ink, 1);
+        g_clip = FULL_CLIP;
+    }
+    /* Scroll bar, only when there is more than fits */
+    if (g_pl_matched_n > PL_ROWS) {
+        const GuiRect *b = &R_PL_BAR;
+        gui_rect(b->x + 4, b->y, 4, b->h, C_SEG_OFF);
+        int th = b->h * PL_ROWS / g_pl_matched_n;
+        if (th < 10) th = 10;
+        int ty = b->y + (b->h - th) * g_pl.scroll / (g_pl_matched_n - PL_ROWS);
+        gui_rect(b->x + 2, ty & ~1, 8, th, gui_hover(b) ? C_ICE : C_CYAN);
+    }
+}
