@@ -8,6 +8,11 @@
 const char *const FMT_NAME[FMT_COUNT] = { "MP3", "WAV", "AIFF", "FLAC" };
 const char *const FMT_EXT[FMT_COUNT]  = { ".mp3", ".wav", ".aiff", ".flac" };
 
+/* What a playable PCM stream can be: rates from 1 kHz to 768 kHz, up to 64 channels */
+static int pcm_params_ok(long rate, long channels) {
+    return rate >= 1000 && rate <= 768000 && channels >= 1 && channels <= 64;
+}
+
 int wav_open(Track *t) {
     const uint8_t *b = t->buf;
     if (t->size < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return 0;
@@ -20,7 +25,7 @@ int wav_open(Track *t) {
         if (!memcmp(c, "fmt ", 4) && len >= 16) {
             tag = (int)le16(c + 8);
             t->file_channels = (int)le16(c + 10);
-            t->sample_rate = (int)le32(c + 12);
+            t->sample_rate = (int)(le32(c + 12) & 0x7FFFFFFF);
             t->bits = (int)le16(c + 22);
             if (tag == 0xFFFE && len >= 40) tag = (int)le16(c + 32); /* WAVE_FORMAT_EXTENSIBLE sub-format */
         } else if (!memcmp(c, "data", 4)) {
@@ -39,7 +44,7 @@ int wav_open(Track *t) {
     }
     int pcm_ok = (tag == 1 && (t->bits == 8 || t->bits == 16 || t->bits == 24 || t->bits == 32)) ||
                  (tag == 3 && (t->bits == 32 || t->bits == 64));
-    if (!t->data_off || !pcm_ok || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    if (!t->data_off || !pcm_ok || !pcm_params_ok(t->sample_rate, t->file_channels)) return 0;
     t->format = FMT_WAV;
     t->is_float = (tag == 3);
     t->unsigned8 = (t->bits == 8);
@@ -71,7 +76,8 @@ int aiff_open(Track *t) {
             t->file_channels = (int)be16(c + 8);
             frames = (long)be32(c + 10);
             t->bits = (int)be16(c + 14);
-            t->sample_rate = (int)lround(read_ext80(c + 16));
+            double rate = read_ext80(c + 16);   /* checked before rounding: it can be anything, NaN too */
+            t->sample_rate = (rate >= 1000.0 && rate <= 768000.0) ? (int)lround(rate) : 0;
             if (aifc && len >= 22) memcpy(comp, c + 26, 4);
             have_comm = 1;
         } else if (!memcmp(c, "SSND", 4) && len >= 8) {
@@ -85,7 +91,7 @@ int aiff_open(Track *t) {
         }
         pos = body + len + (len & 1);
     }
-    if (!have_comm || !t->data_off || t->file_channels < 1 || t->sample_rate < 1000) return 0;
+    if (!have_comm || !t->data_off || !pcm_params_ok(t->sample_rate, t->file_channels)) return 0;
     if (!memcmp(comp, "NONE", 4) || !memcmp(comp, "twos", 4)) t->big_endian = 1;
     else if (!memcmp(comp, "fl32", 4) || !memcmp(comp, "FL32", 4)) { t->big_endian = 1; t->is_float = 1; t->bits = 32; }
     else if (memcmp(comp, "sowt", 4)) return 0; /* sowt is little-endian PCM; others are compressed */
