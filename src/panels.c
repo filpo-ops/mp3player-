@@ -1,0 +1,314 @@
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover and the converter */
+#include "panels.h"
+#include "controls.h"
+#include "convert.h"
+#include "cover.h"
+#include "gui.h"
+#include "sound.h"
+#include "tags.h"
+
+int g_eq_open = 0;
+int g_eq_sel_band = 0;
+int g_eq_drag = -1;
+void gui_equalizer(void) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "5-BAND ACTIVE" : "BYPASSED");
+
+    int push = gui_button(&R_EQ_BYPASS, g_eq.enabled ? &BTN_LIT : &BTN_DARK);
+    gui_text(R_EQ_BYPASS.x + 8 + push, R_EQ_BYPASS.y + 4 + push, g_eq.enabled ? "EQ: ON" : "BYPASS", g_eq.enabled ? C_YELLOW : C_MUTED, 1);
+
+    push = gui_button(&R_EQ_FLAT, &BTN_DARK);
+    gui_text(R_EQ_FLAT.x + 8 + push, R_EQ_FLAT.y + 4 + push, "FLAT", C_ICE, 1);
+
+    static const char *const PRESET_NAMES[4] = { "BASS", "ROCK", "VOCAL", "ELEC" };
+    for (int p = 0; p < 4; p++) {
+        push = gui_button(&R_EQ_PRESET[p], &BTN_DARK);
+        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(PRESET_NAMES[p], 1)) / 2 + push,
+                 R_EQ_PRESET[p].y + 4 + push, PRESET_NAMES[p], C_CYAN, 1);
+    }
+
+    push = gui_button(&R_EQ_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_EQ_CLOSE.x + 7 + push, R_EQ_CLOSE.y + 3 + push, C_ICE, 2);
+
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    gui_line(ox + 30, oy + 222, ox + 690, oy + 222, C_SEG_OFF, 2);
+
+    for (int b = 0; b < EQ_BANDS; b++) {
+        int cx = ox + 76 + b * 135;
+        GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+        int hover = gui_hover(&hit) || (g_eq_drag == b) || (g_eq_sel_band == b);
+
+        gui_rect(cx - 2, oy + 172, 4, 100, C_OUTLINE);
+        gui_rect(cx - 1, oy + 173, 2, 98, C_SEG_OFF);
+        gui_rect(cx - 6, oy + 221, 12, 2, C_MUTED);
+
+        char val_str[16];
+        int gain = g_eq.gain_db[b];
+        if (gain > 0) snprintf(val_str, sizeof(val_str), "+%d DB", gain);
+        else if (gain < 0) snprintf(val_str, sizeof(val_str), "%d DB", gain);
+        else snprintf(val_str, sizeof(val_str), " 0 DB");
+        uint32_t val_col = !g_eq.enabled ? C_MUTED : (gain > 0) ? C_PINK : (gain < 0) ? C_CYAN : C_ICE;
+        gui_small(cx - SMALL_W(val_str) / 2, oy + 160, val_str, val_col);
+
+        int hy = oy + 222 - (gain * 44 / 12) - 6;
+        uint32_t handle_col = !g_eq.enabled ? C_PANEL_LO : hover ? C_PANEL_HOV : C_PANEL;
+        uint32_t handle_rim = !g_eq.enabled ? C_SEG_OFF : hover ? C_YELLOW : C_RIM;
+        gui_rect(cx - 16, hy, 32, 12, C_OUTLINE);
+        gui_rect(cx - 15, hy + 1, 30, 10, handle_col);
+        gui_rect(cx - 15, hy + 1, 30, 1, handle_rim);
+        gui_rect(cx - 15, hy + 10, 30, 1, C_SHADOW);
+        gui_rect(cx - 8, hy + 3, 2, 6, handle_rim);
+        gui_rect(cx - 2, hy + 3, 4, 6, hover ? C_YELLOW : C_ICE);
+        gui_rect(cx + 6, hy + 3, 2, 6, handle_rim);
+
+        gui_text(cx - TEXT_W(EQ_LABELS[b], 1) / 2, oy + 284, EQ_LABELS[b], hover ? C_YELLOW : C_DIM, 1);
+    }
+}
+
+/* Left panel, usual view: 32-band polyphase spectrum as LED columns with falling peak caps */
+void gui_spectrum_panel(void) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 320, "SPECTRUM", "32 POLYPHASE SUBBANDS");
+    gui_screen(ox + 22, oy + 158, 324, 142);
+    const int base = oy + 296;
+    for (int sb = 0; sb < 32; sb++) {
+        int lit = (int)(g_spec_bar[sb] + 0.5f), pk = (int)(g_spec_peak[sb] + 0.5f);
+        int cap = (pk > lit) ? pk - 1 : lit;
+        int bx = ox + 25 + sb * 10;
+        for (int k = 0; k < SPEC_SEGS; k++) {
+            uint32_t col = C_SEG_OFF;
+            if (k < lit) col = (k >= 18) ? C_PINK : (k >= 13) ? C_ICE : (k >= 7) ? C_CYAN : C_BLUE;
+            else if (k == cap && pk > 0) col = C_YELLOW;
+            gui_rect(bx, base - k * 6 - 4, 8, 4, col);
+        }
+    }
+}
+
+/* Text broken at spaces over up to max_lines lines of width w; returns the y below it */
+static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int max_lines) {
+    int per_line = (w + 1) / 9;
+    size_t len = strlen(text);
+    for (int line = 0; line < max_lines && len > 0; line++) {
+        size_t take = len;
+        if ((int)take > per_line) {
+            take = (size_t)per_line;
+            size_t sp = take;
+            while (sp > 0 && text[sp] != ' ') sp--;
+            if (sp > 0 && line + 1 < max_lines) take = sp;
+        }
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.*s", (int)take, text);
+        gui_text(x, y, buf, col, 1);
+        y += 11;
+        text += take;
+        len -= take;
+        while (*text == ' ') { text++; len--; }
+    }
+    return y;
+}
+
+/* Left panel, cover view: the picture at its biggest and the tags beside it */
+void gui_cover_panel(const Track *trk) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    char text[120];
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 320, "COVER", "");
+    gui_screen(ox + 22, oy + 158, 140, 142);
+    gui_bitmap(g_albumart.big, ART_BIG, ART_BIG, ox + 24, oy + 161, 2);
+    int x = ox + 172, w = 176, y = oy + 160;
+
+    gui_small(x, y, "TITLE", C_MUTED);
+    text_utf8((const uint8_t *)trk->tags.title, sizeof(trk->tags.title), text, sizeof(text));
+    y = gui_wrapped(x, y + 10, w, text[0] ? text : trk->title, C_WHITE, 3) + 4;
+    if (trk->tags.artist[0]) {
+        gui_small(x, y, "ARTIST", C_MUTED);
+        text_utf8((const uint8_t *)trk->tags.artist, sizeof(trk->tags.artist), text, sizeof(text));
+        y = gui_wrapped(x, y + 10, w, text, C_CYAN, 2) + 4;
+    }
+    if (trk->tags.album[0]) {
+        gui_small(x, y, "ALBUM", C_MUTED);
+        text_utf8((const uint8_t *)trk->tags.album, sizeof(trk->tags.album), text, sizeof(text));
+        y = gui_wrapped(x, y + 10, w, text, C_YELLOW, 2) + 4;
+    }
+    if (trk->tags.track_no > 0 && y + 18 < oy + 300) {
+        snprintf(text, sizeof(text), "%d", trk->tags.track_no);
+        gui_readout(x, y, w, "TRACK", text, C_LIME);
+    }
+}
+
+/* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
+static double conv_estimate(const Track *t, int format, int kbps) {
+    double pcm = (double)t->total_samples * t->channels * (t->bits > 16 ? 3 : 2);
+    if (format == FMT_MP3)  return (double)t->total_samples / t->sample_rate * kbps * 125.0;
+    if (format == FMT_FLAC) return (t->format == FMT_FLAC) ? (double)t->size : pcm * 0.6;
+    return pcm + 64.0;
+}
+
+/* The converter: source (the playing track or chosen files), output format, MP3
+ * bitrate, destination, progress */
+void gui_converter(const Track *trk, unsigned tick) {
+    static const char *const FMT_INFO[FMT_COUNT] = {
+        "LOSSY: MUCH SMALLER FILES", "UNCOMPRESSED PCM", "UNCOMPRESSED PCM (APPLE)", "LOSSLESS: SMALLER, BIT-EXACT"
+    };
+    static const char *const KBPS_INFO[7] = { "SPEECH", "FAIR", "GOOD", "GOOD", "VERY GOOD", "EXCELLENT", "MAXIMUM" };
+    const Converter *cv = &g_conv;
+    const int ox = PANEL_X, oy = PANEL_Y, lx = ox + 26, cx = ox + 116, right = ox + 696;
+    int busy = (cv->state == CONV_RUNNING), files = cv->use_files;
+    int has_src = files ? cv->n_chosen > 0 : trk->path[0] != '\0';
+    char buf[200], size[24];
+
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 640, "CONVERTER", "DECODE > ENCODE, ALL IN PLAIN C");
+    int push = gui_button(&R_CV_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_CV_CLOSE.x + 7 + push, R_CV_CLOSE.y + 3 + push, C_ICE, 2);
+
+    /* Source: the playing track, or a set of files from the dialog */
+    gui_small(lx, oy + 164, "SOURCE", C_MUTED);
+    gui_toggle(&R_CV_SRC[0], "PLAYING", !files);
+    gui_toggle(&R_CV_SRC[1], "FILES", files);
+    int sx = ox + 290, send = right;
+    if (files) {
+        push = gui_button(&R_CV_CHOOSE, &BTN_DARK);
+        gui_text(R_CV_CHOOSE.x + (R_CV_CHOOSE.w - TEXT_W("CHOOSE...", 1)) / 2 + push, R_CV_CHOOSE.y + 7 + push, "CHOOSE...", C_CYAN, 1);
+        send = R_CV_CHOOSE.x - 10;
+    }
+    if (cv->picking) {
+        gui_text(sx, oy + 163, "CHOOSING FILES...", C_CYAN, 1);
+    } else if (files && cv->n_chosen) {
+        /* "12 FILES  name, name, ...  340.2 MB" */
+        snprintf(buf, sizeof(buf), "%d FILE%s", cv->n_chosen, cv->n_chosen == 1 ? "" : "S");
+        gui_text(sx, oy + 163, buf, C_WHITE, 1);
+        fmt_size(size, sizeof(size), (double)cv->chosen_bytes);
+        int size_x = send - SMALL_W(size), nx = sx + TEXT_W(buf, 1) + 10;
+        gui_small(size_x, oy + 164, size, C_DIM);
+        char names[200];
+        size_t n = 0;
+        for (const char *p = cv->chosen; *p && n + 4 < sizeof(names); ) {
+            size_t len = strcspn(p, "\n");
+            const char *base = p;
+            for (const char *q = p; q < p + len; q++) if (*q == '/') base = q + 1;
+            const char *end = p + len, *dot = end;
+            for (const char *q = base; q < end; q++) if (*q == '.') dot = q;
+            if (end - dot <= 5) end = dot; /* drop the extension */
+            char name[80];
+            text_utf8((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
+            n += (size_t)snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
+            p += len + (p[len] == '\n');
+        }
+        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 14 };
+        gui_small(nx, oy + 164, names, C_CYAN);
+        g_clip = FULL_CLIP;
+    } else if (files) {
+        gui_text(sx, oy + 163, "PICK SOME FILES", C_MUTED, 1);
+    } else if (has_src) {
+        fmt_size(size, sizeof(size), (double)trk->size);
+        snprintf(buf, sizeof(buf), "%s  %s", trk->kind, size);
+        int info_x = send - SMALL_W(buf);
+        gui_small(info_x, oy + 164, buf, C_DIM);
+        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 14 };
+        gui_text(sx, oy + 163, trk->title, C_WHITE, 1);
+        g_clip = FULL_CLIP;
+    } else {
+        gui_text(sx, oy + 163, "NOTHING PLAYING: OPEN A FILE", C_PINK, 1);
+    }
+
+    gui_small(lx, oy + 192, "FORMAT", C_MUTED);
+    for (int i = 0; i < FMT_COUNT; i++) gui_toggle(&R_CV_FMT[i], FMT_NAME[FMT_ORDER[i]], cv->format == FMT_ORDER[i]);
+    gui_small(ox + 436, oy + 192, FMT_INFO[cv->format], cv->format == FMT_MP3 ? C_YELLOW : C_LIME);
+
+    gui_small(lx, oy + 220, "QUALITY", C_MUTED);
+    if (cv->format == FMT_MP3) {
+        for (int i = 0; i < 7; i++) {
+            snprintf(buf, sizeof(buf), "%d", CONV_KBPS[i]);
+            gui_toggle(&R_CV_KBPS[i], buf, cv->kbps_i == i);
+        }
+        gui_small(ox + 526, oy + 220, "KBPS", C_MUTED);
+        gui_small(ox + 556, oy + 220, KBPS_INFO[cv->kbps_i], C_DIM);
+    } else if (cv->format == FMT_FLAC) {
+        gui_small(cx, oy + 220, "LOSSLESS: DECODES TO EXACTLY THE SAME SAMPLES, 16 OR 24-BIT AS THE SOURCE", C_DIM);
+    } else {
+        gui_small(cx, oy + 220, "PCM, NO COMPRESSION, 16 OR 24-BIT AS THE SOURCE", C_DIM);
+    }
+
+    /* Output: where it goes and how big it gets */
+    gui_small(lx, oy + 246, "OUTPUT", C_MUTED);
+    char out_path[1024] = "";
+    buf[0] = '\0';
+    if (busy) {
+        memcpy(out_path, cv->out_path, sizeof(out_path));
+        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "FILE %d OF %d", cv->cur + 1, cv->n_files);
+    } else if (cv->state == CONV_DONE) {
+        memcpy(out_path, cv->n_files > 1 ? cv->first_out : cv->out_path, sizeof(out_path));
+        char before[24];
+        fmt_size(before, sizeof(before), (double)cv->src_bytes);
+        fmt_size(size, sizeof(size), (double)cv->out_bytes);
+        snprintf(buf, sizeof(buf), "%s > %s  =  %.0f%% OF THE SOURCE", before, size,
+                 100.0 * cv->out_bytes / (cv->src_bytes ? cv->src_bytes : 1));
+    } else if (files) {
+        buf[0] = '\0';
+    } else if (has_src) {
+        convert_out_path(trk->path, cv->format, out_path, sizeof(out_path));
+        double est = conv_estimate(trk, cv->format, CONV_KBPS[cv->kbps_i]);
+        fmt_size(size, sizeof(size), est);
+        snprintf(buf, sizeof(buf), "~%s  =  %.0f%% OF THE SOURCE", size, 100.0 * est / (double)(trk->size ? trk->size : 1));
+    }
+    int info_x = right - SMALL_W(buf);
+    gui_small(info_x, oy + 246, buf, cv->state == CONV_DONE ? C_LIME : C_WHITE);
+    if (out_path[0]) {
+        const char *base = strrchr(out_path, '/');
+        char name[100];
+        text_utf8((const uint8_t *)(base ? base + 1 : out_path), 1024, name, sizeof(name));
+        if (cv->state == CONV_DONE && cv->n_files > 1) {
+            char first[110];
+            snprintf(first, sizeof(first), "%s, ...", name);
+            memcpy(name, first, sizeof(name) - 1);
+            name[sizeof(name) - 1] = '\0';
+        }
+        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 14 };
+        gui_small(cx, oy + 246, name, C_CYAN);
+        g_clip = FULL_CLIP;
+    } else if (files && has_src && !busy) {
+        snprintf(buf, sizeof(buf), "EACH FILE NEXT TO ITS SOURCE, SAME NAME%s", FMT_EXT[cv->format]);
+        gui_small(cx, oy + 246, buf, C_CYAN);
+    }
+
+    /* Status and progress beside the action button */
+    if (busy) {
+        GuiRect bar = { cx, oy + 264, 420, 26 };
+        gui_rect(bar.x + 2, bar.y, bar.w - 4, bar.h, C_OUTLINE);
+        gui_rect(bar.x, bar.y + 2, bar.w, bar.h - 4, C_OUTLINE);
+        gui_rect(bar.x + 2, bar.y + 2, bar.w - 4, bar.h - 4, C_SCREEN);
+        int overall = conv_overall(cv), head = bar.x + 4 + (bar.w - 8) * overall / 1000;
+        for (int x = bar.x + 6; x + 4 <= bar.x + bar.w - 6; x += 6)
+            gui_rect(x, bar.y + 6, 4, bar.h - 12, (x < head) ? (((x - head) / 6 + (int)tick) % 8 == 0 ? C_ICE : C_LIME) : C_SEG_OFF);
+        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "%d / %d   %d%%", cv->cur + 1, cv->n_files, overall / 10);
+        else                 snprintf(buf, sizeof(buf), "%d%%", overall / 10);
+        int tx = bar.x + (bar.w - SMALL_W(buf)) / 2;
+        gui_rect(tx - 4, bar.y + 6, SMALL_W(buf) + 8, 14, C_OUTLINE);
+        gui_small(tx, bar.y + 9, buf, C_WHITE);
+    } else if (cv->state == CONV_DONE) {
+        if (cv->n_files == 1)  snprintf(buf, sizeof(buf), "DONE IN %.1f S. SAVED NEXT TO THE SOURCE.", cv->seconds);
+        else if (!cv->n_failed) snprintf(buf, sizeof(buf), "ALL %d FILES DONE IN %.1f S.", cv->n_files, cv->seconds);
+        else                   snprintf(buf, sizeof(buf), "%d OF %d DONE IN %.1f S.", cv->n_ok, cv->n_files, cv->seconds);
+        gui_text(cx, cv->n_failed ? oy + 266 : oy + 273, buf, C_LIME, 1);
+        if (cv->n_failed) {
+            g_clip = (GuiRect){ cx, oy + 278, 420, 12 };
+            gui_small(cx, oy + 281, cv->msg, C_PINK);
+            g_clip = FULL_CLIP;
+        }
+    } else if (cv->state == CONV_FAILED) {
+        g_clip = (GuiRect){ cx, oy + 262, 420, 30 };
+        gui_text(cx, oy + 266, cv->n_files > 1 ? "NOTHING COULD BE CONVERTED" : "CONVERSION FAILED", C_PINK, 1);
+        gui_small(cx, oy + 281, cv->msg, C_PINK);
+        g_clip = FULL_CLIP;
+    } else {
+        gui_small(cx, oy + 269, "SAVED NEXT TO THE SOURCE FILE; THE ORIGINAL IS NEVER CHANGED.", C_MUTED);
+        gui_small(cx, oy + 281, "IT RUNS IN THE BACKGROUND: KEEP LISTENING MEANWHILE.", C_MUTED);
+    }
+    if (busy)                          gui_control(&R_CV_GO, &BTN_RED, &ICON_CLOSE, "CANCEL", C_WHITE, NULL);
+    else if (cv->state == CONV_DONE)   gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_PLAY, "PLAY IT", C_OUTLINE, NULL);
+    else if (has_src)                  gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_CONVERT, "CONVERT", C_OUTLINE, NULL);
+    else                               gui_control(&R_CV_GO, &BTN_DARK, &ICON_CONVERT, "CONVERT", C_MUTED, NULL);
+}

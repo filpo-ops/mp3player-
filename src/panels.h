@@ -1,0 +1,18 @@
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover and the converter */
+#ifndef PANELS_H
+#define PANELS_H
+
+#include "common.h"
+#include "track.h"
+
+/* The equalizer panel is open; its selected band; the band being dragged (-1: none) */
+extern int g_eq_open;
+extern int g_eq_sel_band;
+extern int g_eq_drag;
+
+void gui_equalizer(void);
+void gui_spectrum_panel(void);
+void gui_cover_panel(const Track *trk);
+void gui_converter(const Track *trk, unsigned tick);
+
+#endif
