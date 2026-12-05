@@ -3,7 +3,7 @@
  * Plays and converts MP3, WAV, AIFF and FLAC: every decoder and encoder (MP3 included) is here
  * Draws its own window over the raw X11 protocol (Xorg, or XWayland under Wayland); no args needed
  *
- * Compile: gcc player.c -o mp3_player -lm -O2 -pthread
+ * Compile: gcc src/player.c -o mp3_player -lm -O2 -pthread
  * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
  *          ./mp3_player a.flac b.mp3 some/folder ...  (a playlist of exactly these)
  * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)

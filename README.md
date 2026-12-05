@@ -3,7 +3,7 @@
 A music player and audio converter for Linux written from scratch in plain C. It
 has no third-party libraries: it uses only libc, libm and pthreads. The MP3
 decoder, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG decoders, the
-X11 client and the D-Bus client are all part of `player.c`.
+X11 client and the D-Bus client are all in `src/`.
 
 The window is a frameless pixel-art player drawn by the program itself, with a
 32-band spectrum, an oscilloscope, a seven-segment clock and procedurally drawn art.
@@ -34,7 +34,7 @@ You need a C compiler and the Linux headers; there are no other dependencies.
 ```sh
 make
 # or by hand:
-gcc player.c -o mp3_player -lm -O2 -pthread
+gcc src/player.c -o mp3_player -lm -O2 -pthread
 ```
 
 ## Running
