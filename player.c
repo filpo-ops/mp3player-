@@ -1,7 +1,7 @@
 /*
  * ISO/IEC 11172-3 From-Scratch MP3 Decoder & Zero-Library Graphical Player
  * Plays and converts MP3, WAV, AIFF and FLAC: every decoder and encoder (MP3 included) is here
- * Wayland / Xwayland Ready + Standalone GUI Launch (No CLI args required)
+ * Draws its own window over the raw X11 protocol (Xorg, or XWayland under Wayland); no args needed
  *
  * Compile: gcc player.c -o mp3_player -lm -O2 -pthread
  * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
@@ -6600,7 +6600,7 @@ static void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_fr
 }
 
 /* ============================================================================
- * WAYLAND / XWAYLAND RAW SOCKET WINDOW DRIVER
+ * X11 WINDOW DRIVER: THE RAW PROTOCOL OVER A UNIX SOCKET (XORG OR XWAYLAND)
  * ============================================================================ */
 
 typedef struct {
