@@ -1,0 +1,43 @@
+/* The playlist: its items, shuffle and repeat walks, adding files and folders, and jumping the engine to an item */
+#ifndef PLAYLIST_H
+#define PLAYLIST_H
+
+#include "common.h"
+
+typedef struct {
+    char *path;
+    char label[100];   /* the file name, then "ARTIST - TITLE" once the tags are read */
+    int secs;          /* -1 until known */
+    uint8_t probed;    /* the file has been looked into for tags and length */
+    uint8_t bad;       /* it would not load: playback steps over it */
+} PlItem;
+
+/* The list: its items, the playing one, and the shuffled order */
+typedef struct {
+    PlItem *it;
+    int n, cap;
+    int cur, gap;      /* the playing item; -1 once it was removed, with gap where it stood */
+    int *order;        /* shuffle: every index in a random order, walked from pos */
+    int order_n, pos;
+    int scroll;
+} Playlist;
+
+extern Playlist g_pl;
+extern int g_pl_open;
+
+void pl_clear(void);
+int pl_append(const char *path);
+int name_cmp(const char *a0, const char *b0);
+int url_to_path(const char *url, size_t url_len, char *out, size_t max);
+void pl_absolute(const char *path, char *out, size_t out_max);
+int pl_add_path(const char *path, int deep, int count_only, int level);
+int pl_find(const char *path);
+int pl_walk(int step, int ended, int commit);
+void pl_set_cur(int i);
+void pl_remove(int i);
+void pl_set_folder(const char *file);
+void pl_show_current(void);
+void pl_probe(PlItem *it);
+int engine_jump(int idx, int dir);
+
+#endif
