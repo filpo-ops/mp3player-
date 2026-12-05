@@ -37,6 +37,9 @@ make
 gcc -O2 -pthread src/*.c -o mp3_player -lm
 ```
 
+`make test` builds and runs the tests in `tests/`: round trips through every
+encoder and decoder, the tag reader, the picture decoders and the playlist.
+
 ## Running
 
 ```sh
