@@ -1,52 +1,45 @@
 /*
- * ISO/IEC 11172-3 From-Scratch MP3 Decoder & Zero-Library Graphical Player
- * Plays and converts MP3, WAV, AIFF and FLAC: every decoder and encoder (MP3 included) is here
- * Draws its own window over the raw X11 protocol (Xorg, or XWayland under Wayland); no args needed
+ * MP3 Player: a music player and converter written from scratch in plain C.
+ * Plays and converts MP3, WAV, AIFF and FLAC, and draws its own pixel-art window
+ * over the raw X11 protocol (Xorg, or XWayland under Wayland).
  *
- * Compile: gcc src/player.c -o mp3_player -lm -O2 -pthread
+ * Build:   make
  * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
  *          ./mp3_player a.flac b.mp3 some/folder ...  (a playlist of exactly these)
  * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
+ *
+ * This file is the main loop. The rest, by layer:
+ *   audio files  tags.c mp3dec.c track.c (readers), filterbank.c bitwriter.c
+ *                flacenc.c mp3enc.c writer.c (encoders), convert.c
+ *   playback     engine.c (its own thread), sound.c (volume, EQ), audio_out.c
+ *   the list     playlist.c, state.c (kept between runs)
+ *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
+ *                cover.c, plpanel.c, browser.c, panels.c, screen.c (the frames),
+ *                input.c (what clicks and keys do), x11.c (the protocol)
+ *   the desktop  mpris.c (D-Bus), picker.c (file dialogs)
  */
 
 #include "common.h"
-
-/* module headers */
-#include "tags.h"
-#include "mp3dec.h"
-#include "filterbank.h"
-#include "track.h"
-#include "bitwriter.h"
-#include "flacenc.h"
-#include "mp3enc.h"
-#include "writer.h"
-#include "convert.h"
 #include "audio_out.h"
-#include "sound.h"
+#include "browser.h"
+#include "controls.h"
+#include "convert.h"
+#include "cover.h"
 #include "engine.h"
 #include "gui.h"
-#include "art.h"
-#include "controls.h"
-#include "image.h"
-#include "cover.h"
+#include "input.h"
+#include "mp3dec.h"
+#include "mpris.h"
+#include "picker.h"
 #include "playlist.h"
 #include "plpanel.h"
-#include "browser.h"
-#include "panels.h"
 #include "screen.h"
-#include "input.h"
-#include "x11.h"
+#include "sound.h"
 #include "state.h"
-#include "picker.h"
-#include "mpris.h"
-
-
-
-
-/* ============================================================================
- * TRACK LOADING, SEEKING & MAIN LOOP
- * ============================================================================ */
+#include "track.h"
+#include "writer.h"
+#include "x11.h"
 
 /* Headless decode of any supported file to raw s16le PCM */
 static int decode_to_file(const char *in_path, const char *out_path) {

@@ -34,7 +34,7 @@ You need a C compiler and the Linux headers; there are no other dependencies.
 ```sh
 make
 # or by hand:
-gcc src/player.c -o mp3_player -lm -O2 -pthread
+gcc -O2 -pthread src/*.c -o mp3_player -lm
 ```
 
 ## Running
