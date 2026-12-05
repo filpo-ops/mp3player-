@@ -447,6 +447,7 @@ static int page_index(VorbisDec *v) {
 }
 
 static int pkt_append(VorbisDec *v, const uint8_t *d, size_t n) {
+    if (n == 0) return 1;   /* a 0 lacing value: nothing to add, and v->pkt may not be there yet */
     if (v->pkt_len + n > v->pkt_cap) {
         size_t cap = (v->pkt_len + n) * 2 + 4096;
         uint8_t *grown = (uint8_t *)realloc(v->pkt, cap);
