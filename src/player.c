@@ -10,41 +10,12 @@
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  */
 
-#define _GNU_SOURCE
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-#include <string.h>
-#include <strings.h>
-#include <math.h>
-#include <time.h>
-#include <errno.h>
-#include <limits.h>
-#include <stddef.h>
-#include <signal.h>
-#include <pthread.h>
-
-#include <fcntl.h>
-#include <dirent.h>
-#include <poll.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
-#include <sys/ipc.h>
-#include <sys/mman.h>
-#include <sys/shm.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/un.h>
-#include <sys/wait.h>
-#include <sys/stat.h>
-#include <termios.h>
+#include "common.h"
 #ifdef __linux__
 #include <linux/soundcard.h>
 #endif
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+/* module headers */
 
 /* The X window is a canvas larger than the player panel: the pixel art pokes out
  * past the panel edges into the margin, and the SHAPE extension cuts away every
