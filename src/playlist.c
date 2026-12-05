@@ -1,12 +1,12 @@
 /* The playlist: its items, shuffle and repeat walks, adding files and folders, and jumping the engine to an item */
 #include "playlist.h"
-#include "vorbis.h"
 #include "convert.h"
 #include "engine.h"
 #include "mp3dec.h"
 #include "sound.h"
 #include "tags.h"
 #include "track.h"
+#include "vorbis.h"
 
 Playlist g_pl = { .cur = -1 };
 
@@ -112,12 +112,147 @@ void pl_absolute(const char *path, char *out, size_t out_max) {
     if (n < 0 || (size_t)n >= out_max) out[0] = '\0'; /* too long to be any use cut short */
 }
 
+/* ============================================================================
+ * PLAYLIST FILES: M3U (M3U8 is the same in UTF-8) and PLS
+ * ============================================================================ */
+
+static int list_kind(const char *path) {
+    const char *slash = strrchr(path, '/'), *dot = strrchr(path, '.');
+    if (!dot || (slash && dot < slash)) return 0;
+    if (!strcasecmp(dot, ".m3u") || !strcasecmp(dot, ".m3u8")) return 1;
+    if (!strcasecmp(dot, ".pls")) return 2;
+    return 0;
+}
+
+int pl_is_list(const char *path) { return list_kind(path) != 0; }
+
+/* Latin-1 into UTF-8, for lists written by older Windows players */
+static int latin1_utf8(const char *in, char *out, size_t max) {
+    size_t n = 0;
+    for (const uint8_t *p = (const uint8_t *)in; *p; p++) {
+        if (n + 3 > max) return 0;
+        if (*p < 0x80) out[n++] = (char)*p;
+        else { out[n++] = (char)(0xC0 | *p >> 6); out[n++] = (char)(0x80 | (*p & 0x3F)); }
+    }
+    out[n] = '\0';
+    return 1;
+}
+
+/* One entry of a list: a path, absolute or from the list's folder, or a file URL.
+ * Other URLs (streams) are passed over. A label and length the list gives go to the
+ * item, until its tags are read. Returns the tracks added. */
+static int list_entry(const char *dir, char *entry, const char *label, int secs, int count_only, int level) {
+    while (*entry == ' ' || *entry == '\t') entry++;
+    size_t len = strlen(entry);
+    while (len && (entry[len - 1] == ' ' || entry[len - 1] == '\t')) entry[--len] = '\0';
+    if (!len) return 0;
+    char path[1024], alt[1024];
+    if (!strncasecmp(entry, "file:", 5)) {
+        if (!url_to_path(entry, len, path, sizeof(path))) return 0;
+    } else if (strstr(entry, "://")) {
+        return 0;
+    } else {
+        int n = (entry[0] == '/') ? snprintf(path, sizeof(path), "%s", entry) : snprintf(path, sizeof(path), "%s/%s", dir, entry);
+        if (n < 0 || (size_t)n >= sizeof(path)) return 0;
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            /* Written on Windows: backslashes for slashes, and names in Latin-1 */
+            for (char *p = path + strlen(dir); *p; p++) if (*p == '\\') *p = '/';
+            if (stat(path, &st) != 0 && latin1_utf8(path, alt, sizeof(alt)) && stat(alt, &st) == 0) memcpy(path, alt, strlen(alt) + 1);
+        }
+    }
+    int before = g_pl.n, added = pl_add_path(path, 1, count_only, level + 1);
+    if (!count_only && added == 1 && g_pl.n == before + 1) {
+        PlItem *it = &g_pl.it[before];
+        if (label[0]) text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+        if (secs >= 0) it->secs = secs;
+    }
+    return added;
+}
+
+/* The next line of text, cut out in place; NULL at the end */
+static char *next_line(char **at) {
+    char *line = *at;
+    if (!line || !*line) return NULL;
+    char *end = line + strcspn(line, "\r\n");
+    *at = end + (*end ? strspn(end, "\r\n") : 0);
+    *end = '\0';
+    return line;
+}
+
+static int add_list(const char *path, int count_only, int level) {
+    if (level > 4) return 0;   /* lists inside lists, but not without end */
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t cap = 1 << 16, len = 0;
+    char *text = (char *)malloc(cap + 1);
+    for (size_t got; text && (got = fread(text + len, 1, cap - len, f)) > 0; ) {
+        len += got;
+        if (len == cap) {
+            char *grown = (cap < (16u << 20)) ? (char *)realloc(text, cap * 2 + 1) : NULL;
+            if (!grown) break;
+            text = grown;
+            cap *= 2;
+        }
+    }
+    fclose(f);
+    if (!text) return 0;
+    text[len] = '\0';
+
+    char dir[1024];
+    const char *slash = strrchr(path, '/');
+    snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+    char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line, label[256] = "", pending[1024] = "";
+    int added = 0, secs = -1, entry_no = -1;
+    if (list_kind(path) == 1) {
+        while ((line = next_line(&at))) {
+            if (!strncmp(line, "#EXTINF:", 8)) {
+                /* #EXTINF:seconds [attributes],label; quoted attributes may hold commas */
+                secs = atoi(line + 8);
+                int quoted = 0;
+                char *p = line + 8;
+                for (; *p && (quoted || *p != ','); p++) if (*p == '"') quoted = !quoted;
+                snprintf(label, sizeof(label), "%s", *p ? p + 1 : "");
+            } else if (line[0] && line[0] != '#') {
+                added += list_entry(dir, line, label, secs, count_only, level);
+                label[0] = '\0';
+                secs = -1;
+            }
+        }
+    } else {
+        /* [playlist] with FileN=, TitleN= and LengthN= */
+        while ((line = next_line(&at))) {
+            while (*line == ' ' || *line == '\t') line++;
+            char *eq = strchr(line, '=');
+            if (!eq) continue;
+            int n = atoi(line + strcspn(line, "0123456789"));
+            if (!strncasecmp(line, "File", 4) && line[4] >= '0' && line[4] <= '9') {
+                if (pending[0]) added += list_entry(dir, pending, label, secs, count_only, level);
+                snprintf(pending, sizeof(pending), "%s", eq + 1);
+                label[0] = '\0';
+                secs = -1;
+                entry_no = n;
+            } else if (!strncasecmp(line, "Title", 5) && n == entry_no) {
+                snprintf(label, sizeof(label), "%s", eq + 1);
+            } else if (!strncasecmp(line, "Length", 6) && n == entry_no) {
+                secs = atoi(eq + 1);
+            }
+        }
+        if (pending[0]) added += list_entry(dir, pending, label, secs, count_only, level);
+    }
+    free(text);
+    return added;
+}
+
 /* Add a file, or the audio files of a folder and (when deep) its subfolders in
- * name order. With count_only nothing changes. Returns the tracks found. */
+ * name order; or what a playlist file lists. Lists inside folders are left out,
+ * as they name tracks the folder already gives. With count_only nothing changes.
+ * Returns the tracks found. */
 int pl_add_path(const char *path, int deep, int count_only, int level) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     if (S_ISREG(st.st_mode)) {
+        if (pl_is_list(path)) return add_list(path, count_only, level);
         if (format_from_path(path) < 0) return 0;
         if (count_only) return 1;
         return pl_append(path);
@@ -147,7 +282,7 @@ int pl_add_path(const char *path, int deep, int count_only, int level) {
         int len = snprintf(child, sizeof(child), "%s/%s", path, names[i]);
         if (len > 0 && len < (int)sizeof(child)) {
             struct stat cs;
-            if (stat(child, &cs) == 0 && (S_ISREG(cs.st_mode) || (deep && S_ISDIR(cs.st_mode))))
+            if (stat(child, &cs) == 0 && ((S_ISREG(cs.st_mode) && !pl_is_list(child)) || (deep && S_ISDIR(cs.st_mode))))
                 added += pl_add_path(child, deep, count_only, level + 1);
         }
         free(names[i]);
@@ -257,10 +392,17 @@ void pl_remove(int i) {
     else if (g_pl.cur < 0 && g_pl.gap > i) g_pl.gap--;
 }
 
-/* The whole folder of file, as the list, with file as the current item */
+/* The list for a file opened: its whole folder, with it the current item; or for a
+ * playlist file, what it lists, from the first */
 void pl_set_folder(const char *file) {
     char abs_path[1024], dir[1024];
     pl_absolute(file, abs_path, sizeof(abs_path));
+    if (pl_is_list(abs_path)) {
+        pl_clear();
+        pl_add_path(abs_path, 1, 0, 0);
+        g_pl.cur = g_pl.n ? 0 : -1;
+        return;
+    }
     const char *slash = strrchr(abs_path, '/');
     snprintf(dir, sizeof(dir), "%.*s", (slash && slash > abs_path) ? (int)(slash - abs_path) : 1, abs_path);
     pl_clear();

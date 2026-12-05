@@ -5,11 +5,12 @@
 #include "common.h"
 
 /* One row: a folder, or a file the player can read */
+#define FB_LIST 255   /* the format of a playlist file */
 typedef struct {
     char name[128];
     char path[1024];
     uint8_t is_dir;
-    uint8_t format;
+    uint8_t format;              /* FMT_*, or FB_LIST for a playlist file */
     long size;
 } FBEntry;
 

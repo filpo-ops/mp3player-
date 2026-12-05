@@ -30,6 +30,7 @@ int pl_append(const char *path);
 int name_cmp(const char *a0, const char *b0);
 int url_to_path(const char *url, size_t url_len, char *out, size_t max);
 void pl_absolute(const char *path, char *out, size_t out_max);
+int pl_is_list(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_find(const char *path);
 int pl_walk(int step, int ended, int commit);

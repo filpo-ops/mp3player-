@@ -1,7 +1,8 @@
 /*
  * MP3 Player: a music player and converter written from scratch in plain C.
- * Plays and converts MP3, WAV, AIFF and FLAC, and draws its own pixel-art window
- * over the raw X11 protocol (Xorg, or XWayland under Wayland).
+ * Plays MP3, Ogg Vorbis, FLAC, WAV and AIFF (converts to all but Ogg), opens M3U
+ * and PLS playlists, and draws its own pixel-art window over the raw X11
+ * protocol (Xorg, or XWayland under Wayland).
  *
  * Build:   make
  * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
@@ -169,7 +170,7 @@ int main(int argc, char *argv[]) {
         /* One file: it, with its folder as the list */
         pl_set_folder(argv[1]);
         if (g_pl.cur < 0 || !load_track(g_pl.it[g_pl.cur].path, trk))
-            fprintf(stderr, "Could not load '%s' (MP3, WAV, AIFF and FLAC are supported)\n", argv[1]);
+            fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U and PLS lists, are supported)\n", argv[1]);
     } else if (argc >= 2) {
         /* Several, or a folder: a list of exactly these */
         for (int i = 1; i < argc; i++) {

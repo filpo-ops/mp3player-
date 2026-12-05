@@ -84,7 +84,7 @@ void fbrowse_scan(const char *dir) {
         if (S_ISDIR(st.st_mode)) {
             fbrowse_add(de->d_name, full, 1, 0, 0);
         } else if (S_ISREG(st.st_mode)) {
-            int fmt = format_from_path(de->d_name);
+            int fmt = pl_is_list(de->d_name) ? FB_LIST : format_from_path(de->d_name);
             if (fmt >= 0) fbrowse_add(de->d_name, full, 0, fmt, st.st_size);
         }
     }
@@ -125,10 +125,10 @@ void fbrowse_activate(int idx) {
             pl_set_folder(chosen);
             if (g_pl.cur >= 0 && engine_jump(g_pl.cur, 0)) g_eng.paused = 0;
         } else if (g_fbrowse.purpose == 1) {
-            pl_append(e->path);
+            int added = pl_add_path(e->path, 1, 0, 0);
             pl_update_filter();
             char note[64];
-            snprintf(note, sizeof(note), "ADDED 1 TRACK");
+            snprintf(note, sizeof(note), added == 1 ? "ADDED 1 TRACK" : "%d ADDED", added);
             osd_show(note);
         }
     }
@@ -138,7 +138,7 @@ void fbrowse_all(void) {
     int added = 0;
     int first_added = -1;
     for (int i = 0; i < g_fbrowse.n; i++) {
-        if (!g_fbrowse.entries[i].is_dir) {
+        if (!g_fbrowse.entries[i].is_dir && g_fbrowse.entries[i].format != FB_LIST) {
             if (first_added < 0) first_added = g_pl.n;
             if (pl_append(g_fbrowse.entries[i].path)) added++;
         }
@@ -213,7 +213,8 @@ void gui_file_browser(void) {
         if (e->is_dir) {
             gui_chip(chip_x, y + 1, "DIR", C_CYAN, 0);
         } else {
-            gui_chip(chip_x, y + 1, FMT_NAME[e->format], e->format == FMT_FLAC ? C_LIME : e->format == FMT_MP3 ? C_PINK : C_ICE, 0);
+            gui_chip(chip_x, y + 1, e->format == FB_LIST ? "LIST" : FMT_NAME[e->format],
+                     e->format == FB_LIST ? C_YELLOW : e->format == FMT_FLAC ? C_LIME : e->format == FMT_MP3 ? C_PINK : C_ICE, 0);
         }
 
         char sz_str[24] = "";

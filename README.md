@@ -14,8 +14,9 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder delay
   and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
-  and folders. The list has shuffle, repeat (off / all / one) and search, and it
-  is saved between runs, along with the playing position.
+  and folders, or open an M3U / M3U8 / PLS playlist. The list has shuffle, repeat
+  (off / all / one) and search, and it is saved between runs, along with the
+  playing position.
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
   changed.
@@ -49,6 +50,7 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player                          # the last track, paused where it stopped
 ./mp3_player song.flac                # that file, with its folder as the playlist
 ./mp3_player a.mp3 b.flac some/folder # a playlist of exactly these
+./mp3_player album.m3u8               # the tracks a playlist file lists
 ./mp3_player --convert in.flac out.mp3 [kbps]   # output format from the extension
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
 ```

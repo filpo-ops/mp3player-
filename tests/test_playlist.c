@@ -20,6 +20,11 @@ static const char *labels(void) {
     return out;
 }
 
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
 static int cmp(const void *a, const void *b) { return name_cmp(*(const char *const *)a, *(const char *const *)b); }
 
 int main(void) {
@@ -60,7 +65,54 @@ int main(void) {
     CHECK(g_pl.n == 0, "counting adds nothing");
     CHECK(pl_add_path(dir, 1, 0, 0) == 4, "adding a folder and its subfolder");
     CHECK(!strcmp(labels(), "01 Intro.mp3|2 Middle.wav|10 End.flac|1 More.aiff"), "folder order: %s", labels());
+
+    /* An M3U8 list: a byte order mark, Windows line ends and backslashes, a file URL,
+     * a Latin-1 name, a stream and a missing file passed over, and the labels and
+     * lengths of #EXTINF lines */
+    char lname[800], text[2048], latin[800];
+    snprintf(latin, sizeof(latin), "%s/Sigur R\xC3\xB3s.mp3", dir);
+    touch(latin);
+    snprintf(lname, sizeof(lname), "%s/list.m3u8", dir);
+    snprintf(text, sizeof(text), "\xEF\xBB\xBF#EXTM3U\r\n#EXTINF:123,Artist - Song\r\n10 End.flac\r\n"
+             "#EXTINF:-1 tvg-name=\"a,b\",Radio\r\nhttp://example.com/stream.mp3\r\n\r\nDisc 2\\1 More.aiff\r\n"
+             "file://%s/01%%20Intro.mp3\r\nmissing.mp3\r\nSigur R\xF3s.mp3\r\n", dir);
+    write_file(lname, text);
+    pl_clear();
+    CHECK(pl_add_path(lname, 1, 1, 0) == 4 && g_pl.n == 0, "counting a list");
+    CHECK(pl_add_path(lname, 1, 0, 0) == 4, "adding a list");
+    CHECK(!strcmp(labels(), "10 End.flac|1 More.aiff|01 Intro.mp3|Sigur R\xC3\xB3s.mp3"), "list order: %s", labels());
+    CHECK(g_pl.n == 4 && !strcmp(g_pl.it[0].label, "Artist - Song") && g_pl.it[0].secs == 123, "#EXTINF: '%s' %d",
+          g_pl.it[0].label, g_pl.it[0].secs);
+    CHECK(g_pl.n == 4 && !strcmp(g_pl.it[1].label, "1 More") && g_pl.it[1].secs == -1,
+          "a stream's label stays with it: '%s'", g_pl.it[1].label);
+    pl_clear();
+    CHECK(pl_add_path(dir, 1, 0, 0) == 5, "a folder leaves out the list in it");
+
+    /* PLS, with a path from the root; and a list naming itself and another list stops */
+    char pname[800], sname[800];
+    snprintf(pname, sizeof(pname), "%s/radio.pls", dir);
+    snprintf(text, sizeof(text), "[playlist]\nFile1=2 Middle.wav\nTitle1=Mid\nLength1=42\nFile2=%s/01 Intro.mp3\n"
+             "NumberOfEntries=2\nVersion=2\n", dir);
+    write_file(pname, text);
+    pl_clear();
+    CHECK(pl_add_path(pname, 1, 0, 0) == 2 && !strcmp(labels(), "2 Middle.wav|01 Intro.mp3"), "PLS: %s", labels());
+    CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].label, "Mid") && g_pl.it[0].secs == 42 && g_pl.it[1].secs == -1,
+          "PLS title and length: '%s' %d", g_pl.it[0].label, g_pl.it[0].secs);
+    snprintf(sname, sizeof(sname), "%s/self.m3u", dir);
+    write_file(sname, "self.m3u\nradio.pls\n");
+    pl_clear();
+    int got = pl_add_path(sname, 1, 0, 0);
+    CHECK(got > 0 && got <= 16 && g_pl.n == got, "a list naming itself: %d tracks", got);
+
+    /* Opening a list makes it the list, from its first track */
+    pl_set_folder(pname);
+    CHECK(g_pl.n == 2 && g_pl.cur == 0, "opening a list: %d items, at %d", g_pl.n, g_pl.cur);
+    unlink(lname);
+    unlink(pname);
+    unlink(sname);
+    unlink(latin);
     unlink(path);
+
     rmdir(sub);
     for (int i = 0; i < 5; i++) {
         snprintf(path, sizeof(path), "%s/%s", dir, FILES[i]);
