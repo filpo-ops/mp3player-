@@ -82,7 +82,7 @@ void *engine_main(void *arg) {
                 g_eng.cur_frame = 0;
             } else if (g_repeat == REPEAT_ONE) {
                 g_eng.cur_frame = 0;
-                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+                track_start(&g_eng.dec, &g_eng.trk);
             } else if (g_eng.next_ready) {
                 /* Straight on into the track read ahead. No fade in, and the equalizer
                  * keeps its state unless the sound's format changes: music that runs
@@ -94,7 +94,7 @@ void *engine_main(void *arg) {
                 g_eng.next_ready = 0;
                 g_eng.cur_frame = 0;
                 g_eng.hdr = t->first_hdr;
-                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+                track_start(&g_eng.dec, &g_eng.trk);
                 if (!same) {
                     g_eng.seek_fade = 256;
                     eq_reset();

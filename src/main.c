@@ -163,14 +163,15 @@ int main(int argc, char *argv[]) {
     /* Volume and modes always come back; the last track and list only when no file is given */
     char resume[1024];
     double resume_at;
-    state_load(resume, sizeof(resume), &resume_at);
+    int resume_item;
+    state_load(resume, sizeof(resume), &resume_at, &resume_item);
     int resumed = 0;
     struct stat arg_st;
     if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
         /* One file: it, with its folder as the list */
         pl_set_folder(argv[1]);
-        if (g_pl.cur < 0 || !load_track(g_pl.it[g_pl.cur].path, trk))
-            fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U and PLS lists, are supported)\n", argv[1]);
+        if (g_pl.cur < 0 || !pl_load(g_pl.cur, trk))
+            fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", argv[1]);
     } else if (argc >= 2) {
         /* Several, or a folder: a list of exactly these */
         for (int i = 1; i < argc; i++) {
@@ -179,15 +180,15 @@ int main(int argc, char *argv[]) {
             if (!pl_add_path(abs_path, 1, 0, 0)) fprintf(stderr, "Nothing to play in '%s'\n", argv[i]);
         }
         for (int i = 0; i < g_pl.n; i++) {
-            if (load_track(g_pl.it[i].path, trk)) { g_pl.cur = i; break; }
+            if (pl_load(i, trk)) { g_pl.cur = i; break; }
             g_pl.it[i].bad = 1;
         }
     } else if (resume[0]) {
         pl_load_saved();
-        int i = pl_find(resume);
+        int i = (resume_item >= 0 && resume_item < g_pl.n && !strcmp(g_pl.it[resume_item].path, resume)) ? resume_item : pl_find(resume);
         if (i >= 0) g_pl.cur = i;
         else pl_set_folder(resume);
-        resumed = g_pl.cur >= 0 && load_track(g_pl.it[g_pl.cur].path, trk);
+        resumed = g_pl.cur >= 0 && pl_load(g_pl.cur, trk);
     }
 
     GuiWindow gui;
@@ -433,13 +434,13 @@ int main(int argc, char *argv[]) {
                     /* Repeating a list of one */
                     g_eng.cur_frame = 0;
                     g_eng.ended = 0;
-                    memset(dec, 0, sizeof(*dec));
+                    track_start(dec, trk);
                 } else if (i < 0 || !engine_jump(i, 1)) {
                     /* Repeat off and the list is done: stop at the start of the last track */
                     g_eng.cur_frame = 0;
                     g_eng.ended = 0;
                     g_eng.paused = 1;
-                    memset(dec, 0, sizeof(*dec));
+                    track_start(dec, trk);
                 }
             }
         }
@@ -461,18 +462,16 @@ int main(int argc, char *argv[]) {
 
         /* Read the next track ahead of time, so the two join without a gap */
         int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
-        if (g_eng.next_ready && (upcoming < 0 || strcmp(g_eng.next.path, g_pl.it[upcoming].path))) {
+        if (g_eng.next_ready && (upcoming < 0 || !pl_item_is(upcoming, &g_eng.next))) {
             track_free(&g_eng.next);
             g_eng.next_ready = 0;
         }
         if (!g_eng.next_ready && upcoming >= 0 && upcoming != g_pl.cur && trk->sample_rate > 0 &&
             (trk->total_frames - g_eng.cur_frame) * 1152.0 / trk->sample_rate < 8.0) {
-            char path[1024];
-            snprintf(path, sizeof(path), "%s", g_pl.it[upcoming].path);
             static Track ahead;
             memset(&ahead, 0, sizeof(ahead));
             pthread_mutex_unlock(&g_lock);
-            int ok = load_track(path, &ahead);
+            int ok = pl_load(upcoming, &ahead);   /* the list changes only on this thread */
             pthread_mutex_lock(&g_lock);
             if (ok) {
                 g_eng.next = ahead;

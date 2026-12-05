@@ -508,8 +508,7 @@ static int ogg_open(Track *t) {
 }
 
 static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
-    long first = (long)idx * 1152;
-    long left = t->total_samples - first;
+    long left = t->total_samples - (long)idx * 1152, first = t->base + (long)idx * 1152;
     if (left <= 0) return 0;
     int n = (left > 1152) ? 1152 : (int)left;
     if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
@@ -686,6 +685,8 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
 }
 
 static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3FrameHeader *hdr) {
+    idx += (int)(trk->base / 1152);
+    if (idx < 0) return 0;
     if (!trk->first_hdr.lsf) {
         const uint8_t *frame = &trk->buf[trk->offsets[idx]];
         if (!parse_frame_header(frame, hdr)) return 0;
@@ -714,11 +715,43 @@ int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
     if (target >= trk->total_frames) target = trk->total_frames - 1;
     if (trk->format != FMT_MP3) return target;
     dec->res_len = 0;
-    for (int f = (target > 2) ? target - 2 : 0; f < target; f++) {
+    long before = target + trk->base / 1152;   /* blocks of the file before the target */
+    for (int f = target - (before < 2 ? (int)before : 2); f < target; f++) {
         Mp3FrameHeader hdr;
         decode_track_frame(dec, trk, f, &hdr);
     }
     return target;
+}
+
+/* Keep only count samples from sample first on (count 0: to the end), as for a CUE
+ * sheet's track inside an album's one file. Returns 0 when nothing is left. */
+int track_set_range(Track *t, long first, long count) {
+    if (first < 0) first = 0;
+    if (first >= t->total_samples) return 0;
+    if (count <= 0 || count > t->total_samples - first) count = t->total_samples - first;
+    if (t->format == FMT_MP3) {
+        long at = t->base + t->skip_start + first;   /* in the decoded stream */
+        t->base = at / 1152 * 1152;
+        t->skip_start = at - t->base;
+        t->total_frames = (int)((t->skip_start + count + 1151) / 1152);
+    } else {
+        t->base += first;
+        t->total_frames = (int)((count + 1151) / 1152);
+    }
+    t->total_samples = count;
+    return 1;
+}
+
+/* A decoder made ready for the start of t: emptied, and for an MP3 that starts
+ * inside its file, fed the frames before, which its first frame may draw on (the
+ * bit reservoir, the overlap of the transforms), so a CUE track carries on from
+ * the one before it without a seam */
+void track_start(Mp3Decoder *dec, const Track *t) {
+    memset(dec, 0, sizeof(*dec));
+    if (t->format != FMT_MP3 || t->base <= 0) return;
+    long before = t->base / 1152;
+    Mp3FrameHeader hdr;
+    for (int f = -(before < 10 ? (int)before : 10); f < 0; f++) decode_track_frame(dec, t, f, &hdr);
 }
 
 /* The part of block idx that belongs to the track: *from is its first sample in

@@ -3,9 +3,19 @@
 #define PLAYLIST_H
 
 #include "common.h"
+#include "track.h"
+
+/* A track of a CUE sheet: a stretch of an album's one file */
+typedef struct {
+    char *sheet;            /* the .cue file it came from */
+    int start, end;         /* CD frames (75 a second) into the file; end -1: to its end */
+    int number;
+    char title[100], performer[64], album[100];
+} PlCue;
 
 typedef struct {
     char *path;
+    PlCue *cue;        /* NULL but for a CUE sheet's track */
     char label[100];   /* the file name, then "ARTIST - TITLE" once the tags are read */
     int secs;          /* -1 until known */
     uint8_t probed;    /* the file has been looked into for tags and length */
@@ -34,6 +44,9 @@ int pl_is_list(const char *path);
 void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
+int pl_append_cue(const char *path, const PlCue *cue);
+int pl_load(int i, Track *t);
+int pl_item_is(int i, const Track *t);
 int pl_find(const char *path);
 int pl_walk(int step, int ended, int commit);
 void pl_set_cur(int i);

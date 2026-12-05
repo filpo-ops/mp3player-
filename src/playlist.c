@@ -21,8 +21,14 @@ static uint32_t pl_random(void) {
     return g_rng;
 }
 
+static void item_free(PlItem *it) {
+    free(it->path);
+    if (it->cue) free(it->cue->sheet);
+    free(it->cue);
+}
+
 void pl_clear(void) {
-    for (int i = 0; i < g_pl.n; i++) free(g_pl.it[i].path);
+    for (int i = 0; i < g_pl.n; i++) item_free(&g_pl.it[i]);
     g_pl.n = 0;
     g_pl.cur = -1;
     g_pl.gap = 0;
@@ -113,7 +119,7 @@ void pl_absolute(const char *path, char *out, size_t out_max) {
 }
 
 /* ============================================================================
- * PLAYLIST FILES: M3U (M3U8 is the same in UTF-8) and PLS
+ * PLAYLIST FILES: M3U (M3U8 is the same in UTF-8), PLS, and CUE sheets
  * ============================================================================ */
 
 static int list_kind(const char *path) {
@@ -121,6 +127,7 @@ static int list_kind(const char *path) {
     if (!dot || (slash && dot < slash)) return 0;
     if (!strcasecmp(dot, ".m3u") || !strcasecmp(dot, ".m3u8")) return 1;
     if (!strcasecmp(dot, ".pls")) return 2;
+    if (!strcasecmp(dot, ".cue")) return 3;
     return 0;
 }
 
@@ -151,6 +158,23 @@ static void path_tidy(char *p) {
     *w = '\0';
 }
 
+/* A name a list gives, absolute or from the list's folder dir, as a path; and if
+ * that is not there, as a list written on Windows means it: backslashes for
+ * slashes, names in Latin-1. 0 if it is too long. */
+static int resolve_path(const char *dir, const char *entry, char *path, size_t max) {
+    char alt[1024];
+    int n = (entry[0] == '/') ? snprintf(path, max, "%s", entry) : snprintf(path, max, "%s/%s", dir, entry);
+    if (n < 0 || (size_t)n >= max) return 0;
+    path_tidy(path);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        for (char *p = path + (entry[0] == '/' ? 0 : strlen(dir)); *p; p++) if (*p == '\\') *p = '/';
+        if (stat(path, &st) != 0 && latin1_utf8(path, alt, sizeof(alt)) && stat(alt, &st) == 0 && strlen(alt) < max)
+            memcpy(path, alt, strlen(alt) + 1);
+    }
+    return 1;
+}
+
 /* One entry of a list: a path, absolute or from the list's folder, or a file URL.
  * Other URLs (streams) are passed over. A label and length the list gives go to the
  * item, until its tags are read. Returns the tracks added. */
@@ -159,21 +183,13 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     size_t len = strlen(entry);
     while (len && (entry[len - 1] == ' ' || entry[len - 1] == '\t')) entry[--len] = '\0';
     if (!len) return 0;
-    char path[1024], alt[1024];
+    char path[1024];
     if (!strncasecmp(entry, "file:", 5)) {
         if (!url_to_path(entry, len, path, sizeof(path))) return 0;
     } else if (strstr(entry, "://")) {
         return 0;
-    } else {
-        int n = (entry[0] == '/') ? snprintf(path, sizeof(path), "%s", entry) : snprintf(path, sizeof(path), "%s/%s", dir, entry);
-        if (n < 0 || (size_t)n >= sizeof(path)) return 0;
-        path_tidy(path);
-        struct stat st;
-        if (stat(path, &st) != 0) {
-            /* Written on Windows: backslashes for slashes, and names in Latin-1 */
-            for (char *p = path + strlen(dir); *p; p++) if (*p == '\\') *p = '/';
-            if (stat(path, &st) != 0 && latin1_utf8(path, alt, sizeof(alt)) && stat(alt, &st) == 0) memcpy(path, alt, strlen(alt) + 1);
-        }
+    } else if (!resolve_path(dir, entry, path, sizeof(path))) {
+        return 0;
     }
     int before = g_pl.n, added = pl_add_path(path, 1, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
@@ -194,10 +210,10 @@ static char *next_line(char **at) {
     return line;
 }
 
-static int add_list(const char *path, int count_only, int level) {
-    if (level > 4) return 0;   /* lists inside lists, but not without end */
+/* A text file, whole, ending in a 0 byte; NULL if it cannot be read */
+static char *read_text(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) return NULL;
     size_t cap = 1 << 16, len = 0;
     char *text = (char *)malloc(cap + 1);
     for (size_t got; text && (got = fread(text + len, 1, cap - len, f)) > 0; ) {
@@ -210,12 +226,26 @@ static int add_list(const char *path, int count_only, int level) {
         }
     }
     fclose(f);
-    if (!text) return 0;
-    text[len] = '\0';
+    if (text) text[len] = '\0';
+    return text;
+}
 
-    char dir[1024];
+/* The folder a list is in, for the names it gives */
+static void list_dir(const char *path, char *dir, size_t max) {
     const char *slash = strrchr(path, '/');
-    snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+    snprintf(dir, max, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+    if (slash == path) snprintf(dir, max, "/");
+}
+
+static int add_cue(const char *path, int count_only, char ***refs, int *nrefs);
+
+static int add_list(const char *path, int count_only, int level) {
+    if (level > 4) return 0;   /* lists inside lists, but not without end */
+    if (list_kind(path) == 3) return add_cue(path, count_only, NULL, NULL);
+    char *text = read_text(path);
+    if (!text) return 0;
+    char dir[1024];
+    list_dir(path, dir, sizeof(dir));
     char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line, label[256] = "", pending[1024] = "";
     int added = 0, secs = -1, entry_no = -1;
     if (list_kind(path) == 1) {
@@ -258,6 +288,225 @@ static int add_list(const char *path, int count_only, int level) {
     return added;
 }
 
+/* ============================================================================
+ * CUE SHEETS: an album as one file, and where in it each track starts
+ * ============================================================================ */
+
+/* A list item for a CUE sheet's track: the file, with the stretch of it and names */
+int pl_append_cue(const char *path, const PlCue *src) {
+    PlCue *cue = (PlCue *)malloc(sizeof(PlCue));
+    if (!cue) return 0;
+    *cue = *src;
+    cue->sheet = strdup(src->sheet ? src->sheet : "");
+    if (!cue->sheet || !pl_append(path)) {
+        free(cue->sheet);
+        free(cue);
+        return 0;
+    }
+    PlItem *it = &g_pl.it[g_pl.n - 1];
+    it->cue = cue;
+    char label[200];
+    if (cue->performer[0]) snprintf(label, sizeof(label), "%s - %s", cue->performer, cue->title);
+    else                   snprintf(label, sizeof(label), "%s", cue->title);
+    text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+    it->secs = (cue->end >= 0) ? (cue->end - cue->start) / 75 : -1;
+    it->probed = (cue->end >= 0);   /* only the last track's length needs the file's */
+    return 1;
+}
+
+typedef struct { int number, start, pregap, audio; char title[100], performer[64]; } CueTrack;
+
+static int utf8_ok(const char *s) {
+    for (const uint8_t *p = (const uint8_t *)s; *p; ) {
+        int extra = (*p < 0x80) ? 0 : (*p >= 0xC2 && *p < 0xE0) ? 1 : (*p >= 0xE0 && *p < 0xF0) ? 2 : (*p >= 0xF0 && *p < 0xF5) ? 3 : -1;
+        if (extra < 0) return 0;
+        for (p++; extra > 0; extra--, p++) if ((*p & 0xC0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+/* A word of a CUE line, or a "quoted" string (tabs in it become spaces);
+ * returns where the line goes on */
+static char *cue_word(char *p, char *out, size_t max) {
+    size_t n = 0;
+    while (*p == ' ' || *p == '\t') p++;
+    int quoted = (*p == '"');
+    for (p += quoted; *p && (quoted ? *p != '"' : (*p != ' ' && *p != '\t')); p++)
+        if (n + 1 < max) out[n++] = (*p == '\t') ? ' ' : *p;
+    if (quoted && *p == '"') p++;
+    out[n] = '\0';
+    return p;
+}
+
+/* src into max bytes at dst, cut short at a whole character */
+static void cue_copy(char *dst, size_t max, const char *src) {
+    size_t n = strlen(src);
+    if (n >= max) {
+        n = max - 1;
+        while (n > 0 && ((uint8_t)src[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* mm:ss:ff, in frames of 1/75 s; -1 if it is not that */
+static int cue_time(const char *s) {
+    int m, sec, fr;
+    char end;
+    if (sscanf(s, "%d:%d:%d%c", &m, &sec, &fr, &end) != 3 || m < 0 || m > 100000 || sec < 0 || sec > 59 || fr < 0 || fr > 74) return -1;
+    return (m * 60 + sec) * 75 + fr;
+}
+
+/* The audio file a sheet's FILE line names. Sheets often name the WAV the album was
+ * ripped to, encoded since: then the same name of another kind that is there. */
+static int cue_file(const char *dir, const char *name, char *out, size_t max) {
+    static const char *const EXT[] = { ".flac", ".wav", ".mp3", ".ogg", ".oga", ".aiff", ".aif",
+                                       ".FLAC", ".WAV", ".MP3", ".OGG", ".OGA", ".AIFF", ".AIF" };
+    struct stat st;
+    if (!name[0] || !resolve_path(dir, name, out, max)) return 0;
+    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return format_from_path(out) >= 0;
+    char *slash = strrchr(out, '/'), *dot = strrchr(out, '.');
+    if (!dot || (slash && dot < slash)) dot = out + strlen(out);
+    for (size_t i = 0; i < sizeof(EXT) / sizeof(EXT[0]); i++) {
+        if ((size_t)(dot - out) + strlen(EXT[i]) >= max) return 0;
+        strcpy(dot, EXT[i]);
+        if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return 1;
+    }
+    return 0;
+}
+
+/* The tracks of one FILE: each runs to where the next one begins, the last to the
+ * end of the file. Returns the tracks added, or with count_only found. */
+static int cue_flush(const char *sheet, const char *file, const PlCue *album, CueTrack *tr, int n, int count_only) {
+    int added = 0;
+    for (int k = 0; file[0] && k < n; k++) {
+        int start = (tr[k].start >= 0) ? tr[k].start : tr[k].pregap, end = -1;
+        for (int j = k + 1; j < n && end < 0; j++) end = (tr[j].start >= 0) ? tr[j].start : tr[j].pregap;
+        if (!tr[k].audio || start < 0 || (end >= 0 && end <= start)) continue;
+        if (count_only) { added++; continue; }
+        PlCue cue = *album;
+        cue.sheet = (char *)sheet;
+        cue.start = start;
+        cue.end = end;
+        cue.number = tr[k].number;
+        if (tr[k].performer[0]) snprintf(cue.performer, sizeof(cue.performer), "%s", tr[k].performer);
+        if (tr[k].title[0]) snprintf(cue.title, sizeof(cue.title), "%s", tr[k].title);
+        else                snprintf(cue.title, sizeof(cue.title), "Track %02d", tr[k].number);
+        if (!pl_append_cue(file, &cue)) break;
+        added++;
+    }
+    return added;
+}
+
+/* A CUE sheet's tracks, added or counted; with refs, the files it splits into
+ * tracks are named there instead, and nothing is added */
+static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
+    char *text = read_text(path), *conv = NULL;
+    if (!text) return 0;
+    if (!utf8_ok(text)) {   /* not UTF-8: then Latin-1, as older rippers wrote */
+        size_t len = strlen(text);
+        conv = (char *)malloc(len * 2 + 1);
+        if (conv && latin1_utf8(text, conv, len * 2 + 1)) { free(text); text = conv; }
+        else free(conv);
+    }
+    char dir[1024], file[1024] = "", word[1024], num[16];
+    list_dir(path, dir, sizeof(dir));
+    PlCue album;
+    memset(&album, 0, sizeof(album));
+    CueTrack *tr = (CueTrack *)malloc(sizeof(CueTrack) * 100);
+    int n = 0, added = 0;
+    char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line;
+    while (tr && (line = next_line(&at))) {
+        char *p = cue_word(line, word, sizeof(word));
+        if (!strcasecmp(word, "FILE") || !strcasecmp(word, "TRACK") || !strcasecmp(word, "INDEX")) {
+            if (!strcasecmp(word, "FILE")) {
+                int got = cue_flush(path, file, &album, tr, n, count_only || refs);
+                if (got && refs) {
+                    char **grown = (char **)realloc(*refs, sizeof(char *) * (size_t)(*nrefs + 1));
+                    if (grown && (grown[*nrefs] = strdup(file))) (*nrefs)++;
+                    if (grown) *refs = grown;
+                }
+                if (!refs) added += got;
+                n = 0;
+                cue_word(p, word, sizeof(word));
+                if (!cue_file(dir, word, file, sizeof(file))) file[0] = '\0';
+            } else if (!strcasecmp(word, "TRACK") && n < 100) {
+                p = cue_word(p, num, sizeof(num));
+                cue_word(p, word, sizeof(word));
+                memset(&tr[n], 0, sizeof(CueTrack));
+                tr[n].number = atoi(num);
+                tr[n].start = tr[n].pregap = -1;
+                tr[n].audio = !strcasecmp(word, "AUDIO");
+                n++;
+            } else if (!strcasecmp(word, "INDEX") && n > 0) {
+                p = cue_word(p, num, sizeof(num));
+                cue_word(p, word, sizeof(word));
+                if (atoi(num) == 1) tr[n - 1].start = cue_time(word);
+                if (atoi(num) == 0) tr[n - 1].pregap = cue_time(word);
+            }
+        } else if (!strcasecmp(word, "TITLE") || !strcasecmp(word, "PERFORMER")) {
+            /* before the first track the album's, after it the track's */
+            int title = !strcasecmp(word, "TITLE");
+            cue_word(p, word, sizeof(word));
+            if (n > 0) cue_copy(title ? tr[n - 1].title : tr[n - 1].performer, title ? sizeof(tr->title) : sizeof(tr->performer), word);
+            else       cue_copy(title ? album.album : album.performer, title ? sizeof(album.album) : sizeof(album.performer), word);
+        }
+    }
+    int got = tr ? cue_flush(path, file, &album, tr, n, count_only || refs) : 0;
+    if (got && refs) {
+        char **grown = (char **)realloc(*refs, sizeof(char *) * (size_t)(*nrefs + 1));
+        if (grown && (grown[*nrefs] = strdup(file))) (*nrefs)++;
+        if (grown) *refs = grown;
+    }
+    if (!refs) added += got;
+    free(tr);
+    free(text);
+    return added;
+}
+
+/* Read list item i into t: its file, and for a CUE sheet's track only its stretch
+ * of it, under the sheet's names. t is replaced only on success. */
+int pl_load(int i, Track *t) {
+    if (i < 0 || i >= g_pl.n) return 0;
+    char path[1024];
+    PlCue cue;
+    int cued = g_pl.it[i].cue != NULL;
+    snprintf(path, sizeof(path), "%s", g_pl.it[i].path);
+    if (cued) cue = *g_pl.it[i].cue;
+    static Track loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    if (!load_track(path, &loaded)) return 0;
+    if (cued) {
+        double rate = loaded.sample_rate;
+        long first = lround(cue.start * rate / 75.0), last = (cue.end >= 0) ? lround(cue.end * rate / 75.0) : 0;
+        if (!track_set_range(&loaded, first, last ? last - first : 0)) {
+            track_free(&loaded);
+            return 0;
+        }
+        loaded.range[0] = cue.start;
+        loaded.range[1] = cue.end;
+        snprintf(loaded.song, sizeof(loaded.song), "%s", cue.title);
+        snprintf(loaded.artist, sizeof(loaded.artist), "%s", cue.performer);
+        snprintf(loaded.tags.title, sizeof(loaded.tags.title), "%s", cue.title);
+        if (cue.performer[0]) snprintf(loaded.tags.artist, sizeof(loaded.tags.artist), "%s", cue.performer);
+        if (cue.album[0]) snprintf(loaded.tags.album, sizeof(loaded.tags.album), "%s", cue.album);
+        loaded.tags.track_no = cue.number;
+        if (cue.performer[0]) snprintf(loaded.title, sizeof(loaded.title), "%s - %s", cue.performer, cue.title);
+        else                  snprintf(loaded.title, sizeof(loaded.title), "%s", cue.title);
+    }
+    track_free(t);
+    *t = loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    return 1;
+}
+
+/* Is t what list item i plays? (A CUE sheet's tracks share one file.) */
+int pl_item_is(int i, const Track *t) {
+    if (i < 0 || i >= g_pl.n || strcmp(t->path, g_pl.it[i].path)) return 0;
+    const PlCue *cue = g_pl.it[i].cue;
+    return cue ? (t->range[0] == cue->start && t->range[1] == cue->end) : (t->range[0] == 0 && t->range[1] == 0);
+}
+
 /* The deepest folder holding every item, or "" when that is only the root */
 void pl_common_dir(char *out, size_t max) {
     out[0] = '\0';
@@ -287,14 +536,17 @@ int pl_save_m3u(const char *path) {
     fprintf(f, "#EXTM3U\n");
     for (int i = 0; i < g_pl.n; i++) {
         const PlItem *it = &g_pl.it[i];
-        const char *p = it->path, *dot = "";
+        const char *p = it->cue ? it->cue->sheet : it->path, *dot = "";
         if (strchr(p, '\n') || strchr(p, '\r')) continue;
+        /* a CUE sheet's tracks: the sheet, once for each run of them */
+        if (it->cue && i > 0 && g_pl.it[i - 1].cue && !strcmp(g_pl.it[i - 1].cue->sheet, p)) { n++; continue; }
         if (slash && !strncmp(p, path, dlen) && p[dlen] == '/') {
             p += dlen + 1;
             /* a name a reader would take for a comment, a URL or padding keeps a ./ */
             if (p[0] == '#' || p[0] == ' ' || p[0] == '\t' || strstr(p, "://") || !strncasecmp(p, "file:", 5)) dot = "./";
         }
-        fprintf(f, "#EXTINF:%d,%.*s\n%s%s\n", it->secs, (int)strcspn(it->label, "\r\n"), it->label, dot, p);
+        if (!it->cue) fprintf(f, "#EXTINF:%d,%.*s\n", it->secs, (int)strcspn(it->label, "\r\n"), it->label);
+        fprintf(f, "%s%s\n", dot, p);
         n++;
     }
     if (fclose(f) != 0 || rename(tmp, path) != 0) {
@@ -305,9 +557,10 @@ int pl_save_m3u(const char *path) {
 }
 
 /* Add a file, or the audio files of a folder and (when deep) its subfolders in
- * name order; or what a playlist file lists. Lists inside folders are left out,
- * as they name tracks the folder already gives. With count_only nothing changes.
- * Returns the tracks found. */
+ * name order; or what a playlist file or CUE sheet lists. M3U and PLS lists inside
+ * folders are left out, as they name tracks the folder already gives; a CUE sheet
+ * there comes as its tracks in place of the file it splits. With count_only
+ * nothing changes. Returns the tracks found. */
 int pl_add_path(const char *path, int deep, int count_only, int level) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
@@ -337,16 +590,29 @@ int pl_add_path(const char *path, int deep, int count_only, int level) {
     }
     closedir(d);
     if (n) qsort(names, (size_t)n, sizeof(char *), name_qsort);
+    char **split = NULL;
+    int nsplit = 0;
     for (int i = 0; i < n; i++) {
         char child[1024];
         int len = snprintf(child, sizeof(child), "%s/%s", path, names[i]);
+        if (len > 0 && len < (int)sizeof(child) && list_kind(child) == 3) add_cue(child, 1, &split, &nsplit);
+    }
+    for (int i = 0; i < n; i++) {
+        char child[1024];
+        int len = snprintf(child, sizeof(child), "%s/%s", path, names[i]), kind = list_kind(names[i]), is_split = 0;
         if (len > 0 && len < (int)sizeof(child)) {
+            char tidy[1024];
+            memcpy(tidy, child, (size_t)len + 1);
+            path_tidy(tidy);
+            for (int k = 0; k < nsplit && !is_split; k++) is_split = !strcmp(split[k], tidy);
             struct stat cs;
-            if (stat(child, &cs) == 0 && ((S_ISREG(cs.st_mode) && !pl_is_list(child)) || (deep && S_ISDIR(cs.st_mode))))
+            if (stat(child, &cs) == 0 && ((S_ISREG(cs.st_mode) && (kind == 0 || kind == 3) && !is_split) || (deep && S_ISDIR(cs.st_mode))))
                 added += pl_add_path(child, deep, count_only, level + 1);
         }
         free(names[i]);
     }
+    for (int k = 0; k < nsplit; k++) free(split[k]);
+    free(split);
     free(names);
     return added;
 }
@@ -443,7 +709,7 @@ void pl_set_cur(int i) {
 
 void pl_remove(int i) {
     if (i < 0 || i >= g_pl.n) return;
-    free(g_pl.it[i].path);
+    item_free(&g_pl.it[i]);
     memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
     g_pl.n--;
     g_pl.order_n = 0;
@@ -545,9 +811,14 @@ void pl_probe(PlItem *it) {
             }
         }
     }
-    if (seconds >= 0) it->secs = (int)seconds;
-    if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
-    else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+    if (it->cue) {
+        /* the sheet names the track; the file gives only where the last one ends */
+        if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
+    } else {
+        if (seconds >= 0) it->secs = (int)seconds;
+        if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
+        else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+    }
     free(t.art_buf);   /* a cover out of a comment: not wanted here */
     munmap(map, size);
 }
@@ -557,12 +828,10 @@ void pl_probe(PlItem *it) {
  * held on entry and on return. */
 int engine_jump(int idx, int dir) {
     while (idx >= 0) {
-        char path[1024];
-        snprintf(path, sizeof(path), "%s", g_pl.it[idx].path);
         static Track tmp;
         memset(&tmp, 0, sizeof(tmp));
         pthread_mutex_unlock(&g_lock);
-        int ok = load_track(path, &tmp);
+        int ok = pl_load(idx, &tmp);
         pthread_mutex_lock(&g_lock);
         if (ok) {
             track_free(&g_eng.trk);
@@ -570,7 +839,7 @@ int engine_jump(int idx, int dir) {
             g_eng.cur_frame = 0;
             g_eng.ended = 0;
             g_eng.hdr = tmp.first_hdr;
-            memset(&g_eng.dec, 0, sizeof(g_eng.dec));
+            track_start(&g_eng.dec, &g_eng.trk);
             g_eng.seek_fade = 256;
             eq_reset();
             g_eng.serial++;

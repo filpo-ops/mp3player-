@@ -17,6 +17,9 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   and folders, or open an M3U / M3U8 / PLS playlist. The list has shuffle, repeat
   (off / all / one) and search, and it is saved between runs, along with the
   playing position. SAVE writes it out as an M3U8 file.
+- **CUE sheets:** an album ripped to one file plays as its tracks, with their
+  names, and runs from one into the next without a seam. A folder's sheet
+  stands in for the file it splits, so opening either gives the tracks.
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
   changed.

@@ -1,8 +1,8 @@
 /* The desktop's file dialog (kdialog or zenity) run as a child process, polled without blocking */
 #include "picker.h"
 
-#define AUDIO_PATTERNS "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.m3u *.m3u8 *.pls " \
-                       "*.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA *.M3U *.M3U8 *.PLS"
+#define AUDIO_PATTERNS "*.mp3 *.flac *.wav *.aif *.aiff *.ogg *.oga *.m3u *.m3u8 *.pls *.cue " \
+                       "*.MP3 *.FLAC *.WAV *.AIF *.AIFF *.OGG *.OGA *.M3U *.M3U8 *.PLS *.CUE"
 
 /* Run the dialog command cmd in a shell, its output into a pipe; start, if given,
  * is in $PICK_START for it, so no quoting is needed */

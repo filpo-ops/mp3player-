@@ -39,6 +39,10 @@ typedef struct {
     int32_t *cache;              /* that frame, interleaved, 24-bit */
     /* MP3: samples of the encoder's delay and padding to cut, from the LAME tag */
     long skip_start;
+    /* A CUE sheet's track: the file's sample where block 0 starts (for MP3 a whole
+     * block, the rest of the way in skip_start), and the range kept, in CD frames */
+    long base;
+    int range[2];
     /* Ogg Vorbis: the decoder; and a cover decoded out of a comment */
     struct VorbisDec *vorbis;
     uint8_t *art_buf;
@@ -60,6 +64,8 @@ int load_track(const char *path, Track *out);
  * them; the track takes buf over (and frees it on failure). path is for the title. */
 int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out);
 int seek_track(Mp3Decoder *dec, const Track *trk, int target);
+int track_set_range(Track *t, long first, long count);
+void track_start(Mp3Decoder *dec, const Track *t);
 int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]);
 int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from);
 

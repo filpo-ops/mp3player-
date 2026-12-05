@@ -7,6 +7,6 @@
 
 void state_save(const Track *trk, double position);
 void pl_load_saved(void);
-void state_load(char *file, size_t file_max, double *position);
+void state_load(char *file, size_t file_max, double *position, int *item);
 
 #endif
