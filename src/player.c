@@ -24,6 +24,7 @@
 #include "convert.h"
 #include "audio_out.h"
 #include "sound.h"
+#include "engine.h"
 
 /* The X window is a canvas larger than the player panel: the pixel art pokes out
  * past the panel edges into the margin, and the SHAPE extension cuts away every
@@ -37,164 +38,9 @@
 
 #include "pixel_art.h"
 
-/* Built-in Stage 4/5 IMDCT + Polyphase Synthesizer Demo when no MP3 file is loaded yet */
-static void run_demo_dsp_frame(Mp3Decoder *dec, Mp3FrameHeader *hdr, int frame_idx) {
-    hdr->valid = 1;
-    hdr->bitrate = 128000;
-    hdr->sample_rate = 44100;
-    hdr->channels = 2;
-    hdr->channel_mode = 1;
-    hdr->frame_size = 417;
-    dec->last_global_gain = 172;
-    dec->last_block_type = 0;
-    dec->last_main_data_begin = 128;
-
-    GranuleInfo g;
-    memset(&g, 0, sizeof(g));
-    float t = frame_idx * 0.02612f;
-
-    for (int gr = 0; gr < 2; gr++) {
-        float xr[2][576];
-        memset(xr, 0, sizeof(xr));
-        int active_sb = (frame_idx / 8) % 12 + 1;
-        xr[0][active_sb * 18 + 2] = 0.035f * sinf(t * 6.0f);
-        xr[1][active_sb * 18 + 2] = 0.035f * cosf(t * 6.0f);
-        xr[0][2 * 18 + 4] = 0.025f;
-        xr[1][2 * 18 + 4] = 0.025f;
-
-        for (int sb = 0; sb < 32; sb++) {
-            float wave = 0.45f * sinf(t * 4.0f + sb * 0.3f) + 0.45f;
-            dec->subband_energy[sb] = dec->subband_energy[sb] * 0.7f + (wave * (32 - sb) / 32.0f) * 0.3f;
-        }
-        for (int ch = 0; ch < 2; ch++) {
-            float sb_samples[18][32];
-            imdct_granule(dec, ch, &g, xr[ch], sb_samples);
-            polyphase_synthesis(dec, ch, 2, sb_samples, &dec->pcm_out[gr * 576 * 2]);
-        }
-    }
-}
-
-/* Volume and playback modes, saved between runs */
-enum { REPEAT_OFF, REPEAT_ALL, REPEAT_ONE };
-static const char *const REPEAT_KEY[3] = { "off", "all", "one" };
-static int g_repeat = REPEAT_OFF;
-static int g_shuffle;
 static int g_eq_open = 0;
 static int g_eq_sel_band = 0;
 static int g_eq_drag = -1;
-/* ============================================================================
- * PLAYBACK ENGINE: DECODING AND THE SOUND OUTPUT ON THEIR OWN THREAD
- * ============================================================================
- * One lock guards all of this. The window thread holds it while it works and lets
- * go only to sleep, to read a file or to talk to the X server; the engine lets go
- * only to write to the sound device. So neither a slow X server nor a slow disk can
- * interrupt the music. */
-
-static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
-
-static struct {
-    Track trk;           /* playing */
-    Track next;          /* read ahead of time, so the join between tracks has no gap */
-    Mp3Decoder dec;
-    RawAudioOut ao;
-    Mp3FrameHeader hdr;  /* the block just played */
-    int cur_frame, paused, stop, demo_frames;
-    int next_ready;      /* next holds the track to go on to */
-    int ended;           /* the track is over with nothing to go on to: the window thread decides */
-    unsigned serial;     /* counts every change of trk */
-    unsigned swaps;      /* changes the engine made by itself, not yet noticed by the window thread */
-    int wake_fd[2];      /* a byte here wakes the window thread */
-    int seek_fade;       /* ramp up over this many samples after seek/unpause */
-} g_eng = { .wake_fd = { -1, -1 } };
-
-static void engine_wake_ui(void) {
-    char c = 1;
-    if (g_eng.wake_fd[1] >= 0 && write(g_eng.wake_fd[1], &c, 1) < 0) { /* the pipe is already full of wake-ups */ }
-}
-
-static void *engine_main(void *arg) {
-    (void)arg;
-    static int16_t vol_pcm[1152 * 2];
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
-    double deadline = now_seconds();
-    unsigned sink_serial = g_eng.serial;
-
-    pthread_mutex_lock(&g_lock);
-    while (!g_eng.stop) {
-        Track *t = &g_eng.trk;
-        if (g_eng.paused || g_eng.ended) {
-            pthread_cond_wait(&g_cond, &g_lock);
-            deadline = now_seconds();
-            continue;
-        }
-        int total = (t->total_frames > 0) ? t->total_frames : g_eng.demo_frames;
-        if (g_eng.cur_frame >= total) {
-            if (t->total_frames <= 0) {
-                g_eng.cur_frame = 0;
-            } else if (g_repeat == REPEAT_ONE) {
-                g_eng.cur_frame = 0;
-                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
-            } else if (g_eng.next_ready) {
-                track_free(t);
-                *t = g_eng.next;
-                memset(&g_eng.next, 0, sizeof(g_eng.next));
-                g_eng.next_ready = 0;
-                g_eng.cur_frame = 0;
-                g_eng.hdr = t->first_hdr;
-                memset(&g_eng.dec, 0, sizeof(g_eng.dec));
-                g_eng.seek_fade = 256;
-                eq_reset();
-                g_eng.serial++;
-                g_eng.swaps++;
-                engine_wake_ui();
-            } else {
-                g_eng.ended = 1;
-                engine_wake_ui();
-                continue;
-            }
-        }
-
-        /* The sound device must suit the track; a failed one gets a new try on each new track */
-        int rate = t->sample_rate, ch = t->channels;
-        if (g_eng.ao.sample_rate != rate || g_eng.ao.channels != ch || (g_eng.ao.broken && sink_serial != g_eng.serial)) {
-            sink_serial = g_eng.serial;
-            pthread_mutex_unlock(&g_lock);
-            audio_close(&g_eng.ao); /* lets what is already buffered play out */
-            audio_init(&g_eng.ao, rate, ch);
-            pthread_mutex_lock(&g_lock);
-            continue;
-        }
-
-        Mp3FrameHeader hdr = t->first_hdr;
-        int from = 0, n = 1152;
-        if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
-        else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
-        if (hdr.valid) g_eng.hdr = hdr;
-        g_eng.cur_frame++;
-        if (n <= 0) continue;
-        /* Copy out of dec.pcm_out so dec stays clean at full scale for the oscilloscope */
-        for (int i = 0; i < n * ch; i++) vol_pcm[i] = g_eng.dec.pcm_out[from * ch + i];
-        eq_process(vol_pcm, n, ch, rate > 0 ? rate : 44100);
-        float rg_scale = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
-        if (rg_scale > 2.0f) rg_scale = 2.0f;
-        volume_apply_block(vol_pcm, n, ch, rg_scale, &g_eng.seek_fade);
-
-        pthread_mutex_unlock(&g_lock);
-        if (!audio_write(&g_eng.ao, vol_pcm, n, ch)) {
-            /* No audio sink to block on: keep real time with the clock instead */
-            deadline += (double)n / rate;
-            double wait = deadline - now_seconds();
-            if (wait > 0) usleep((useconds_t)(wait * 1e6));
-            else deadline = now_seconds();
-        }
-        pthread_mutex_lock(&g_lock);
-    }
-    pthread_mutex_unlock(&g_lock);
-    return NULL;
-}
 
 /* ============================================================================
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
