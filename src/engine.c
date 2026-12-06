@@ -91,11 +91,13 @@ void *engine_main(void *arg) {
     pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
     double deadline = now_seconds();
     unsigned sink_serial = g_eng.serial;
+    int sink_retry = 0;
 
     pthread_mutex_lock(&g_lock);
     while (!g_eng.stop) {
         Track *t = &g_eng.trk;
         if (g_eng.paused || g_eng.ended) {
+            if (g_eng.ao.broken) sink_retry = 1;
             pthread_cond_wait(&g_cond, &g_lock);
             deadline = now_seconds();
             continue;
@@ -153,10 +155,12 @@ void *engine_main(void *arg) {
             g_eng.seek_fade = 256;
         }
 
-        /* The sound device must suit the track; a failed one gets a new try on each new track */
+        /* The sound device must suit the track; a failed one gets a new try on each new track or resume */
         int rate = t->sample_rate, ch = t->channels;
-        if (g_eng.ao.sample_rate != rate || g_eng.ao.channels != ch || (g_eng.ao.broken && sink_serial != g_eng.serial)) {
+        if (g_eng.ao.sample_rate != rate || g_eng.ao.channels != ch ||
+            (g_eng.ao.broken && (sink_serial != g_eng.serial || sink_retry))) {
             sink_serial = g_eng.serial;
+            sink_retry = 0;
             pthread_mutex_unlock(&g_lock);
             audio_close(&g_eng.ao); /* lets what is already buffered play out */
             audio_init(&g_eng.ao, rate, ch);

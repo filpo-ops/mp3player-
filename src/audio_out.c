@@ -39,12 +39,13 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
         }
     }
 #endif
-    char cmd[320];
+    char cmd[448];
     snprintf(cmd, sizeof(cmd),
              "pw-cat -p --raw --format=s32 --channels=%d --rate=%d - 2>/dev/null || "
              "pacat --format=s32le --channels=%d --rate=%d 2>/dev/null || "
-             "aplay -q -f S32_LE -c %d -r %d - 2>/dev/null",
-             channels, sample_rate, channels, sample_rate, channels, sample_rate);
+             "aplay -q -f S32_LE -c %d -r %d - 2>/dev/null || "
+             "aplay -q -D plug:default -f S32_LE -c %d -r %d - 2>/dev/null",
+             channels, sample_rate, channels, sample_rate, channels, sample_rate, channels, sample_rate);
     ao->pipe_fp = popen(cmd, "we"); /* not inherited by file dialogs */
     if (ao->pipe_fp) {
         /* A small pipe keeps the GUI and the speakers within ~100 ms of each other */
