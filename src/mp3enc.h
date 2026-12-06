@@ -6,6 +6,7 @@
 #include "bitwriter.h"
 #include "filterbank.h"
 #include "mp3dec.h"
+#include "tags.h"
 
 /* ---- MP3: the decoder's stages run backwards ----
  * PCM goes through the analysis filterbank and MDCT. A psychoacoustic model
@@ -61,5 +62,6 @@ typedef struct {
 int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps);
 void mp3enc_push(Mp3Enc *e, const float *pcm, int n);
 void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song);
+void mp3enc_finish_meta(Mp3Enc *e, FILE *f, const WriterMeta *meta);
 
 #endif

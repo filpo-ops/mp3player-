@@ -753,26 +753,114 @@ void mp3enc_push(Mp3Enc *e, const float *pcm, int n) {
     }
 }
 
-/* ID3v2.3 tag with title and artist */
-static void write_id3(FILE *f, const char *artist, const char *song) {
-    uint8_t tag[320];
-    size_t n = 10;
-    const char *ids[2] = { "TIT2", "TPE1" }, *texts[2] = { song, artist };
-    for (int k = 0; k < 2; k++) {
-        size_t len = strlen(texts[k]);
-        if (!len) continue;
-        memcpy(tag + n, ids[k], 4);
-        put_be32(tag + n + 4, (uint32_t)len + 1);
-        tag[n + 8] = tag[n + 9] = 0;
-        tag[n + 10] = 0; /* ISO-8859-1 */
-        memcpy(tag + n + 11, texts[k], len);
-        n += 11 + len;
+/* Append one ID3v2.4 frame (syncsafe size, no flags) to a growable buffer */
+static int id3_grow(uint8_t **buf, size_t *cap, size_t need) {
+    if (need <= *cap) return 1;
+    size_t nc = *cap ? *cap : 512;
+    while (nc < need) nc *= 2;
+    uint8_t *g = (uint8_t *)realloc(*buf, nc);
+    if (!g) return 0;
+    *buf = g;
+    *cap = nc;
+    return 1;
+}
+
+static void id3_put_syncsafe(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 21) & 0x7F);
+    p[1] = (uint8_t)((v >> 14) & 0x7F);
+    p[2] = (uint8_t)((v >> 7) & 0x7F);
+    p[3] = (uint8_t)(v & 0x7F);
+}
+
+static void id3_add_frame(uint8_t **buf, size_t *len, size_t *cap, const char id[4], const void *body, size_t blen) {
+    if (!blen || blen > 0x0FFFFFFFu || !id3_grow(buf, cap, *len + 10 + blen)) return;
+    uint8_t *p = *buf + *len;
+    memcpy(p, id, 4);
+    id3_put_syncsafe(p + 4, (uint32_t)blen);
+    p[8] = p[9] = 0;
+    memcpy(p + 10, body, blen);
+    *len += 10 + blen;
+}
+
+static void id3_add_text(uint8_t **buf, size_t *len, size_t *cap, const char id[4], const char *s) {
+    if (!s || !s[0]) return;
+    size_t slen = strlen(s);
+    if (!id3_grow(buf, cap, *len + 11 + slen)) return;
+    uint8_t *p = *buf + *len;
+    memcpy(p, id, 4);
+    id3_put_syncsafe(p + 4, (uint32_t)(slen + 1));
+    p[8] = p[9] = 0;
+    p[10] = 3; /* UTF-8 */
+    memcpy(p + 11, s, slen);
+    *len += 11 + slen;
+}
+
+static void id3_add_txxx(uint8_t **buf, size_t *len, size_t *cap, const char *desc, const char *val) {
+    size_t dl = strlen(desc), vl = strlen(val), blen = 1 + dl + 1 + vl;
+    if (!id3_grow(buf, cap, *len + 10 + blen)) return;
+    uint8_t *p = *buf + *len;
+    memcpy(p, "TXXX", 4);
+    id3_put_syncsafe(p + 4, (uint32_t)blen);
+    p[8] = p[9] = 0;
+    p[10] = 3; /* UTF-8 */
+    memcpy(p + 11, desc, dl + 1);
+    memcpy(p + 11 + dl + 1, val, vl);
+    *len += 10 + blen;
+}
+
+/* ID3v2.4 tag in UTF-8: title, artist, album, track number, ReplayGain, lyrics, cover art */
+static void write_id3_meta(FILE *f, const WriterMeta *m) {
+    if (!m) return;
+    uint8_t *tag = NULL;
+    size_t n = 10, cap = 0;
+    if (!id3_grow(&tag, &cap, 10)) return;
+    memset(tag, 0, 10);
+
+    id3_add_text(&tag, &n, &cap, "TIT2", m->title);
+    id3_add_text(&tag, &n, &cap, "TPE1", m->artist);
+    id3_add_text(&tag, &n, &cap, "TALB", m->album);
+    if (m->track_no > 0) {
+        char num[16];
+        snprintf(num, sizeof(num), "%d", m->track_no);
+        id3_add_text(&tag, &n, &cap, "TRCK", num);
     }
-    if (n == 10) return;
-    size_t body = n - 10;
-    memcpy(tag, "ID3\x03\x00\x00", 6);
-    for (int k = 0; k < 4; k++) tag[6 + k] = (uint8_t)((body >> (7 * (3 - k))) & 0x7F);
-    fwrite(tag, 1, n, f);
+    char num[32];
+    if (m->has_replay_gain) { snprintf(num, sizeof(num), "%+.2f dB", m->replay_gain); id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_TRACK_GAIN", num); }
+    if (m->has_replay_peak) { snprintf(num, sizeof(num), "%.6f", m->replay_peak);     id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_TRACK_PEAK", num); }
+    if (m->has_album_gain)  { snprintf(num, sizeof(num), "%+.2f dB", m->album_gain);  id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_ALBUM_GAIN", num); }
+    if (m->has_album_peak)  { snprintf(num, sizeof(num), "%.6f", m->album_peak);      id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_ALBUM_PEAK", num); }
+    if (m->lyrics && m->lyrics[0]) {
+        size_t ll = strlen(m->lyrics), blen = 5 + ll;
+        uint8_t *body = (uint8_t *)malloc(blen);
+        if (body) {
+            body[0] = 3; /* UTF-8 */
+            memcpy(body + 1, "eng", 3);
+            body[4] = 0; /* empty description */
+            memcpy(body + 5, m->lyrics, ll);
+            id3_add_frame(&tag, &n, &cap, "USLT", body, blen);
+            free(body);
+        }
+    }
+    if (m->art && m->art_len > 2 && m->art_len < (32u << 20)) {
+        const char *mime = (m->art[0] == 0xFF && m->art[1] == 0xD8) ? "image/jpeg" : "image/png";
+        size_t ml = strlen(mime) + 1, blen = 1 + ml + 2 + m->art_len;
+        uint8_t *body = (uint8_t *)malloc(blen);
+        if (body) {
+            body[0] = 3; /* UTF-8 */
+            memcpy(body + 1, mime, ml);
+            body[1 + ml] = 3;     /* front cover */
+            body[1 + ml + 1] = 0; /* empty description */
+            memcpy(body + 1 + ml + 2, m->art, m->art_len);
+            id3_add_frame(&tag, &n, &cap, "APIC", body, blen);
+            free(body);
+        }
+    }
+    if (n > 10 && n - 10 <= 0x0FFFFFFFu) {
+        memcpy(tag, "ID3\x04\x00\x00", 6);
+        id3_put_syncsafe(tag + 6, (uint32_t)(n - 10));
+        fwrite(tag, 1, n, f);
+    }
+    free(tag);
 }
 
 /* Samples between an input sample going in and coming out of a decoder, less the
@@ -838,7 +926,7 @@ static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
 }
 
 /* Drain the encoder (padding with silence past the filterbank delay) and write the file */
-void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
+void mp3enc_finish_meta(Mp3Enc *e, FILE *f, const WriterMeta *meta) {
     float silence[1152 * 2];
     memset(silence, 0, sizeof(silence));
     long samples = e->samples;
@@ -846,7 +934,7 @@ void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
     mp3enc_push(e, silence, 1152 - e->in_len % 1152);
     mp3enc_push(e, silence, 1152);
     mp3enc_push(e, silence, 576);
-    write_id3(f, artist, song);
+    write_id3_meta(f, meta);
     write_info_frame(e, f, samples);
     long pos = 0;
     for (int i = 0; i < e->n_frames; i++) {
@@ -859,5 +947,13 @@ void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
     free(e->frames);
     free(e->md);
     free(e->bw.buf);
+}
+
+void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
+    WriterMeta m;
+    memset(&m, 0, sizeof(m));
+    m.artist = artist;
+    m.title = song;
+    mp3enc_finish_meta(e, f, &m);
 }
 

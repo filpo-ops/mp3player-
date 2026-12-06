@@ -21,6 +21,19 @@ typedef struct {
     size_t uslt_len, sylt_len;
 } ExtraTags;
 
+/* Metadata passed into audio encoders (UTF-8; empty/NULL fields are omitted) */
+typedef struct {
+    const char *title, *artist, *album;
+    int track_no;
+    int has_replay_gain, has_replay_peak;
+    float replay_gain, replay_peak;
+    int has_album_gain, has_album_peak;
+    float album_gain, album_peak;
+    const char *lyrics;
+    const uint8_t *art;
+    size_t art_len;
+} WriterMeta;
+
 uint32_t id3_size(const uint8_t *p, int syncsafe);
 void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max);
 void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max);

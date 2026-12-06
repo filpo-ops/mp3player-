@@ -37,8 +37,20 @@ int wav_open(Track *t) {
             for (size_t p = body + 4; p + 8 <= body + len; ) {
                 size_t sl = le32(b + p + 4);
                 if (sl > body + len - p - 8) break;
-                if (!memcmp(b + p, "INAM", 4)) text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
-                if (!memcmp(b + p, "IART", 4)) text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                if (!memcmp(b + p, "INAM", 4)) {
+                    text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
+                    utf8_copy(b + p + 8, sl, t->tags.title, sizeof(t->tags.title));
+                }
+                if (!memcmp(b + p, "IART", 4)) {
+                    text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                    utf8_copy(b + p + 8, sl, t->tags.artist, sizeof(t->tags.artist));
+                }
+                if (!memcmp(b + p, "IPRD", 4)) utf8_copy(b + p + 8, sl, t->tags.album, sizeof(t->tags.album));
+                if (!memcmp(b + p, "ITRK", 4)) {
+                    char num[16];
+                    text_utf8(b + p + 8, sl, num, sizeof(num));
+                    t->tags.track_no = atoi(num);
+                }
                 p += 8 + sl + (sl & 1);
             }
         }
@@ -88,8 +100,10 @@ int aiff_open(Track *t) {
             data_len = len - (t->data_off - body);
         } else if (!memcmp(c, "NAME", 4)) {
             text_utf8(c + 8, len, t->song, sizeof(t->song));
+            utf8_copy(c + 8, len, t->tags.title, sizeof(t->tags.title));
         } else if (!memcmp(c, "AUTH", 4)) {
             text_utf8(c + 8, len, t->artist, sizeof(t->artist));
+            utf8_copy(c + 8, len, t->tags.artist, sizeof(t->tags.artist));
         }
         pos = body + len + (len & 1);
     }
