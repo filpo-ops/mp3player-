@@ -204,6 +204,7 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     PROP_B("CanRaise", 1)
     PROP_B("HasTrackList", 0)
     PROP_S("Identity", "MP3 Player")
+    PROP_S("DesktopEntry", "mp3_player")
     if (!strcmp(name, "SupportedUriSchemes") || !strcmp(name, "SupportedMimeTypes")) {
         static const char *const MIME[] = { "audio/mpeg", "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/aiff", "audio/x-aiff",
                                              "audio/ogg", "audio/x-vorbis+ogg", "audio/x-mpegurl", "audio/x-scpls", "application/x-cue" };
@@ -237,7 +238,7 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     return 0;
 }
 
-static const char *const MPRIS_ROOT_PROPS[] = { "CanQuit", "CanRaise", "HasTrackList", "Identity", "SupportedUriSchemes", "SupportedMimeTypes", NULL };
+static const char *const MPRIS_ROOT_PROPS[] = { "CanQuit", "CanRaise", "HasTrackList", "Identity", "DesktopEntry", "SupportedUriSchemes", "SupportedMimeTypes", NULL };
 static const char *const MPRIS_PLAYER_PROPS[] = {
     "PlaybackStatus", "LoopStatus", "Rate", "MinimumRate", "MaximumRate", "Shuffle", "Volume", "CanGoNext", "CanGoPrevious",
     "CanPlay", "CanPause", "CanSeek", "CanControl", "Position", "Metadata", NULL
@@ -259,6 +260,7 @@ static const char MPRIS_XML[] =
     "<interface name=\"" MPRIS_ROOT "\"><method name=\"Raise\"/><method name=\"Quit\"/>"
     "<property name=\"CanQuit\" type=\"b\" access=\"read\"/><property name=\"CanRaise\" type=\"b\" access=\"read\"/>"
     "<property name=\"HasTrackList\" type=\"b\" access=\"read\"/><property name=\"Identity\" type=\"s\" access=\"read\"/>"
+    "<property name=\"DesktopEntry\" type=\"s\" access=\"read\"/>"
     "<property name=\"SupportedUriSchemes\" type=\"as\" access=\"read\"/><property name=\"SupportedMimeTypes\" type=\"as\" access=\"read\"/></interface>"
     "<interface name=\"" MPRIS_PLAYER "\"><method name=\"Next\"/><method name=\"Previous\"/><method name=\"Pause\"/>"
     "<method name=\"PlayPause\"/><method name=\"Stop\"/><method name=\"Play\"/>"

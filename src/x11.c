@@ -459,6 +459,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     for (int k = 0; k < 2; k++) {
         uint32_t w = k ? win->bar_wid : win->wid;
         x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
+        x11_set_property(win, w, 67 /* WM_CLASS */, 31 /* STRING */, 8, "mp3_player\0MP3 Player", 22);
         x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s, 0, 0, 0);
         if (atom_protocols && win->atom_delete)
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
