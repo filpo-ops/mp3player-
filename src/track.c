@@ -186,12 +186,12 @@ static uint32_t fl_unary(FlacBits *b) {
 
 typedef struct { int block, rate, assign, channels, bits, hdr_len, variable; uint64_t number; } FlacFrame;
 
-/* Parse and CRC-check a frame header at p */
-static int flac_header(const uint8_t *p, const Track *t, FlacFrame *f) {
+/* Parse and CRC-check a frame header at p (within rem bytes) */
+static int flac_header(const uint8_t *p, size_t rem, const Track *t, FlacFrame *f) {
     static const int BLOCK[16] = { 0, 192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768 };
     static const int RATE[12] = { 0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000 };
     static const int SIZE[8] = { 0, 8, 12, 0, 16, 20, 24, 32 };
-    if (p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
+    if (rem < 6 || p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
     int bs = p[2] >> 4, sr = p[2] & 15, ch = p[3] >> 4, ss = (p[3] >> 1) & 7;
     if (bs == 0 || sr == 15 || ch > 10 || ss == 3 || (p[3] & 1)) return 0;
     /* Frame or sample number, UTF-8 style: the lead byte's 1 bits count the bytes */
@@ -202,11 +202,14 @@ static int flac_header(const uint8_t *p, const Track *t, FlacFrame *f) {
         if (extra == 0 || extra == 7) return 0;
         v &= 0x3Fu >> extra;
     }
+    if ((size_t)(5 + extra) >= rem) return 0;
     for (int k = 0; k < extra; k++) {
         if ((p[5 + k] & 0xC0) != 0x80) return 0;
         v = (v << 6) | (p[5 + k] & 0x3F);
     }
     int i = 5 + extra;
+    size_t tail = (size_t)(bs == 6 ? 1 : bs == 7 ? 2 : 0) + (size_t)(sr == 12 ? 1 : sr > 12 ? 2 : 0) + 1;
+    if ((size_t)i + tail > rem) return 0;
     f->variable = p[1] & 1;
     f->number = v;
     if (bs == 6)      f->block = p[i++] + 1;
@@ -308,7 +311,7 @@ static int flac_decode(Track *t, int fi) {
     if (t->cached_frame == fi) return 1;
     FlacFrame f;
     size_t off = t->seek[fi].offset;
-    if (!flac_header(t->buf + off, t, &f) || f.channels != t->file_channels || f.bits > 24) return 0;
+    if (!flac_header(t->buf + off, t->size - off, t, &f) || f.channels != t->file_channels || f.bits > 24) return 0;
     int n = f.block;
     FlacBits b = { t->buf, t->size, (off + (size_t)f.hdr_len) * 8 };
     for (int c = 0; c < f.channels; c++) {
@@ -473,7 +476,7 @@ static int flac_open(Track *t) {
         if (!p) break;
         pos = (size_t)(p - b);
         FlacFrame f;
-        if (!flac_header(p, t, &f) || f.channels != t->file_channels) { pos++; continue; }
+        if (!flac_header(p, t->size - pos, t, &f) || f.channels != t->file_channels) { pos++; continue; }
         uint64_t first = f.variable ? f.number : f.number * (uint64_t)max_block;
         if (first != expect && pos - last_hit < (1u << 20)) { pos++; continue; }
         if ((size_t)t->flac_frames == cap) {
@@ -561,7 +564,9 @@ static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *d
     if (hdr->frame_size < 4 + hdr->side_info_size + 8) return 0;
     /* Encoders disagree on whether the tag sits after the CRC word, so try both */
     for (int crc = 0; crc <= hdr->crc_protected * 2; crc += 2) {
-        const uint8_t *p = frame + 4 + crc + hdr->side_info_size;
+        size_t tag_off = 4 + (size_t)crc + (size_t)hdr->side_info_size;
+        if (tag_off + 8 > (size_t)hdr->frame_size) continue;
+        const uint8_t *p = frame + tag_off;
         if (!memcmp(p, "Xing", 4) || !memcmp(p, "Info", 4)) {
             uint32_t flags = be32(p + 4);
             size_t off = 8 + ((flags & 1) ? 4 : 0) + ((flags & 2) ? 4 : 0) + ((flags & 4) ? 100 : 0) + ((flags & 8) ? 4 : 0);
@@ -574,7 +579,7 @@ static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *d
             return 1;
         }
     }
-    return !memcmp(frame + 36, "VBRI", 4);
+    return hdr->frame_size >= 40 && !memcmp(frame + 36, "VBRI", 4);
 }
 
 /* Index all MPEG-1 Layer III frames */
