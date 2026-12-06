@@ -14,7 +14,7 @@
 static int g_full_repaint = 1;   /* the next frame sends every pixel */
 int g_input_seen;         /* the user did something: draw the next frame soon */
 
-static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
+static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
     const char *auth_path = getenv("XAUTHORITY");
     char path_buf[512];
     if (!auth_path) {
@@ -26,31 +26,66 @@ static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int
     FILE *f = fopen(auth_path, "rb");
     if (!f) return 0;
 
+    char host[256] = "", want_num[16];
+    if (gethostname(host, sizeof(host) - 1) != 0) host[0] = '\0';
+    size_t host_len = strlen(host);
+    size_t want_len = (size_t)snprintf(want_num, sizeof(want_num), "%d", dpy_num);
+    int best_score = 0;
+
     while (!feof(f)) {
         uint8_t hdr[4];
         if (fread(hdr, 1, 4, f) != 4) break;
+        uint16_t family = ((uint16_t)hdr[0] << 8) | hdr[1];
         uint16_t addr_len = ((uint16_t)hdr[2] << 8) | hdr[3];
-        fseek(f, addr_len, SEEK_CUR);
+        char abuf[256];
+        int addr_match = (family == 65535); /* FamilyWild */
+        if (addr_len < sizeof(abuf)) {
+            if (fread(abuf, 1, addr_len, f) != addr_len) break;
+            if (family == 256 && host_len && addr_len == host_len && !memcmp(abuf, host, host_len)) addr_match = 1;
+        } else {
+            fseek(f, addr_len, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t num_len = ((uint16_t)hdr[0] << 8) | hdr[1];
-        fseek(f, num_len, SEEK_CUR);
+        char numbuf[32];
+        int num_match = (num_len == 0); /* wildcard display */
+        if (num_len < sizeof(numbuf)) {
+            if (fread(numbuf, 1, num_len, f) != num_len) break;
+            if (num_len == want_len && !memcmp(numbuf, want_num, want_len)) num_match = 2;
+        } else {
+            fseek(f, num_len, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t nlen = ((uint16_t)hdr[0] << 8) | hdr[1];
         char nbuf[64];
-        if (nlen >= sizeof(nbuf) || fread(nbuf, 1, nlen, f) != nlen) break;
+        int name_ok = 0;
+        if (nlen < sizeof(nbuf)) {
+            if (fread(nbuf, 1, nlen, f) != nlen) break;
+            name_ok = (nlen == 18 && memcmp(nbuf, "MIT-MAGIC-COOKIE-1", 18) == 0);
+        } else {
+            fseek(f, nlen, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t dlen = ((uint16_t)hdr[0] << 8) | hdr[1];
         uint8_t dbuf[64];
-        if (dlen >= sizeof(dbuf) || fread(dbuf, 1, dlen, f) != dlen) break;
-        if (nlen == 18 && memcmp(nbuf, "MIT-MAGIC-COOKIE-1", 18) == 0) {
-            memcpy(name_out, nbuf, nlen); *name_len = nlen;
-            memcpy(data_out, dbuf, dlen); *data_len = dlen;
-            fclose(f);
-            return 1;
+        if (dlen < sizeof(dbuf)) {
+            if (fread(dbuf, 1, dlen, f) != dlen) break;
+            if (name_ok) {
+                int score = (addr_match && num_match == 2) ? 4 : (num_match == 2) ? 3 :
+                            (addr_match && num_match == 1) ? 2 : 1;
+                if (score > best_score) {
+                    memcpy(name_out, nbuf, nlen); *name_len = nlen;
+                    memcpy(data_out, dbuf, dlen); *data_len = dlen;
+                    best_score = score;
+                    if (best_score == 4) break;
+                }
+            }
+        } else {
+            fseek(f, dlen, SEEK_CUR);
         }
     }
     fclose(f);
-    return 0;
+    return best_score > 0;
 }
 
 static int x11_send(int fd, const void *buf, size_t len) {
@@ -291,7 +326,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     char auth_name[64];
     uint8_t auth_data[64];
     int nlen = 0, dlen = 0;
-    if (use_cookie && !read_xauthority(auth_name, &nlen, auth_data, &dlen)) { close(fd); return 0; }
+    if (use_cookie && !read_xauthority(dpy_num, auth_name, &nlen, auth_data, &dlen)) { close(fd); return 0; }
 
     uint8_t req[256];
     memset(req, 0, sizeof(req));
@@ -532,6 +567,14 @@ static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
         case 27: return 'r';
         case 39: return 's';
         case 24: return 'q';
+        case 26: return 'e';
+        case 29: return 'y';
+        case 34: return '[';
+        case 35: return ']';
+        case 52: return 'z';
+        case 53: return 'x';
+        case 56: return 'b';
+        case 61: return (state & 1) ? '?' : '/';
         default: break;
         }
     }
