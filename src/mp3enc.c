@@ -534,11 +534,11 @@ static void mp3enc_frame(Mp3Enc *e) {
             }
             for (int i = 0; i < 576; i++) x[i] *= e->lowpass[i];
             /* The decoder's alias-reduction butterflies, inverted */
-            for (int sb = 1; sb < 32; sb++)
+            for (int b = 1; b < 32; b++)
                 for (int i = 0; i < 8; i++) {
-                    float lo = x[18 * sb - 1 - i], hi = x[18 * sb + i];
-                    x[18 * sb - 1 - i] = lo * g_alias_cs[i] + hi * g_alias_ca[i];
-                    x[18 * sb + i]     = hi * g_alias_cs[i] - lo * g_alias_ca[i];
+                    float lo = x[18 * b - 1 - i], hi = x[18 * b + i];
+                    x[18 * b - 1 - i] = lo * g_alias_cs[i] + hi * g_alias_ca[i];
+                    x[18 * b + i]     = hi * g_alias_cs[i] - lo * g_alias_ca[i];
                 }
         }
     }
