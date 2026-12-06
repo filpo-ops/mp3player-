@@ -34,6 +34,7 @@
 #include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
+#include "panels.h"
 #include "picker.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -289,7 +290,10 @@ int main(int argc, char *argv[]) {
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
-            else if (act == 8) { g_conv.open = !g_conv.open; g_pl_open = g_lyrics_open = 0; }
+            else if (act == 8) {
+                g_conv.open = !g_conv.open;
+                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+            }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
                 else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
@@ -311,8 +315,10 @@ int main(int argc, char *argv[]) {
                 else step = (act == 40) ? -1 : 1;
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
-                g_conv.open = g_lyrics_open = 0;
-                pl_show_current();
+                if (g_pl_open) {
+                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+                    pl_show_current();
+                }
             } else if (act == 51) {
                 pl_clear();
             } else if (act == 52) {
