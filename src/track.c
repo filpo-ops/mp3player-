@@ -367,11 +367,17 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
             text_utf8(d + p + 12, cl - 12, num, sizeof(num));
             t->tags.track_no = atoi(num);
         }
-        if (cl > 22 && !strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22)) {
-            char num[32];
+        if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
+                        !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
+            char num[32], *endp = NULL;
             text_utf8(d + p + 22, cl - 22, num, sizeof(num));
-            t->tags.replay_gain = (float)atof(num);
-            t->tags.has_replay_gain = 1;
+            float v = strtof(num, &endp);
+            if (endp != num && isfinite(v)) {
+                if (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22))       { t->tags.replay_gain = v; t->tags.has_replay_gain = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) && v > 0) { t->tags.replay_peak = v; t->tags.has_replay_peak = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22))  { t->tags.album_gain = v;  t->tags.has_album_gain = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22) && v > 0) { t->tags.album_peak = v;  t->tags.has_album_peak = 1; }
+            }
         }
         /* Lyrics, synced (LRC) or not; synced ones win */
         size_t key = (cl > 7 && !strncasecmp(c, "LYRICS=", 7)) ? 7 : (cl > 15 && !strncasecmp(c, "UNSYNCEDLYRICS=", 15)) ? 15 : 0;

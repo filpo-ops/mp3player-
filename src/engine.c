@@ -55,10 +55,14 @@ pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 
 Engine g_eng = { .wake_fd = { -1, -1 } };
 
-/* A track's ReplayGain, when it is on, as a factor (at most 2) */
+/* A track's ReplayGain, when it is on, as a factor (capped at +6 dB and peak-limited) */
 static float track_gain(const Track *t) {
-    float g = (g_replay_gain && t->has_replay_gain) ? powf(10.0f, t->replay_gain / 20.0f) : 1.0f;
-    return g > 2.0f ? 2.0f : g;
+    if (g_replay_gain == RG_OFF) return 1.0f;
+    int use_album = (g_replay_gain == RG_ALBUM && t->tags.has_album_gain) ||
+                    (!t->has_replay_gain && t->tags.has_album_gain);
+    if (use_album) return replay_gain_factor(t->tags.album_gain, t->tags.has_album_peak, t->tags.album_peak);
+    if (t->has_replay_gain) return replay_gain_factor(t->replay_gain, t->tags.has_replay_peak, t->tags.replay_peak);
+    return 1.0f;
 }
 
 /* Can t fade into next? Not when one runs straight on into the other (a CUE sheet's

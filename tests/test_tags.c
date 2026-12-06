@@ -96,6 +96,28 @@ int main(void) {
     free(exact_buf);
     CHECK(x.has_replay_gain && fabsf(x.replay_gain + 3.0f) < 0.01f, "unterminated TXXX ReplayGain: %d %.2f", x.has_replay_gain, x.replay_gain);
 
+    /* Album gain and track/album peak in TXXX, plus RVA2 with peak */
+    f.n = 0;
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0+4.00 dB", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_PEAK\0" "0.950000", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_ALBUM_GAIN\0-2.50 dB", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_ALBUM_PEAK\0" "0.980000", 30);
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain - 4.0f) < 0.01f, "track gain %.2f", x.replay_gain);
+    CHECK(x.has_replay_peak && fabsf(x.replay_peak - 0.95f) < 0.001f, "track peak %.4f", x.replay_peak);
+    CHECK(x.has_album_gain && fabsf(x.album_gain + 2.5f) < 0.01f, "album gain %.2f", x.album_gain);
+    CHECK(x.has_album_peak && fabsf(x.album_peak - 0.98f) < 0.001f, "album peak %.4f", x.album_peak);
+
+    f.n = 0;
+    /* RVA2 "album\0", master (1), -1.5 dB (-768 = 0xFD00), 16-bit peak 0.75 (24576 = 0x6000) */
+    static const uint8_t rva2[] = { 'a', 'l', 'b', 'u', 'm', 0, 1, 0xFD, 0x00, 16, 0x60, 0x00 };
+    frame(&f, 4, "RVA2", rva2, sizeof(rva2));
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_album_gain && fabsf(x.album_gain + 1.5f) < 0.01f && x.has_album_peak && fabsf(x.album_peak - 0.75f) < 0.01f,
+          "RVA2 album: gain %d %.2f, peak %d %.3f", x.has_album_gain, x.album_gain, x.has_album_peak, x.album_peak);
+
     /* v2.4: syncsafe frame sizes, UTF-8 and big-endian UTF-16 without a BOM */
     f.n = 0;
     text(&f, 4, "TIT2", 3, "\xE2\x99\xAA Song", 8);

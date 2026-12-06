@@ -143,9 +143,10 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
-    if (trk->has_replay_gain && g_replay_gain) {
-        char rg_buf[16];
-        snprintf(rg_buf, sizeof(rg_buf), "RG %+.1fDB", trk->replay_gain);
+    if (g_replay_gain && (trk->has_replay_gain || trk->tags.has_album_gain)) {
+        int album = (g_replay_gain == RG_ALBUM && trk->tags.has_album_gain) || (!trk->has_replay_gain && trk->tags.has_album_gain);
+        char rg_buf[20];
+        snprintf(rg_buf, sizeof(rg_buf), "%s %+.1fDB", album ? "RGA" : "RG", album ? trk->tags.album_gain : trk->replay_gain);
         chip_x = gui_chip(chip_x, oy + 96, rg_buf, C_CYAN, 0);
     }
 

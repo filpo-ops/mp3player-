@@ -321,13 +321,19 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                 char desc[64], val[64];
                 size_t dn = 0, vn = 0;
                 id3_string(enc, body + 1, dlen, desc, &dn, sizeof(desc));
-                if (!strcasecmp(desc, "replaygain_track_gain")) {
+                int is_tg = !strcasecmp(desc, "replaygain_track_gain");
+                int is_tp = !strcasecmp(desc, "replaygain_track_peak");
+                int is_ag = !strcasecmp(desc, "replaygain_album_gain");
+                int is_ap = !strcasecmp(desc, "replaygain_album_peak");
+                if (is_tg || is_tp || is_ag || is_ap) {
                     id3_string(enc, body + 1 + dlen, fsize - 1 - dlen, val, &vn, sizeof(val));
                     char *endp = NULL;
-                    float rg = strtof(val, &endp);
-                    if (endp != val && isfinite(rg)) {
-                        x->replay_gain = rg;
-                        x->has_replay_gain = 1;
+                    float v = strtof(val, &endp);
+                    if (endp != val && isfinite(v)) {
+                        if (is_tg)                { x->replay_gain = v; x->has_replay_gain = 1; }
+                        else if (is_tp && v > 0)  { x->replay_peak = v; x->has_replay_peak = 1; }
+                        else if (is_ag)           { x->album_gain = v;  x->has_album_gain = 1; }
+                        else if (is_ap && v > 0)  { x->album_peak = v;  x->has_album_peak = 1; }
                     }
                 }
             }
@@ -336,12 +342,25 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             const uint8_t *p = body;
             size_t rem = fsize;
             while (rem > 0 && *p != 0) { p++; rem--; }
-            if (rem >= 4 && *p == 0) {
+            if (rem >= 5 && *p == 0) {
+                int album = (p - body == 5 && !strncasecmp((const char *)body, "album", 5));
                 p++; rem--;
                 if (p[0] == 1) {
                     int16_t adj = (int16_t)(((uint16_t)p[1] << 8) | p[2]);
-                    x->replay_gain = (float)adj / 512.0f;
-                    x->has_replay_gain = 1;
+                    float gain = (float)adj / 512.0f;
+                    if (album) { x->album_gain = gain; x->has_album_gain = 1; }
+                    else       { x->replay_gain = gain; x->has_replay_gain = 1; }
+                    int pbits = p[3];
+                    size_t pbytes = (size_t)(pbits + 7) / 8;
+                    if (pbits > 0 && pbits <= 32 && 4 + pbytes <= rem) {
+                        uint32_t raw = 0;
+                        for (size_t k = 0; k < pbytes; k++) raw = (raw << 8) | p[4 + k];
+                        float pk = (float)ldexp((double)raw, -(pbits - 1));
+                        if (pk > 0.0f && isfinite(pk)) {
+                            if (album) { x->album_peak = pk; x->has_album_peak = 1; }
+                            else       { x->replay_peak = pk; x->has_replay_peak = 1; }
+                        }
+                    }
                 }
             }
         }

@@ -9,8 +9,10 @@
 typedef struct {
     char title[256], artist[256], album[256];
     int track_no;
-    float replay_gain;
-    int has_replay_gain;
+    float replay_gain, replay_peak;
+    int has_replay_gain, has_replay_peak;
+    float album_gain, album_peak;
+    int has_album_gain, has_album_peak;
     const uint8_t *art;
     size_t art_len;
     int art_front;   /* the picture is marked as the front cover */

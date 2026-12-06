@@ -62,6 +62,13 @@ int main(void) {
     g_volume = 100;
     volume_apply_block(pcm, n, 1, 1.0f, NULL);
 
+    /* ReplayGain factor: +6 dB cap, and peak-based anti-clipping */
+    CHECK(fabsf(replay_gain_factor(-6.0f, 0, 0.0f) - 0.50119f) < 0.001f, "RG -6 dB");
+    CHECK(fabsf(replay_gain_factor(12.0f, 0, 0.0f) - 2.0f) < 0.001f, "RG +12 dB capped at 2.0");
+    CHECK(fabsf(replay_gain_factor(4.0f, 1, 0.95f) - 1.0f / 0.95f) < 0.001f, "RG +4 dB clamped by 0.95 peak");
+    CHECK(fabsf(replay_gain_factor(0.0f, 1, 1.10f) - 1.0f / 1.10f) < 0.001f, "RG 0 dB pulled down for >1.0 peak");
+    CHECK(fabsf(replay_gain_factor(-6.0f, 1, 0.95f) - 0.50119f) < 0.001f, "RG attenuation unaffected by peak");
+
     /* A 1 kHz band at +6 dB lifts a 1 kHz tone by about that much, and leaves 60 Hz alone */
     for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
     g_eq.gain_db[2] = 6;
