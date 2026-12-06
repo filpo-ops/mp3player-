@@ -9,11 +9,20 @@ uint32_t id3_size(const uint8_t *p, int syncsafe) {
 }
 
 /* The GUI font is ASCII: append code point cp with accented Latin letters
- * reduced to their base letter and anything else outside ASCII as '?' */
+ * reduced to their base letter, typographic dashes, quotes, spaces and the
+ * ellipsis as their plain look-alikes, and anything else outside ASCII as '?' */
 static void ascii_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
     static const char LATIN1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+    if (cp == 0x2026) {   /* ... */
+        for (int i = 0; i < 3 && *n + 1 < out_max; i++) out[(*n)++] = '.';
+        return;
+    }
     char c = (cp >= 32 && cp < 127) ? (char)cp : (cp >= 0xC0 && cp <= 0xFF) ? LATIN1[cp - 0xC0] :
-             (cp == 0x2018 || cp == 0x2019) ? '\'' : (cp >= 0xA0) ? '?' : 0;
+             (cp >= 0x2018 && cp <= 0x201B) || cp == 0xB4 || cp == 0x2032 ? '\'' :
+             (cp >= 0x201C && cp <= 0x201F) || cp == 0xAB || cp == 0xBB || cp == 0x2033 ? '"' :
+             (cp >= 0x2010 && cp <= 0x2015) || cp == 0x2212 ? '-' :
+             cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x3000 ? ' ' :
+             cp == 0x2022 || cp == 0xB7 ? '*' : (cp >= 0xA0) ? '?' : 0;
     if (c && *n + 1 < out_max) out[(*n)++] = c;
 }
 

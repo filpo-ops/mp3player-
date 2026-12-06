@@ -197,6 +197,12 @@ int main(void) {
     char out[16];
     text_utf8((const uint8_t *)"Na\xC3\xAFve \xE2\x80\x99s", 11, out, sizeof(out));
     CHECK(!strcmp(out, "Naive 's"), "text_utf8: '%s'", out);
+    char wide[64];
+    text_utf8((const uint8_t *)"a\xE2\x80\x94" "b \xE2\x80\x9Cq\xE2\x80\x9D\xC2\xA0x\xE2\x80\xA6 \xC2\xAB\xC2\xBB \xE2\x80\xA2\xE4\xB8\xAD",
+              31, wide, sizeof(wide));
+    CHECK(!strcmp(wide, "a-b \"q\" x... \"\" *?"), "text_utf8 punctuation: '%s'", wide);
+    text_utf8((const uint8_t *)"abcdef\xE2\x80\xA6", 9, out, 8);
+    CHECK(!strcmp(out, "abcdef."), "text_utf8: an ellipsis cut short: '%s'", out);
     utf8_copy((const uint8_t *)"ok\xFF\xC3", 4, out, sizeof(out));
     CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
     utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
