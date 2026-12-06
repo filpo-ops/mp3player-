@@ -839,7 +839,7 @@ int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) 
     decode_track_frame(dec, t, idx, &hdr);
     int from, n = track_block_span(t, idx, &from);
     for (int i = 0; i < n; i++)
-        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm_out[(from + i) * t->channels + c] * 256;
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm24[(from + i) * t->channels + c];
     return n;
 }
 
