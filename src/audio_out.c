@@ -57,29 +57,33 @@ int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels) 
     int fd = (ao->oss_fd >= 0) ? ao->oss_fd : (ao->pipe_fp ? fileno(ao->pipe_fp) : -1);
     if (fd < 0 || ao->broken) return 0;
     static union { int32_t w32[1152 * 2]; int16_t w16[1152 * 2]; } out;
-    int n = samples * channels;
-    if (n > 1152 * 2) n = 1152 * 2;
-    for (int i = 0; i < n; i++) {
-        if (ao->bits == 32) {
-            out.w32[i] = (int32_t)((uint32_t)pcm[i] << 8);
-        } else {
-            /* TPDF dither: the sum of two uniform random numbers in -128..+127 */
-            ao->dither = ao->dither * 1664525u + 1013904223u;
-            int32_t r1 = (int32_t)(ao->dither >> 24) - 128;
-            ao->dither = ao->dither * 1664525u + 1013904223u;
-            int32_t r2 = (int32_t)(ao->dither >> 24) - 128;
-            int32_t s = (pcm[i] + r1 + r2 + 128) >> 8;   /* + 128: rounded, not floored */
-            out.w16[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+    int total = samples * channels;
+    for (int off = 0; off < total; ) {
+        int n = total - off;
+        if (n > 1152 * 2) n = 1152 * 2;
+        for (int i = 0; i < n; i++) {
+            if (ao->bits == 32) {
+                out.w32[i] = (int32_t)((uint32_t)pcm[off + i] << 8);
+            } else {
+                /* TPDF dither: the sum of two uniform random numbers in -128..+127 */
+                ao->dither = ao->dither * 1664525u + 1013904223u;
+                int32_t r1 = (int32_t)(ao->dither >> 24) - 128;
+                ao->dither = ao->dither * 1664525u + 1013904223u;
+                int32_t r2 = (int32_t)(ao->dither >> 24) - 128;
+                int32_t s = (pcm[off + i] + r1 + r2 + 128) >> 8;   /* + 128: rounded, not floored */
+                out.w16[i] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+            }
         }
-    }
-    const uint8_t *p = (const uint8_t *)out.w32;
-    size_t left = (size_t)n * (ao->bits / 8);
-    while (left > 0) {
-        ssize_t r = write(fd, p, left);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { ao->broken = 1; return 0; }
-        p += r;
-        left -= (size_t)r;
+        const uint8_t *p = (const uint8_t *)out.w32;
+        size_t left = (size_t)n * (ao->bits / 8);
+        while (left > 0) {
+            ssize_t r = write(fd, p, left);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { ao->broken = 1; return 0; }
+            p += r;
+            left -= (size_t)r;
+        }
+        off += n;
     }
     return 1;
 }
