@@ -173,6 +173,7 @@ static void x11_begin_move(GuiWindow *win, int root_x, int root_y) {
 static void x11_apply_shape(GuiWindow *win) {
     enum { MAX_RECTS = 32000 }; /* keeps the request under 65535 words */
     if (!win->shape_opcode) return;
+    const int s = win->scale;
     uint8_t *req = (uint8_t *)malloc(16 + (size_t)MAX_RECTS * 8);
     if (!req) return;
     uint16_t *rc = (uint16_t *)(req + 16); /* x, y, width, height */
@@ -185,17 +186,17 @@ static void x11_apply_shape(GuiWindow *win) {
             int x0 = x;
             while (x < GUI_W && row[x]) x++;
             if (n == MAX_RECTS) { free(req); return; }
-            rc[n * 4 + 0] = (uint16_t)x0;
-            rc[n * 4 + 1] = (uint16_t)y;
-            rc[n * 4 + 2] = (uint16_t)(x - x0);
-            rc[n * 4 + 3] = 1;
+            rc[n * 4 + 0] = (uint16_t)(x0 * s);
+            rc[n * 4 + 1] = (uint16_t)(y * s);
+            rc[n * 4 + 2] = (uint16_t)((x - x0) * s);
+            rc[n * 4 + 3] = (uint16_t)s;
             n++;
         }
         int same = (band_n > 0 && n - start == band_n);
         for (int i = 0; same && i < band_n; i++)
             same = rc[(band + i) * 4] == rc[(start + i) * 4] && rc[(band + i) * 4 + 2] == rc[(start + i) * 4 + 2];
         if (same) {
-            for (int i = 0; i < band_n; i++) rc[(band + i) * 4 + 3]++;
+            for (int i = 0; i < band_n; i++) rc[(band + i) * 4 + 3] += (uint16_t)s;
             n = start;
         } else {
             band = start;
@@ -228,11 +229,52 @@ static void x11_shape_bar(GuiWindow *win) {
     req[4] = req[5] = req[6] = req[7] = 0; /* ShapeSet, ShapeBounding, UnSorted */
     *(uint32_t *)&req[8] = win->bar_wid;
     *(uint32_t *)&req[12] = 0;
-    rc[0] = 2; rc[1] = 0; rc[2] = BAR_W - 4; rc[3] = BAR_H;
-    rc[4] = 0; rc[5] = 2; rc[6] = BAR_W;     rc[7] = BAR_H - 4;
+    const int s = win->scale;
+    rc[0] = (uint16_t)(2 * s); rc[1] = 0;                  rc[2] = (uint16_t)((BAR_W - 4) * s); rc[3] = (uint16_t)(BAR_H * s);
+    rc[4] = 0;                 rc[5] = (uint16_t)(2 * s);  rc[6] = (uint16_t)(BAR_W * s);       rc[7] = (uint16_t)((BAR_H - 4) * s);
     x11_send(win->x11_fd, req, sizeof(req));
     req[5] = 1;                    /* ShapeClip */
     x11_send(win->x11_fd, req, sizeof(req));
+}
+
+/* Window pixels per drawn pixel, for high-DPI screens: MP3_PLAYER_SCALE (1 to 4)
+ * when set; else GDK_SCALE, which GNOME sets for X programs; else the desktop's
+ * font DPI over 96 (Xft.dpi in the X resources, which KDE and GNOME set from their
+ * display scale). Never so big that the window would not fit on the largest
+ * monitor. Run during the handshake, before there are events to step over. */
+static int x11_choose_scale(GuiWindow *win, int fd, uint32_t root) {
+    int scale = 0;
+    const char *env = getenv("MP3_PLAYER_SCALE");
+    if (!env || !env[0]) env = getenv("GDK_SCALE");
+    if (env && env[0]) scale = atoi(env);
+    if (scale < 1) {
+        scale = 1;
+        static char res[65536 + 1];
+        uint32_t req[6] = { 20 | (6u << 16), root, 23 /* RESOURCE_MANAGER */, 31 /* STRING */, 0, 16384 }; /* GetProperty */
+        uint8_t rep[32];
+        if (x11_send(fd, req, sizeof(req)) && x11_recv_all(fd, rep, 32) && rep[0] == 1) {
+            size_t len = (size_t)*(uint32_t *)&rep[4] * 4, n = *(uint32_t *)&rep[16];
+            if (len <= sizeof(res) - 1 && x11_recv_all(fd, res, len)) {
+                res[n < len ? n : len] = '\0';
+                for (const char *line = res; line; line = strchr(line, '\n'), line = line ? line + 1 : NULL)
+                    if (!strncmp(line, "Xft.dpi:", 8)) {
+                        double dpi = atof(line + 8);
+                        if (dpi > 0) scale = (int)(dpi / 96.0 + 0.5);
+                        break;
+                    }
+            }
+        }
+    }
+    if (scale > 4) scale = 4;
+    if (scale < 1) scale = 1;
+    int mw = win->screen_w, mh = win->screen_h;
+    for (int m = 0; m < win->n_mon; m++)
+        if (m == 0 || (int)(uint16_t)win->mon[m][2] * (uint16_t)win->mon[m][3] > mw * mh) {
+            mw = (uint16_t)win->mon[m][2];
+            mh = (uint16_t)win->mon[m][3];
+        }
+    while (scale > 1 && (GUI_W * scale > mw || GUI_H * scale > mh)) scale--;
+    return scale;
 }
 
 static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
@@ -284,6 +326,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->max_keycode     = setup[27];
     win->depth           = setup[screen_off + 38];
     win->screen_w        = *(uint16_t *)&setup[screen_off + 20];
+    win->screen_h        = *(uint16_t *)&setup[screen_off + 22];
 
     /* A 32-bit TrueColor (ARGB) visual, if the server has one: then the cut-away
      * margin is transparent in the pixels themselves, not only through the window
@@ -331,6 +374,9 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         }
     }
 
+    win->scale = x11_choose_scale(win, fd, root_win);
+    const int s = win->scale;
+
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
     uint32_t events = 0x00008065; /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
@@ -346,7 +392,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         pkt[1] = k ? win->bar_wid : win->wid;
         pkt[2] = root_win;
         pkt[3] = k ? 0 : (120 | (120 << 16));
-        pkt[4] = k ? (BAR_W | (BAR_H << 16)) : (GUI_W | (GUI_H << 16));
+        pkt[4] = k ? ((uint32_t)(BAR_W * s) | (uint32_t)(BAR_H * s) << 16) : ((uint32_t)(GUI_W * s) | (uint32_t)(GUI_H * s) << 16);
         pkt[5] = 0 | (1 << 16);    /* no border, InputOutput */
         pkt[6] = argb_visual ? argb_visual : root_visual;
         if (argb_visual) {
@@ -377,7 +423,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     for (int k = 0; k < 2; k++) {
         uint32_t w = k ? win->bar_wid : win->wid;
         x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
-        x11_size_hints(win, w, k ? BAR_W : GUI_W, k ? BAR_H : GUI_H, 0, 0, 0);
+        x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s, 0, 0, 0);
         if (atom_protocols && win->atom_delete)
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
@@ -448,6 +494,7 @@ static void x11_after_connect(GuiWindow *win);
 void gui_init(GuiWindow *win) {
     memset(win, 0, sizeof(*win));
     win->x11_fd = -1;
+    win->scale = 1;
     if (x11_raw_connect(win)) {
         x11_after_connect(win);
     } else {
@@ -548,8 +595,8 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     if (code == 0) {              /* Error */
         fprintf(stderr, "X11 error %d on request %d.%d\n", ev[1], ev[10], *(const uint16_t *)&ev[8]);
     } else if (code == 4 || code == 6) { /* ButtonPress, MotionNotify */
-        g_mouse_x = *(const int16_t *)&ev[24];
-        g_mouse_y = *(const int16_t *)&ev[26];
+        g_mouse_x = *(const int16_t *)&ev[24] / win->scale;
+        g_mouse_y = *(const int16_t *)&ev[26] / win->scale;
         if (code == 4 && !handle_mouse_click(ev[1], g_mouse_x, g_mouse_y))
             x11_begin_move(win, *(const int16_t *)&ev[20], *(const int16_t *)&ev[22]);
         /* Dragging with the left button held: the state has Button1Mask */
@@ -651,7 +698,7 @@ static void x11_load_keymap(GuiWindow *win) {
 static void x11_shm_setup(GuiWindow *win) {
     uint8_t rep[32];
     if (!x11_named_request(win->x11_fd, 98, "MIT-SHM", rep) || !rep[8]) return;
-    int id = shmget(IPC_PRIVATE, sizeof(g_fb), IPC_CREAT | 0600);
+    int id = shmget(IPC_PRIVATE, sizeof(g_fb) * (size_t)win->scale * (size_t)win->scale, IPC_CREAT | 0600);
     if (id < 0) return;
     void *mem = shmat(id, NULL, 0);
     if (mem == (void *)-1) { shmctl(id, IPC_RMID, NULL); return; }
@@ -718,7 +765,7 @@ char *x11_dnd_fetch(GuiWindow *win) {
  * it was. Both are plain windows, so each keeps its own size and shape. */
 void gui_set_bar(GuiWindow *win, int on) {
     if (win->mode != 1 || on == g_bar_mode) return;
-    int fd = win->x11_fd;
+    int fd = win->x11_fd, s = win->scale;
     g_mouse_x = g_mouse_y = -1;
     if (on) {
         uint32_t tc[4] = { 40 | (4 << 16), win->wid, win->root, 0 }; /* TranslateCoordinates to the root */
@@ -729,7 +776,7 @@ void gui_set_bar(GuiWindow *win, int on) {
         }
         /* Centred over the player, at the top of its monitor (the whole desktop without RandR) */
         int left = 0, top = 0, right = win->screen_w;
-        int cx = win->main_x + GUI_W / 2, cy = win->main_y + GUI_H / 2;
+        int cx = win->main_x + GUI_W * s / 2, cy = win->main_y + GUI_H * s / 2;
         for (int m = 0; m < win->n_mon; m++) {
             const int16_t *r = win->mon[m];
             if (cx >= r[0] && cx < r[0] + (uint16_t)r[2] && cy >= r[1] && cy < r[1] + (uint16_t)r[3]) {
@@ -738,12 +785,12 @@ void gui_set_bar(GuiWindow *win, int on) {
                 right = r[0] + (uint16_t)r[2];
             }
         }
-        int x = win->main_x + PANEL_X + (PANEL_W - BAR_W) / 2;
-        if (x > right - BAR_W) x = right - BAR_W;
+        int x = win->main_x + (PANEL_X + (PANEL_W - BAR_W) / 2) * s;
+        if (x > right - BAR_W * s) x = right - BAR_W * s;
         if (x < left) x = left;
         uint32_t move[5] = { 12 | (5 << 16), win->bar_wid, 0x3 /* x, y */, (uint32_t)x, (uint32_t)top }; /* ConfigureWindow */
         x11_send(fd, move, sizeof(move));
-        x11_size_hints(win, win->bar_wid, BAR_W, BAR_H, x, top, 1);
+        x11_size_hints(win, win->bar_wid, BAR_W * s, BAR_H * s, x, top, 1);
         uint32_t state[2] = { win->atom_above, win->atom_sticky };
         if (win->atom_state) x11_set_property(win, win->bar_wid, win->atom_state, 4 /* ATOM */, 32, state, 2);
         uint32_t unmap[2] = { 10 | (2 << 16), win->wid }, map[2] = { 8 | (2 << 16), win->bar_wid };
@@ -754,7 +801,7 @@ void gui_set_bar(GuiWindow *win, int on) {
         uint32_t move[5] = { 12 | (5 << 16), win->wid, 0x3, (uint32_t)win->main_x, (uint32_t)win->main_y };
         x11_send(fd, unmap, sizeof(unmap));
         x11_send(fd, move, sizeof(move));
-        x11_size_hints(win, win->wid, GUI_W, GUI_H, win->main_x, win->main_y, 1);
+        x11_size_hints(win, win->wid, GUI_W * s, GUI_H * s, win->main_x, win->main_y, 1);
         x11_send(fd, map, sizeof(map));
     }
     g_bar_mode = on;
@@ -768,19 +815,34 @@ void gui_set_bar(GuiWindow *win, int on) {
 #define PRESENT_CELL_H 16
 static uint32_t g_shown[GUI_W * GUI_H];
 
+/* One row of w drawn pixels, each made s wide, written s times down from dst
+ * (stride: pixels from one row of dst to the next) */
+static void scale_row(const uint32_t *src, int w, int s, uint32_t *dst, size_t stride) {
+    for (int i = 0; i < w; i++)
+        for (int k = 0; k < s; k++) dst[i * s + k] = src[i];
+    for (int k = 1; k < s; k++) memcpy(dst + (size_t)k * stride, dst, (size_t)w * (size_t)s * 4);
+}
+
 static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int last) {
+    const int s = win->scale;
+    const size_t stride = (size_t)GUI_W * (size_t)s;   /* of the scaled frame in shared memory */
     for (int r = 0; r < h; r++) {
         memcpy(&g_shown[(y + r) * GUI_W + x], &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
-        if (win->shm_on) memcpy(&win->shm_mem[(y + r) * GUI_W + x], &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+        if (!win->shm_on) continue;
+        if (s == 1) memcpy(&win->shm_mem[(y + r) * GUI_W + x], &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+        else scale_row(&g_fb[(y + r) * GUI_W + x], w, s, &win->shm_mem[(size_t)(y + r) * s * stride + (size_t)x * s], stride);
     }
+    /* from here on, in window pixels */
+    x *= s;
+    y *= s;
     if (win->shm_on) {
         uint32_t req[10];
         req[0] = (uint32_t)win->shm_opcode | (3u << 8) | (10u << 16); /* ShmPutImage */
         req[1] = gui_active_wid(win);
         req[2] = win->gcid;
-        req[3] = (uint32_t)GUI_W | ((uint32_t)GUI_H << 16);
+        req[3] = (uint32_t)(GUI_W * s) | ((uint32_t)(GUI_H * s) << 16);
         req[4] = (uint32_t)x | ((uint32_t)y << 16);
-        req[5] = (uint32_t)w | ((uint32_t)h << 16);
+        req[5] = (uint32_t)(w * s) | ((uint32_t)(h * s) << 16);
         req[6] = (uint32_t)x | ((uint32_t)y << 16);
         req[7] = (uint32_t)win->depth | (2u << 8) | ((last ? 1u : 0u) << 16); /* ZPixmap; send a completion event */
         req[8] = win->shm_seg;
@@ -788,18 +850,33 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
         if (!x11_send(win->x11_fd, req, sizeof(req))) g_gui_action = 5; /* lost the X server */
         return;
     }
+    /* Through the socket: scaled, one drawn row (s window rows) per request, which
+     * keeps each under the 65535-word limit */
     uint8_t hdr[24];
     hdr[0] = 72; hdr[1] = 2;  /* PutImage, ZPixmap */
-    *(uint16_t *)&hdr[2]  = (uint16_t)(6 + w * h);
     *(uint32_t *)&hdr[4]  = gui_active_wid(win);
     *(uint32_t *)&hdr[8]  = win->gcid;
-    *(uint16_t *)&hdr[12] = (uint16_t)w;
-    *(uint16_t *)&hdr[14] = (uint16_t)h;
     *(int16_t  *)&hdr[16] = (int16_t)x;
-    *(int16_t  *)&hdr[18] = (int16_t)y;
     hdr[20] = 0; hdr[21] = win->depth; hdr[22] = 0; hdr[23] = 0;
-    int ok = x11_send(win->x11_fd, hdr, 24);
-    for (int r = 0; ok && r < h; r++) ok = x11_send(win->x11_fd, &g_fb[(y + r) * GUI_W + x], (size_t)w * 4);
+    int ok = 1;
+    if (s == 1) {
+        *(uint16_t *)&hdr[2]  = (uint16_t)(6 + w * h);
+        *(uint16_t *)&hdr[12] = (uint16_t)w;
+        *(uint16_t *)&hdr[14] = (uint16_t)h;
+        *(int16_t  *)&hdr[18] = (int16_t)y;
+        ok = x11_send(win->x11_fd, hdr, 24);
+        for (int r = 0; ok && r < h; r++) ok = x11_send(win->x11_fd, &g_fb[(y + r) * GUI_W + x / s], (size_t)w * 4);
+    } else {
+        static uint32_t rows[GUI_W * 4 * 4];
+        *(uint16_t *)&hdr[2]  = (uint16_t)(6 + w * s * s);
+        *(uint16_t *)&hdr[12] = (uint16_t)(w * s);
+        *(uint16_t *)&hdr[14] = (uint16_t)s;
+        for (int r = 0; ok && r < h; r++) {
+            scale_row(&g_fb[(y / s + r) * GUI_W + x / s], w, s, rows, (size_t)w * s);
+            *(int16_t *)&hdr[18] = (int16_t)(y + r * s);
+            ok = x11_send(win->x11_fd, hdr, 24) && x11_send(win->x11_fd, rows, (size_t)w * s * s * 4);
+        }
+    }
     if (!ok) g_gui_action = 5; /* lost the X server */
 }
 

@@ -70,6 +70,14 @@ At run time the player needs:
   OPEN button of the mini bar;
 - optionally a D-Bus session bus, for media keys and the desktop media widget.
 
+On a high-DPI screen the window is drawn 2x (or 3x, 4x) bigger, pixel for pixel,
+following the desktop's scale (`GDK_SCALE`, or `Xft.dpi` in the X resources);
+never bigger than the largest monitor. `MP3_PLAYER_SCALE=1` to `4` sets it:
+
+```sh
+MP3_PLAYER_SCALE=2 ./mp3_player
+```
+
 The volume, modes, equalizer, last track and playlist are saved in
 `$XDG_CONFIG_HOME/mp3_player/` (normally `~/.config/mp3_player/`).
 

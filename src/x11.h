@@ -17,7 +17,8 @@ typedef struct {
     uint8_t shape_opcode;      /* SHAPE extension major opcode, 0 if absent */
     uint8_t depth;
     int mapped;
-    int screen_w;
+    int screen_w, screen_h;
+    int scale;                 /* window pixels per drawn pixel, 1 to 4 */
     int main_x, main_y;        /* where the full player was, to put it back there */
     int n_mon;
     int16_t mon[8][4];         /* monitor rectangles: x, y, width, height */
