@@ -1,4 +1,4 @@
-/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover and the converter */
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter and the keys */
 #ifndef PANELS_H
 #define PANELS_H
 
@@ -14,5 +14,9 @@ void gui_equalizer(void);
 void gui_spectrum_panel(void);
 void gui_cover_panel(const Track *trk);
 void gui_converter(const Track *trk, unsigned tick);
+
+/* The keys, shown over the panels until the next key or click */
+extern int g_help_open;
+void gui_help(void);
 
 #endif

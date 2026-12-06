@@ -92,9 +92,11 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
     } else {
         gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
-        for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+        for (int i = 0; i < 6; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
     }
-    int push = gui_button(&R_MIN, &BTN_DARK);
+    int push = gui_button(&R_HELP, g_help_open ? &BTN_LIT : &BTN_DARK);
+    gui_icon(&ICON_HELP, R_HELP.x + 6 + push, R_HELP.y + 4 + push, g_help_open ? C_YELLOW : C_ICE, 2);
+    push = gui_button(&R_MIN, &BTN_DARK);
     gui_icon(&ICON_MIN, R_MIN.x + 6 + push, R_MIN.y + 4 + push, C_ICE, 2);
     push = gui_button(&R_CLOSE, &BTN_RED);
     gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
@@ -158,7 +160,9 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
 
     int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
-    if (g_conv.open) {
+    if (g_help_open) {
+        gui_help();
+    } else if (g_conv.open) {
         gui_converter(trk, tick);
     } else if (g_pl_open) {
         gui_playlist(cur_sec);

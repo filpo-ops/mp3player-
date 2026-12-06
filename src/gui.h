@@ -75,6 +75,7 @@ extern uint32_t g_fb[GUI_W * GUI_H];
 extern uint8_t g_cover[GUI_W * GUI_H];
 
 /* The clickable layout, defined in gui.c: the main panel ... */
+extern const GuiRect R_HELP;
 extern const GuiRect R_MIN;
 extern const GuiRect R_CLOSE;
 extern const GuiRect R_SEEK;
@@ -97,6 +98,8 @@ extern const GuiRect R_EQ_BYPASS;
 extern const GuiRect R_EQ_FLAT;
 extern const GuiRect R_EQ_PRESET[4];
 extern const GuiRect R_EQ_CLOSE;
+/* ... the keys ... */
+extern const GuiRect R_HELP_PANEL;
 /* ... the file browser ... */
 extern const GuiRect R_FB_PANEL;
 extern const GuiRect R_FB_LIST;
@@ -151,6 +154,7 @@ extern const Icon ICON_LIST;
 extern const Icon ICON_EQ;
 extern const Icon ICON_MIN;
 extern const Icon ICON_CLOSE;
+extern const Icon ICON_HELP;
 
 /* 4x4 ordered-dither thresholds */
 extern const uint8_t BAYER4[4][4];

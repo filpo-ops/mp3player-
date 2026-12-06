@@ -1,4 +1,4 @@
-/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover and the converter */
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter and the keys */
 #include "panels.h"
 #include "controls.h"
 #include "convert.h"
@@ -311,4 +311,61 @@ void gui_converter(const Track *trk, unsigned tick) {
     else if (cv->state == CONV_DONE)   gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_PLAY, "PLAY IT", C_OUTLINE, NULL);
     else if (has_src)                  gui_control(&R_CV_GO, &BTN_YELLOW, &ICON_CONVERT, "CONVERT", C_OUTLINE, NULL);
     else                               gui_control(&R_CV_GO, &BTN_DARK, &ICON_CONVERT, "CONVERT", C_MUTED, NULL);
+}
+
+/* The keys, in three columns over the middle of the player. ? or F1 opens it and
+ * any key or click closes it, so it can cover whichever panel was open. */
+int g_help_open = 0;
+void gui_help(void) {
+    /* rows of { key, what it does }; a row with no key is a column heading */
+    static const char *const HELP[3][11][2] = {
+        { { NULL, "PLAYBACK" },
+          { "SPACE", "PLAY / PAUSE" },
+          { "<- ->", "SEEK 5 S BACK / FORWARD" },
+          { "P N", "PREVIOUS / NEXT TRACK" },
+          { "+ -", "VOLUME, ALSO UP / DOWN" },
+          { "R", "REPEAT: OFF, ALL, ONE" },
+          { "S", "SHUFFLE" },
+          { "Z", "SLEEP TIMER" },
+          { "B", "A-B LOOP" },
+          { "[ ]", "SLOWER / FASTER" },
+          { "X", "CROSSFADE" } },
+        { { NULL, "PANELS" },
+          { "O", "FILE BROWSER" },
+          { "L", "PLAYLIST" },
+          { "/", "SEARCH THE PLAYLIST" },
+          { "E", "EQUALIZER" },
+          { "C", "CONVERTER" },
+          { "A", "BIG COVER" },
+          { "M", "MINI BAR" },
+          { "? F1", "THESE KEYS" },
+          { "ESC", "CLOSE THE PANEL, OR QUIT" },
+          { "Q", "QUIT" } },
+        { { NULL, "MOUSE" },
+          { "WHEEL", "SEEK; VOLUME OVER THE WEDGE" },
+          { "DRAG", "MOVE THE WINDOW" },
+          { "DROP", "PLAY FILES, OR ADD TO LIST" },
+          { "R-CLICK", "REMOVE A PLAYLIST ROW" },
+          { "COVER", "CLICK: THE BIG VIEW" },
+          { NULL, "IN THE EQUALIZER" },
+          { "<- ->", "PICK A BAND" },
+          { "UP DN", "RAISE / LOWER IT" },
+          { "F", "FLAT" } },
+    };
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 672, "KEYS", "ANY KEY OR CLICK CLOSES THIS");
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    for (int c = 0; c < 3; c++) {
+        int x = ox + 34 + c * 222, y = oy + 164;
+        for (int r = 0; r < 11 && HELP[c][r][1]; r++, y += 12) {
+            if (!HELP[c][r][0]) {
+                gui_small(x, y, HELP[c][r][1], C_CYAN);
+                gui_rect(x, y + 9, SMALL_W(HELP[c][r][1]), 1, C_PANEL_HI);
+                continue;
+            }
+            gui_small(x, y, HELP[c][r][0], C_YELLOW);
+            gui_small(x + 48, y, HELP[c][r][1], C_ICE);
+        }
+    }
 }

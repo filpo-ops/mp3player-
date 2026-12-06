@@ -90,6 +90,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | C | Converter |
 | A | Big cover view |
 | M | Switch between the player and the mini bar |
+| ? or F1 | The keys, over the player (also the ? button in the title bar; any key or click closes them) |
 | Esc | Close the open panel, or quit |
 | Q | Quit |
 

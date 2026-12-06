@@ -70,6 +70,11 @@ int handle_mouse_click(int button, int mx, int my) {
         return 1;
     }
     if (button != 1) return 1;
+    /* A click closes the keys; one on them does nothing else */
+    if (g_help_open && !g_bar_mode) {
+        g_help_open = 0;
+        if (in_rect(&R_HELP_PANEL, mx, my) || in_rect(&R_HELP, mx, my)) return 1;
+    }
     if (g_bar_mode) {
         if (in_rect(&RB_SEEK, mx, my)) { g_gui_action = 1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w; return 1; }
         if (in_rect(&RB_PREV, mx, my))    { gui_press(&RB_PREV, 40); return 1; }
@@ -209,6 +214,7 @@ int handle_mouse_click(int button, int mx, int my) {
     }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
     if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
+    if (in_rect(&R_HELP, mx, my))  { g_help_open = 1; return 1; }
     return 0;
 }
 
@@ -241,6 +247,14 @@ void handle_release(void) {
 /* A key press, as an X keysym. An open panel or the search gets first look. */
 void handle_key(uint32_t key) {
     int bar = g_bar_mode;
+
+    /* Shift, Ctrl, Alt, AltGr and the locks on their own do nothing: ? takes a Shift */
+    if ((key >= 0xFFE1 && key <= 0xFFEE) || (key >= 0xFE01 && key <= 0xFE0F) || key == 0xFF7E || key == 0xFF7F) return;
+    /* Any key closes the keys; ?, F1 and Esc do only that */
+    if (g_help_open) {
+        g_help_open = 0;
+        if (key == '?' || key == 0xFFBE || key == 0xFF1B) return;
+    }
 
     if (g_pl_filtering && !bar) {
         if (key == 0xFF1B) { /* Esc */
@@ -434,6 +448,7 @@ void handle_key(uint32_t key) {
         else if (g_eq_open && !bar) g_eq_open = 0;
         else g_gui_action = 5;
         break;
+    case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */
     case 'q':        g_gui_action = 5; break;
     default: break;
     }
