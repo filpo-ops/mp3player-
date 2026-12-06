@@ -59,8 +59,10 @@ static int rzero_start(const int ix[576]) {
     return i;
 }
 
-/* Fill the side info for a quantized long-block granule; returns part2_3 bits or -1 */
-static int granule_bits(const int ix[576], int sr_index, GranuleInfo *g) {
+/* Fill the side info for a quantized granule; returns its Huffman bits or -1. A
+ * window-switched granule (start, short or stop) has its regions fixed: the first
+ * 36 lines, then the rest, with no third. */
+static int granule_bits(const int ix[576], int sr_index, int switched, GranuleInfo *g) {
     const int *sfb = SFB_LONG[sr_index];
     int i = rzero_start(ix), a_bits = 0, b_bits = 0;
     while (i > 3 && abs(ix[i - 1]) <= 1 && abs(ix[i - 2]) <= 1 && abs(ix[i - 3]) <= 1 && abs(ix[i - 4]) <= 1) {
@@ -74,6 +76,18 @@ static int granule_bits(const int ix[576], int sr_index, GranuleInfo *g) {
     g->count1table_select = (b_bits < a_bits);
     int bits = g->count1table_select ? b_bits : a_bits;
     g->big_values = i / 2;
+    if (switched) {
+        int bounds[3] = { 0, 36 < i ? 36 : i, i };
+        g->window_switching = 1;
+        for (int r = 0; r < 2; r++) {
+            int rb;
+            g->table_select[r] = choose_table(ix, bounds[r], bounds[r + 1], &rb);
+            if (g->table_select[r] < 0) return -1;
+            bits += rb;
+        }
+        g->part2_3_length = bits;
+        return bits;
+    }
     int bands = 0;
     while (bands < 22 && sfb[bands] < i) bands++;
     g->region0_count = SUBDIVIDE[bands][0];
@@ -92,7 +106,11 @@ static int granule_bits(const int ix[576], int sr_index, GranuleInfo *g) {
 
 static void granule_write(BitWriter *w, const int ix[576], int sr_index, const GranuleInfo *g) {
     const int *sfb = SFB_LONG[sr_index];
-    int bv = g->big_values * 2, r1 = sfb[g->region0_count + 1], r2 = sfb[g->region0_count + g->region1_count + 2];
+    int bv = g->big_values * 2, r1 = 36, r2 = 576;
+    if (!g->window_switching) {
+        r1 = sfb[g->region0_count + 1];
+        r2 = sfb[g->region0_count + g->region1_count + 2];
+    }
     for (int i = 0; i < bv; i += 2) {
         int t = g->table_select[(i < r1) ? 0 : (i < r2) ? 1 : 2];
         if (t == 0) continue;
@@ -203,6 +221,61 @@ static void psy_init(Mp3Enc *e) {
     }
 }
 
+/* The same tables for the short bands of a short window, whose lines are three
+ * times as wide (a full-scale sine has about the same energy, 1, in a window) */
+static void psy_init_short(Mp3Enc *e) {
+    const int *sfs = SFB_SHORT[e->sr_index];
+    double hz = e->sample_rate / 384.0;
+    for (int b = 0; b < 13; b++) {
+        double lowest = 1e9;
+        for (int i = sfs[b]; i < sfs[b + 1]; i++) {
+            double a = psy_ath_db((i + 0.5) * hz);
+            if (a < lowest) lowest = a;
+        }
+        e->psy_s_ath[b] = (float)pow(10.0, (lowest - 96.0) / 10.0);
+        e->psy_s_bark[b] = (float)psy_bark_of((sfs[b] + sfs[b + 1]) * 0.5 * hz);
+    }
+    for (int b = 0; b < 13; b++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 13; k++) {
+            double dz = e->psy_s_bark[b] - e->psy_s_bark[k] + 0.474;
+            double db = 15.81 + 7.5 * dz - 17.5 * sqrt(1.0 + dz * dz);
+            e->psy_s_spread[b][k] = (db < -60.0) ? 0.0f : (float)pow(10.0, db / 10.0);
+            sum += e->psy_s_spread[b][k];
+        }
+        e->psy_s_norm[b] = 1.0f / sum;
+    }
+}
+
+/* The least masking ratio of a band at z Bark: strictest in the bass (ISO model 2) */
+static double psy_least_db(double z) {
+    return z < 2.5 ? 24.5 : z < 5.0 ? 20.0 : z < 6.5 ? 18.0 : z < 9.0 ? 12.0 : z < 10.0 ? 6.0 : z < 15.0 ? 3.0 : 0.0;
+}
+
+/* What each band of each window of a short granule (xr in the coded order: band by
+ * band, window by window) can hide. An attack is noise, so every band masks as
+ * noise does, 6 dB below itself, or by the least ratio when that is more. */
+static void psy_short(Mp3Enc *e, const float *xr, float thr[39]) {
+    const int *sfs = SFB_SHORT[e->sr_index];
+    for (int w = 0; w < 3; w++) {
+        float masker[13];
+        for (int b = 0; b < 13; b++) {
+            int width = sfs[b + 1] - sfs[b], base = 3 * sfs[b] + w * width;
+            double sum = 0.0;
+            for (int i = base; i < base + width; i++) sum += (double)xr[i] * xr[i];
+            double offset_db = psy_least_db(e->psy_s_bark[b]);
+            if (offset_db < 6.0) offset_db = 6.0;
+            masker[b] = (float)(sum * pow(10.0, -offset_db / 10.0));
+        }
+        for (int b = 0; b < 13; b++) {
+            float t = 0.0f;
+            for (int k = 0; k < 13; k++) t += masker[k] * e->psy_s_spread[b][k];
+            t *= e->psy_s_norm[b];
+            thr[b * 3 + w] = t > e->psy_s_ath[b] ? t : e->psy_s_ath[b];
+        }
+    }
+}
+
 /* How much noise energy each band of granule xr can hide, after ISO model 2: a
  * tonal band masks noise 29 dB below itself, a noisy one 6 dB, and never less
  * than a minimum that is strictest in the bass. Tonality comes from the
@@ -227,8 +300,7 @@ static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float thr[22]) 
         double flat_db = 10.0 / log(10.0) * (logs / (hi - lo) - log(wsum / (hi - lo)));
         double tonal = (-flat_db - 3.0) / 12.0;
         tonal = tonal < 0.0 ? 0.0 : tonal > 1.0 ? 1.0 : tonal;
-        double z = e->psy_bark[b];
-        double least = z < 2.5 ? 24.5 : z < 5.0 ? 20.0 : z < 6.5 ? 18.0 : z < 9.0 ? 12.0 : z < 10.0 ? 6.0 : z < 15.0 ? 3.0 : 0.0;
+        double least = psy_least_db(e->psy_bark[b]);
         double offset_db = tonal * 29.0 + (1.0 - tonal) * 6.0;
         if (offset_db < least) offset_db = least;
         masker[b] = (float)(sum * pow(10.0, -offset_db / 10.0));
@@ -249,8 +321,12 @@ static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float thr[22]) 
  * down from, and the scalefactors make up the rest. The coarser scalefactor steps
  * (scalefac_scale) are tried when the fine ones run out of range. Returns the
  * granule's bits, or -1 when it cannot be coded. */
-static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34, const float thr[22],
-                            const int floor[22], float q) {
+static int granule_quantize_short(Mp3Enc *e, int s, const float *xr, const float *xr34, const float thr[39],
+                                  const int floor[39], float q);
+
+static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34, const float thr[39],
+                            const int floor[39], float q) {
+    if (e->block_type[s] == 2) return granule_quantize_short(e, s, xr, xr34, thr, floor, q);
     const int *sfb = SFB_LONG[e->sr_index];
     int want[22], best = -1;
     static int ix[576];
@@ -277,13 +353,14 @@ static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34
         int ok = 1;
         for (int b = 0; b < 22 && ok; b++) ok = band_quantize(xr, xr34, sfb[b], sfb[b + 1], gain - m * sf[b], ix) >= 0.0f;
         GranuleInfo g;
-        int bits = ok ? granule_bits(ix, e->sr_index, &g) : -1;
+        int bits = ok ? granule_bits(ix, e->sr_index, e->block_type[s] != 0, &g) : -1;
         if (bits >= 0 && bits + part2 <= 4095 && (best < 0 || bits + part2 < best)) {
             best = bits + part2;
             g.part2_3_length = best;
             g.global_gain = gain;
             g.scalefac_compress = compress;
             g.scalefac_scale = scale;
+            g.block_type = e->block_type[s];
             e->gi[s] = g;
             memcpy(e->ix[s], ix, sizeof(ix));
             memcpy(e->sf[s], sf, sizeof(sf));
@@ -293,10 +370,118 @@ static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34
     return best;
 }
 
+/* The same for a short granule: per window a subblock gain (8 gains a step) and
+ * per band and window a scalefactor, sharing the global gain. Each window's gain
+ * is the coarsest its bands can be brought down from; the global gain the
+ * coarsest of those that the subblock gains can reach. */
+static int granule_quantize_short(Mp3Enc *e, int s, const float *xr, const float *xr34, const float thr[39],
+                                  const int floor[39], float q) {
+    const int *sfs = SFB_SHORT[e->sr_index];
+    int want[13][3], best = -1;
+    static int ix[576];
+    for (int b = 0; b < 13; b++) {
+        int width = sfs[b + 1] - sfs[b];
+        for (int w = 0; w < 3; w++) {
+            int lo = 3 * sfs[b] + w * width;
+            want[b][w] = band_gain(xr, xr34, lo, lo + width, thr[b * 3 + w] * q, floor[b * 3 + w]);
+        }
+    }
+    for (int scale = 0; scale < 2; scale++) {
+        int m = scale ? 4 : 2, reach[3], gain = 0, maxed = 0, sbg[3], v[3], sf[39] = { 0 }, top[2] = { 0, 0 };
+        for (int w = 0; w < 3; w++) {
+            reach[w] = want[12][w];
+            for (int b = 0; b < 12; b++)
+                if (want[b][w] + m * (b < 6 ? 15 : 7) < reach[w]) reach[w] = want[b][w] + m * (b < 6 ? 15 : 7);
+            if (reach[w] > gain) gain = reach[w];
+        }
+        for (int w = 0; w < 3; w++) if (reach[w] + 56 < gain) gain = reach[w] + 56;
+        if (gain > 255) gain = 255;
+        for (int w = 0; w < 3; w++) {
+            sbg[w] = (gain > reach[w]) ? (gain - reach[w] + 7) / 8 : 0;
+            v[w] = gain - 8 * sbg[w];
+            for (int b = 0; b < 12; b++) {
+                int f = (v[w] > want[b][w]) ? (v[w] - want[b][w] + m - 1) / m : 0;
+                sf[b * 3 + w] = f;
+                if (f > top[b >= 6]) top[b >= 6] = f;
+                maxed |= f == (b < 6 ? 15 : 7);
+            }
+        }
+        int compress = -1, part2 = 0;
+        for (int c = 0; c < 16; c++)
+            if (top[0] < (1 << ENC_SLEN[c][0]) && top[1] < (1 << ENC_SLEN[c][1]) &&
+                (compress < 0 || 18 * ENC_SLEN[c][0] + 18 * ENC_SLEN[c][1] < part2)) {
+                compress = c;
+                part2 = 18 * ENC_SLEN[c][0] + 18 * ENC_SLEN[c][1];
+            }
+        int ok = 1;
+        for (int b = 0; b < 13 && ok; b++) {
+            int width = sfs[b + 1] - sfs[b];
+            for (int w = 0; w < 3 && ok; w++) {
+                int lo = 3 * sfs[b] + w * width;
+                ok = band_quantize(xr, xr34, lo, lo + width, v[w] - (b < 12 ? m * sf[b * 3 + w] : 0), ix) >= 0.0f;
+            }
+        }
+        GranuleInfo g;
+        int bits = ok ? granule_bits(ix, e->sr_index, 1, &g) : -1;
+        if (bits >= 0 && bits + part2 <= 4095 && (best < 0 || bits + part2 < best)) {
+            best = bits + part2;
+            g.part2_3_length = best;
+            g.global_gain = gain;
+            g.scalefac_compress = compress;
+            g.scalefac_scale = scale;
+            g.block_type = 2;
+            for (int w = 0; w < 3; w++) g.subblock_gain[w] = sbg[w];
+            e->gi[s] = g;
+            memcpy(e->ix[s], ix, sizeof(ix));
+            memcpy(e->sf[s], sf, sizeof(sf));
+        }
+        if (!maxed) break;
+    }
+    return best;
+}
+
+/* Attacks: the first difference (a rough highpass) of each channel, in 64-sample
+ * blocks over the frame and the granule after it; a block ten times (10 dB) as
+ * loud as the eight before it on average, and not near silence, holds one. */
+static void find_attacks(Mp3Enc *e, int flags[27]) {
+    memset(flags, 0, sizeof(int) * 27);
+    for (int ch = 0; ch < e->channels; ch++) {
+        float energy[8 + 27], last = e->att_last[ch];
+        memcpy(energy, e->att_e[ch], sizeof(e->att_e[ch]));
+        for (int j = 0; j < 27; j++) {
+            float sum = 0.0f;
+            for (int i = 64 * j; i < 64 * j + 64; i++) {
+                float d = e->in[ch][i] - last;
+                last = e->in[ch][i];
+                sum += d * d;
+            }
+            energy[8 + j] = sum;
+        }
+        for (int j = 0; j < 27; j++) {
+            float before = 0.0f;
+            for (int k = j; k < j + 8; k++) before += energy[k];
+            if (energy[8 + j] > 10.0f * before / 8.0f && energy[8 + j] > 1e-4f) flags[j] = 1;
+        }
+        /* the next frame starts at block 18 of this one */
+        memcpy(e->att_e[ch], energy + 8 + 10, sizeof(e->att_e[ch]));
+        e->att_last[ch] = e->in[ch][1151];
+    }
+}
+
+/* The next granule's block type, from the last one's and whether this granule and
+ * the next should be short. A start block promises a short one after it; short
+ * blocks end through a stop block. */
+static int next_block_type(int prev, int now_short, int next_short) {
+    if (prev == 1 || (now_short && prev == 2)) return 2;
+    if (now_short) return 1;   /* too late to be short (only ever at the start): the next one will be */
+    if (next_short) return prev == 2 ? 2 : 1;
+    return prev == 2 ? 3 : 0;
+}
+
 /* Bits for all granules of a frame at noise-to-mask level qi (half dB); INT32_MAX
  * when one cannot be coded */
-static int frame_bits(Mp3Enc *e, int slots, float xr[4][576], float xr34[4][576], float thr[4][22],
-                      int floor[4][22], int qi) {
+static int frame_bits(Mp3Enc *e, int slots, float xr[4][576], float xr34[4][576], float thr[4][39],
+                      int floor[4][39], int qi) {
     float q = powf(10.0f, (float)qi * 0.05f);
     int total = 0;
     for (int s = 0; s < slots; s++) {
@@ -310,10 +495,43 @@ static int frame_bits(Mp3Enc *e, int slots, float xr[4][576], float xr34[4][576]
 static void mp3enc_frame(Mp3Enc *e) {
     int nch = e->channels, slots = 2 * nch;
     static float xr[4][576], xr34[4][576]; /* slot = granule * channels + channel */
+    /* A granule's window spans its own subband samples and the last granule's,
+     * which come out of the filterbank about 240 samples after their input: so a
+     * granule is short when an attack falls from 240 samples before its input to
+     * 336 into it (blocks -4 to 5 of 64), where a long window would spread the
+     * noise ahead of it. Both channels switch together, as mid / side needs. */
+    int flags[27], blocks_short[3] = { 0, 0, 0 };
+    find_attacks(e, flags);
+    for (int j = -4; j <= 5; j++) blocks_short[0] |= (j < 0) ? e->att_f[j + 4] : flags[j];
+    for (int j = 5; j <= 14; j++) blocks_short[1] |= flags[j];
+    for (int j = 14; j <= 23; j++) blocks_short[2] |= flags[j];
+    for (int k = 0; k < 4; k++) e->att_f[k] = flags[14 + k];
+    int types[2];
+    types[0] = next_block_type(e->prev_type, blocks_short[0], blocks_short[1]);
+    types[1] = next_block_type(types[0], blocks_short[1], blocks_short[2]);
+    e->prev_type = types[1];
+    const int *sfs = SFB_SHORT[e->sr_index];
     for (int gr = 0; gr < 2; gr++) {
         for (int ch = 0; ch < nch; ch++) {
-            float *x = xr[gr * nch + ch];
-            analysis_granule(&e->ana[ch], &e->in[ch][gr * 576], 1, x);
+            float *x = xr[gr * nch + ch], sb[18][32];
+            e->block_type[gr * nch + ch] = types[gr];
+            analysis_subbands(&e->ana[ch], &e->in[ch][gr * 576], 1, sb);
+            analysis_mdct(&e->ana[ch], sb, types[gr], x);
+            if (types[gr] == 2) {
+                /* line 3 * k + window of each subband is line 6 * subband + k of the
+                 * window: lowpass, then into the coded order, band by band, window by window */
+                float tmp[576];
+                for (int i = 0; i < 576; i++) {
+                    int line = (i / 18) * 6 + (i % 18) / 3;
+                    tmp[i] = x[i] * e->lowpass[3 * line + 1];
+                }
+                for (int b = 0; b < 13; b++) {
+                    int start = sfs[b], width = sfs[b + 1] - start;
+                    for (int w = 0; w < 3; w++)
+                        for (int i = 0; i < width; i++) x[3 * start + w * width + i] = tmp[3 * (start + i) + w];
+                }
+                continue;
+            }
             for (int i = 0; i < 576; i++) x[i] *= e->lowpass[i];
             /* The decoder's alias-reduction butterflies, inverted */
             for (int sb = 1; sb < 32; sb++)
@@ -325,9 +543,18 @@ static void mp3enc_frame(Mp3Enc *e) {
         }
     }
     /* What each band can hide, from left and right as heard; mid / side noise
-     * reaches both, so either gets the lower of the two */
-    static float thr[4][22];
-    for (int s = 0; s < slots; s++) psy_granule(e, xr[s], e->psy_prev[s % nch], thr[s]);
+     * reaches both, so either gets the lower of the two. After a short granule
+     * the next long one starts its thresholds afresh. */
+    static float thr[4][39];
+    int nbands = (types[0] == 2 || types[1] == 2) ? 39 : 22;
+    for (int s = 0; s < slots; s++) {
+        if (e->block_type[s] == 2) {
+            psy_short(e, xr[s], thr[s]);
+            memset(e->psy_prev[s % nch], 0, sizeof(e->psy_prev[0]));
+        } else {
+            psy_granule(e, xr[s], e->psy_prev[s % nch], thr[s]);
+        }
+    }
     int ms = 0;
     if (nch == 2) {
         double em = 0.0, es = 0.0;
@@ -345,23 +572,33 @@ static void mp3enc_frame(Mp3Enc *e) {
                 xr[gr * 2 + 1][i] = (l - r) * 0.70710678f;
             }
         for (int gr = 0; ms && gr < 2; gr++)
-            for (int b = 0; b < 22; b++) {
+            for (int b = 0; b < nbands; b++) {
                 float lower = fminf(thr[gr * 2][b], thr[gr * 2 + 1][b]);
                 thr[gr * 2][b] = thr[gr * 2 + 1][b] = lower;
             }
     }
     /* |xr|^(3/4), and per band the finest gain that keeps its biggest value codable
      * with four gains to spare for the scalefactors */
-    static int floor_gain[4][22];
+    static int floor_gain[4][39];
     const int *sfb = SFB_LONG[e->sr_index];
     for (int s = 0; s < slots; s++) {
         for (int i = 0; i < 576; i++) {
             float a = fabsf(xr[s][i]);
             xr34[s][i] = sqrtf(a * sqrtf(a));
         }
-        for (int b = 0; b < 22; b++) {
+        int n = (e->block_type[s] == 2) ? 39 : 22;
+        for (int b = 0; b < n; b++) {
+            int lo, hi;
+            if (n == 39) {
+                int width = sfs[b / 3 + 1] - sfs[b / 3];
+                lo = 3 * sfs[b / 3] + (b % 3) * width;
+                hi = lo + width;
+            } else {
+                lo = sfb[b];
+                hi = sfb[b + 1];
+            }
             float big = 0.0f;
-            for (int i = sfb[b]; i < sfb[b + 1]; i++) if (xr34[s][i] > big) big = xr34[s][i];
+            for (int i = lo; i < hi; i++) if (xr34[s][i] > big) big = xr34[s][i];
             int f = (big > 0.0f) ? (int)ceilf(210.0f + log2f(big / 8206.0f) / 0.1875f) + 4 : 255;
             floor_gain[s][b] = f < 0 ? 0 : f > 255 ? 255 : f;
         }
@@ -401,7 +638,13 @@ static void mp3enc_frame(Mp3Enc *e) {
     w->nacc = 0;
     for (int s = 0; s < slots; s++) {
         const uint8_t *slen = ENC_SLEN[e->gi[s].scalefac_compress];
-        for (int b = 0; b < 21; b++) if (slen[b > 10]) bw_put(w, (uint32_t)e->sf[s][b], slen[b > 10]);
+        if (e->block_type[s] == 2) {
+            for (int b = 0; b < 12; b++)
+                for (int win = 0; win < 3; win++)
+                    if (slen[b >= 6]) bw_put(w, (uint32_t)e->sf[s][b * 3 + win], slen[b >= 6]);
+        } else {
+            for (int b = 0; b < 21; b++) if (slen[b > 10]) bw_put(w, (uint32_t)e->sf[s][b], slen[b > 10]);
+        }
         granule_write(w, e->ix[s], e->sr_index, &e->gi[s]);
     }
     bw_align(w);
@@ -442,10 +685,17 @@ static void mp3enc_frame(Mp3Enc *e) {
         bw_put(&sw, (uint32_t)g->big_values, 9);
         bw_put(&sw, (uint32_t)g->global_gain, 8);
         bw_put(&sw, (uint32_t)g->scalefac_compress, 4);
-        bw_put(&sw, 0, 1);     /* window_switching */
-        for (int r = 0; r < 3; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
-        bw_put(&sw, (uint32_t)g->region0_count, 4);
-        bw_put(&sw, (uint32_t)g->region1_count, 3);
+        bw_put(&sw, (uint32_t)g->window_switching, 1);
+        if (g->window_switching) {
+            bw_put(&sw, (uint32_t)g->block_type, 2);
+            bw_put(&sw, 0, 1); /* mixed_block */
+            for (int r = 0; r < 2; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
+            for (int win = 0; win < 3; win++) bw_put(&sw, (uint32_t)g->subblock_gain[win], 3);
+        } else {
+            for (int r = 0; r < 3; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
+            bw_put(&sw, (uint32_t)g->region0_count, 4);
+            bw_put(&sw, (uint32_t)g->region1_count, 3);
+        }
         bw_put(&sw, 0, 1);     /* preflag */
         bw_put(&sw, (uint32_t)g->scalefac_scale, 1);
         bw_put(&sw, (uint32_t)g->count1table_select, 1);
@@ -486,6 +736,7 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
     }
     enc_tables();
     psy_init(e);
+    psy_init_short(e);
     return 1;
 }
 
@@ -493,9 +744,11 @@ void mp3enc_push(Mp3Enc *e, const float *pcm, int n) {
     e->samples += n;
     for (int i = 0; i < n; i++) {
         for (int c = 0; c < e->channels; c++) e->in[c][e->in_len] = pcm[i * e->channels + c];
-        if (++e->in_len == 1152) {
+        /* a frame goes once the granule after it is in too, to look for attacks in */
+        if (++e->in_len == 1152 + 576) {
             mp3enc_frame(e);
-            e->in_len = 0;
+            for (int c = 0; c < e->channels; c++) memmove(e->in[c], e->in[c] + 1152, sizeof(float) * 576);
+            e->in_len = 576;
         }
     }
 }
@@ -589,8 +842,10 @@ void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
     float silence[1152 * 2];
     memset(silence, 0, sizeof(silence));
     long samples = e->samples;
-    mp3enc_push(e, silence, 1152 - e->in_len);
+    /* the frames as before; and the granule after the last frame, which it looks ahead into */
+    mp3enc_push(e, silence, 1152 - e->in_len % 1152);
     mp3enc_push(e, silence, 1152);
+    mp3enc_push(e, silence, 576);
     write_id3(f, artist, song);
     write_info_frame(e, f, samples);
     long pos = 0;
