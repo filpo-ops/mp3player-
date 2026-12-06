@@ -147,9 +147,9 @@ void conv_start(Converter *cv, const Track *t) {
                 dprintf(fds[1], "O %ld\n", stat(out, &st) == 0 ? (long)st.st_size : 0L);
             } else {
                 unlink(out);
-                const char *base = strrchr(in, '/');
+                const char *base = strrchr(in, '/'), *fname = base ? base + 1 : in;
                 char name[64];
-                text_utf8((const uint8_t *)(base ? base + 1 : in), sizeof(in), name, sizeof(name));
+                text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
                 dprintf(fds[1], "X %s: %s\n", name, err);
             }
         }
