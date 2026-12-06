@@ -604,33 +604,55 @@ static void mp3enc_frame(Mp3Enc *e) {
         }
     }
 
-    /* Frame size with the padding byte spreading 44.1 kHz's fractional bytes */
-    long num = 144L * e->kbps * 1000;
-    int pad = 0;
-    e->frac += (int)(num % e->sample_rate);
-    if (e->frac >= e->sample_rate) { e->frac -= e->sample_rate; pad = 1; }
-    int frame_size = (int)(num / e->sample_rate) + pad, side_len = (nch == 1) ? 17 : 32;
-    int slot = frame_size - 4 - side_len;
-    /* The data may start up to res_max bytes back, in earlier frames' unused slot space */
-    long start = e->slots_end - e->res_max;
-    if (start < e->data_end) start = e->data_end;
-    long avail = (e->slots_end + slot - start) * 8;
+    /* Choose bitrate (VBR) or fixed frame size with padding (CBR) */
+    int side_len = (nch == 1) ? 17 : 32, br = e->br_index, pad = 0, slot;
+    long start;
+    if (e->vbr_q >= 0) {
+        /* VBR: quantize to the quality target, then pick the smallest frame that holds it */
+        int need = frame_bits(e, slots, xr, xr34, thr, floor_gain, e->vbr_qi);
+        br = 1;
+        for (; br < 14; br++) {
+            int s = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate - 4 - side_len;
+            if (s * 8 >= need) break;
+        }
+        slot = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate - 4 - side_len;
+        if (need > slot * 8) {
+            int lo = e->vbr_qi, hi = 160;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (frame_bits(e, slots, xr, xr34, thr, floor_gain, mid) <= slot * 8) hi = mid; else lo = mid + 1;
+            }
+            frame_bits(e, slots, xr, xr34, thr, floor_gain, lo);
+        }
+        start = e->slots_end; /* no cross-frame reservoir in VBR: every frame stands alone */
+    } else {
+        /* Frame size with the padding byte spreading 44.1 kHz's fractional bytes */
+        long num = 144L * e->kbps * 1000;
+        e->frac += (int)(num % e->sample_rate);
+        if (e->frac >= e->sample_rate) { e->frac -= e->sample_rate; pad = 1; }
+        int frame_size = (int)(num / e->sample_rate) + pad;
+        slot = frame_size - 4 - side_len;
+        /* The data may start up to res_max bytes back, in earlier frames' unused slot space */
+        start = e->slots_end - e->res_max;
+        if (start < e->data_end) start = e->data_end;
+        long avail = (e->slots_end + slot - start) * 8;
 
-    /* The least noise (as a level against the thresholds, in half dB, from -60 to
-     * +80 dB) that fits, then no less than the running target so easy frames bank
-     * bytes for hard ones; the target drifts to keep the reservoir half full */
-    int lo = -120, hi = 160;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;   /* (lo + hi) / 2 rounds the wrong way below zero */
-        if (frame_bits(e, slots, xr, xr34, thr, floor_gain, mid) <= avail) hi = mid; else lo = mid + 1;
+        /* The least noise (as a level against the thresholds, in half dB, from -60 to
+         * +80 dB) that fits, then no less than the running target so easy frames bank
+         * bytes for hard ones; the target drifts to keep the reservoir half full */
+        int lo = -120, hi = 160;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;   /* (lo + hi) / 2 rounds the wrong way below zero */
+            if (frame_bits(e, slots, xr, xr34, thr, floor_gain, mid) <= avail) hi = mid; else lo = mid + 1;
+        }
+        int level = lo;
+        if (e->res_max > 0) {
+            if (e->target < -1000.0f) e->target = (float)level;
+            int t = (int)lroundf(e->target);
+            if (t > level && frame_bits(e, slots, xr, xr34, thr, floor_gain, t) <= avail) level = t;
+        }
+        frame_bits(e, slots, xr, xr34, thr, floor_gain, level);
     }
-    int level = lo;
-    if (e->res_max > 0) {
-        if (e->target < -1000.0f) e->target = (float)level;
-        int t = (int)lroundf(e->target);
-        if (t > level && frame_bits(e, slots, xr, xr34, thr, floor_gain, t) <= avail) level = t;
-    }
-    frame_bits(e, slots, xr, xr34, thr, floor_gain, level);
 
     /* Main data: each granule's scalefactors, then its Huffman codes */
     BitWriter *w = &e->bw;
@@ -671,7 +693,7 @@ static void mp3enc_frame(Mp3Enc *e) {
     Mp3OutFrame *f = &e->frames[e->n_frames++];
     f->head[0] = 0xFF;
     f->head[1] = 0xFB; /* MPEG-1 Layer III, no CRC */
-    f->head[2] = (uint8_t)(e->br_index << 4 | e->sr_index << 2 | pad << 1);
+    f->head[2] = (uint8_t)(br << 4 | e->sr_index << 2 | pad << 1);
     f->head[3] = (uint8_t)((nch == 1 ? 3 : 1) << 6 | (ms ? 2 : 0) << 4);
     f->side_len = side_len;
     f->slot = slot;
@@ -712,24 +734,36 @@ static void mp3enc_frame(Mp3Enc *e) {
 
 int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
     memset(e, 0, sizeof(*e));
+    e->vbr_q = -1;
     e->sr_index = (sample_rate == 44100) ? 0 : (sample_rate == 48000) ? 1 : (sample_rate == 32000) ? 2 : -1;
-    for (int b = 1; b < 15; b++) if (BITRATE_TAB[b] == kbps) e->br_index = b;
-    if (e->sr_index < 0 || !e->br_index) return 0;
+    if (MP3_IS_VBR(kbps)) {
+        e->vbr_q = -1 - kbps;
+    } else {
+        for (int b = 1; b < 15; b++) if (BITRATE_TAB[b] == kbps) e->br_index = b;
+    }
+    if (e->sr_index < 0 || (e->vbr_q < 0 && !e->br_index)) return 0;
     e->channels = channels;
     e->sample_rate = sample_rate;
-    e->kbps = kbps;
+    e->kbps = (e->vbr_q >= 0) ? 0 : kbps;
     e->target = -1e9f;   /* set by the first frame */
-    /* ISO caps the decoder's input buffer at 7680 bits, frame included */
-    e->res_max = (7680 - 144 * kbps * 1000 / sample_rate * 8) / 8;
-    if (e->res_max > 511) e->res_max = 511;
-    if (e->res_max < 0) e->res_max = 0;
-    /* Lowpass by bitrate per stereo pair: the top octave costs more bits than it is worth */
-    static const int KBPS[12] = { 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
-    static const int CUT[12] = { 5500, 8000, 11000, 13000, 15000, 15500, 16000, 17500, 18500, 19500, 20000, 20500 };
-    int pair_kbps = (channels == 1) ? kbps * 2 : kbps, k = 0;
-    while (k < 11 && KBPS[k] < pair_kbps) k++;
-    float line = CUT[k] * 1152.0f / sample_rate;
-    e->lowpass_hz = CUT[k];
+    if (e->vbr_q >= 0) {
+        static const int VBR_QI[10]  = { -8, -4, 0, 4, 8, 12, 16, 20, 24, 30 };
+        static const int VBR_CUT[10] = { 20500, 20000, 19500, 19000, 18500, 17500, 16500, 15500, 14500, 13000 };
+        e->vbr_qi = VBR_QI[e->vbr_q];
+        e->lowpass_hz = VBR_CUT[e->vbr_q];
+    } else {
+        /* ISO caps the decoder's input buffer at 7680 bits, frame included */
+        e->res_max = (7680 - 144 * kbps * 1000 / sample_rate * 8) / 8;
+        if (e->res_max > 511) e->res_max = 511;
+        if (e->res_max < 0) e->res_max = 0;
+        /* Lowpass by bitrate per stereo pair: the top octave costs more bits than it is worth */
+        static const int KBPS[12] = { 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 };
+        static const int CUT[12] = { 5500, 8000, 11000, 13000, 15000, 15500, 16000, 17500, 18500, 19500, 20000, 20500 };
+        int pair_kbps = (channels == 1) ? kbps * 2 : kbps, k = 0;
+        while (k < 11 && KBPS[k] < pair_kbps) k++;
+        e->lowpass_hz = CUT[k];
+    }
+    float line = (float)e->lowpass_hz * 1152.0f / sample_rate;
     for (int i = 0; i < 576; i++) {
         float d = (float)i - (line - 8.0f);
         e->lowpass[i] = (d <= 0.0f) ? 1.0f : (d >= 8.0f) ? 0.0f : 0.5f + 0.5f * cosf((float)M_PI * d / 8.0f);
@@ -883,7 +917,7 @@ static uint16_t crc16_arc(uint16_t crc, const uint8_t *p, size_t n) {
  * tag, this one frame uses a bigger bitrate; decoders skip it either way. */
 static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
     int nch = e->channels, side_len = (nch == 1) ? 17 : 32, need = 4 + side_len + 120 + 36;
-    int br = e->br_index, size = 0;
+    int br = (e->br_index > 0) ? e->br_index : 1, size = 0;
     for (; br < 15; br++)
         if ((size = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate) >= need) break;
     if (br == 15) return;
@@ -896,8 +930,10 @@ static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
     /* the side info stays zero: no main data */
     uint16_t music_crc = 0;
     long bytes = size, pos = 0;
+    long *offs = (e->n_frames > 0) ? (long *)malloc(sizeof(long) * (size_t)e->n_frames) : NULL;
     for (int i = 0; i < e->n_frames; i++) {
         const Mp3OutFrame *o = &e->frames[i];
+        if (offs) offs[i] = bytes;
         music_crc = crc16_arc(music_crc, o->head, 4);
         music_crc = crc16_arc(music_crc, o->side, (size_t)o->side_len);
         music_crc = crc16_arc(music_crc, e->md + pos, (size_t)o->slot);
@@ -906,16 +942,25 @@ static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
     }
     long padding = (long)e->n_frames * 1152 - MP3ENC_DELAY - samples;
     uint8_t *p = fr + 4 + side_len, *l = p + 120;
-    memcpy(p, "Info", 4);                 /* "Xing" would say the bitrate varies */
+    memcpy(p, e->vbr_q >= 0 ? "Xing" : "Info", 4);
     put_be32(p + 4, 0x0F);                /* frames, bytes, seek table, quality */
     put_be32(p + 8, (uint32_t)e->n_frames);
     put_be32(p + 12, (uint32_t)bytes);
-    for (int i = 0; i < 100; i++) p[16 + i] = (uint8_t)(i * 256 / 100); /* constant bitrate: a straight line */
-    put_be32(p + 116, 0);
+    for (int i = 0; i < 100; i++) {
+        if (offs && e->n_frames > 0 && bytes > 0) {
+            int fi = (int)((long)i * e->n_frames / 100);
+            long v = offs[fi] * 256 / bytes;
+            p[16 + i] = (uint8_t)(v > 255 ? 255 : v);
+        } else {
+            p[16 + i] = (uint8_t)(i * 256 / 100);
+        }
+    }
+    free(offs);
+    put_be32(p + 116, e->vbr_q >= 0 ? (uint32_t)(100 - e->vbr_q * 10) : 0);
     memcpy(l, "MP3Player", 9);           /* the encoder */
-    l[9] = 0x01;                          /* tag revision 0, constant bitrate */
+    l[9] = (uint8_t)(e->vbr_q >= 0 ? 0x03 : 0x01); /* tag revision 0, VBR / CBR */
     l[10] = (uint8_t)(e->lowpass_hz / 100 > 255 ? 255 : e->lowpass_hz / 100);
-    l[20] = (uint8_t)(e->kbps > 255 ? 255 : e->kbps);
+    l[20] = (uint8_t)(e->vbr_q >= 0 ? 32 : (e->kbps > 255 ? 255 : e->kbps));
     l[21] = (uint8_t)(MP3ENC_DELAY >> 4);
     l[22] = (uint8_t)((MP3ENC_DELAY & 15) << 4 | (padding >> 8 & 15));
     l[23] = (uint8_t)(padding & 0xFF);

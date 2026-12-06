@@ -30,8 +30,13 @@ typedef struct {
     int side_len, slot;          /* slot: main data bytes this frame carries */
 } Mp3OutFrame;
 
+/* Pass MP3_VBR(q) (q = 0 best .. 9 smallest) as kbps for variable bitrate encoding */
+#define MP3_VBR(q) (-(1 + (q)))
+#define MP3_IS_VBR(kbps) ((kbps) < 0 && (kbps) >= -10)
+
 typedef struct {
     int channels, sample_rate, kbps, sr_index, br_index, res_max;
+    int vbr_q, vbr_qi;           /* VBR quality 0..9 (-1 for CBR), and its half-dB NMT target */
     Analysis ana[2];
     float lowpass[576];
     float in[2][1152 + 576];     /* a frame, and the next granule to look for attacks in */

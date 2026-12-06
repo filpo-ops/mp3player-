@@ -274,6 +274,44 @@ static void convert_metadata(void) {
     free(in);
 }
 
+/* VBR encoding: silence drops to 32 kbps, noisy sections ramp up, Xing header is
+ * written, and V2 uses a higher average bitrate than V6 on the same signal */
+static void mp3_vbr(void) {
+    long n = RATE * 2;
+    int32_t *in = make_signal(n, 2, 16);
+    const char *p2 = test_tmp("vbr_v2.mp3"), *p6 = test_tmp("vbr_v6.mp3");
+    write_file(p2, FMT_MP3, 2, 16, in, n, MP3_VBR(2), "Vbr Artist", "Vbr Song");
+    write_file(p6, FMT_MP3, 2, 16, in, n, MP3_VBR(6), "Vbr Artist", "Vbr Song");
+
+    Track t2, t6;
+    long got2, got6;
+    int32_t *out2 = read_file(p2, &t2, &got2);
+    int32_t *out6 = read_file(p6, &t6, &got6);
+    CHECK(out2 && got2 == n, "V2: %ld samples back, %ld in", got2, n);
+    CHECK(out6 && got6 == n, "V6: %ld samples back, %ld in", got6, n);
+    if (out2 && out6) {
+        int has_xing = 0;
+        for (size_t i = 0; i + 4 <= t2.size && i < 1024; i++)
+            if (!memcmp(t2.buf + i, "Xing", 4)) { has_xing = 1; break; }
+        CHECK(has_xing, "V2 starts with a Xing header");
+        int min_br = INT32_MAX, max_br = 0;
+        for (int f = 0; f < t2.mp3_frames; f++) {
+            Mp3FrameHeader h;
+            if (parse_frame_header(&t2.buf[t2.offsets[f]], &h)) {
+                if (h.bitrate < min_br) min_br = h.bitrate;
+                if (h.bitrate > max_br) max_br = h.bitrate;
+            }
+        }
+        CHECK(min_br == 32000 && max_br > min_br, "V2 frame bitrates vary: %d..%d bps", min_br, max_br);
+        CHECK(t2.size > t6.size, "V2 (%zu B, %d kbps) > V6 (%zu B, %d kbps)", t2.size, t2.kbps, t6.size, t6.kbps);
+    }
+    free(in);
+    free(out2);
+    free(out6);
+    track_free(&t2);
+    track_free(&t6);
+}
+
 int main(void) {
     init_dsp_tables();
     for (int ch = 1; ch <= 2; ch++) {
@@ -285,10 +323,13 @@ int main(void) {
     }
     mp3_round_trip(1, 96);
     mp3_round_trip(2, 192);
+    mp3_round_trip(2, MP3_VBR(2));
     mp3_timing(44100, 2, 192);
+    mp3_timing(44100, 2, MP3_VBR(2));
     mp3_timing(48000, 1, 32);
     mp3_timing(32000, 2, 128);
     mp3_attacks();
+    mp3_vbr();
     conversions();
     convert_metadata();
     return test_done("codecs");
