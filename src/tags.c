@@ -286,89 +286,149 @@ char *id3_lyrics(const ExtraTags *x, int sample_rate) {
     return text;
 }
 
+static int id3_has_unsync(const uint8_t *p, size_t len) {
+    for (size_t i = 0; i + 1 < len; i++)
+        if (p[i] == 0xFF && p[i + 1] == 0x00) return 1;
+    return 0;
+}
+
+static size_t id3_deunsync(const uint8_t *src, size_t len, uint8_t *dst) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        dst[n++] = src[i];
+        if (src[i] == 0xFF && i + 1 < len && src[i + 1] == 0x00) i++;
+    }
+    return n;
+}
+
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max,
                           char *title, size_t title_max, ExtraTags *x) {
     if (size < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
     int ver = data[3];
+    int tag_unsync = (data[5] & 0x80) != 0;
     size_t tag_end = 10 + id3_size(&data[6], 1) + ((data[5] & 0x10) ? 10 : 0);
     if (tag_end > size) tag_end = size;
 
-    size_t pos = 10;
-    if ((data[5] & 0x40) && ver >= 3 && pos + 4 <= tag_end)
-        pos += (ver == 4) ? id3_size(&data[pos], 1) : 4 + id3_size(&data[pos], 0);
+    /* In v2.2 / v2.3 the unsynchronisation flag applies to the whole tag body */
+    const uint8_t *src = data + 10;
+    size_t src_len = tag_end - 10;
+    uint8_t *whole_dec = NULL;
+    int borrows_ok = 1;
+    if (tag_unsync && ver <= 3 && id3_has_unsync(src, src_len)) {
+        whole_dec = (uint8_t *)malloc(src_len);
+        if (whole_dec) {
+            src_len = id3_deunsync(src, src_len, whole_dec);
+            src = whole_dec;
+            borrows_ok = 0; /* ExtraTags pointers must stay inside data[0..size) */
+        }
+    }
+
+    size_t pos = 0;
+    if ((data[5] & 0x40) && ver >= 3 && pos + 4 <= src_len)
+        pos += (ver == 4) ? id3_size(&src[pos], 1) : 4 + id3_size(&src[pos], 0);
 
     int id_len = (ver == 2) ? 3 : 4, hdr_len = (ver == 2) ? 6 : 10;
-    while (pos + hdr_len <= tag_end && data[pos] != 0) {
+    while (pos + hdr_len <= src_len && src[pos] != 0) {
         size_t fsize;
-        if (ver == 2) fsize = ((size_t)data[pos + 3] << 16) | ((size_t)data[pos + 4] << 8) | data[pos + 5];
-        else          fsize = id3_size(&data[pos + 4], ver == 4);
-        if (fsize == 0 || pos + hdr_len + fsize > tag_end) break;
-        const uint8_t *body = &data[pos + hdr_len];
-        if (!memcmp(&data[pos], ver == 2 ? "TT2" : "TIT2", id_len)) id3_text(body, fsize, title, title_max);
-        if (!memcmp(&data[pos], ver == 2 ? "TP1" : "TPE1", id_len)) id3_text(body, fsize, artist, artist_max);
-        if (!memcmp(&data[pos], ver == 2 ? "TT2" : "TIT2", id_len)) id3_text_utf8(body, fsize, x->title, sizeof(x->title));
-        if (!memcmp(&data[pos], ver == 2 ? "TP1" : "TPE1", id_len)) id3_text_utf8(body, fsize, x->artist, sizeof(x->artist));
-        if (!memcmp(&data[pos], ver == 2 ? "TAL" : "TALB", id_len)) id3_text_utf8(body, fsize, x->album, sizeof(x->album));
-        if (!memcmp(&data[pos], ver == 2 ? "TRK" : "TRCK", id_len)) {
-            char num[16];
-            id3_text(body, fsize, num, sizeof(num));
-            x->track_no = atoi(num);
-        }
-        if (!memcmp(&data[pos], ver == 2 ? "TXX" : "TXXX", id_len) && fsize >= 2 && body[0] <= 3) {
-            int enc = body[0];
-            size_t dlen = id3_string_end(enc, body + 1, fsize - 1);
-            if (1 + dlen < fsize) {
-                char desc[64], val[64];
-                size_t dn = 0, vn = 0;
-                id3_string(enc, body + 1, dlen, desc, &dn, sizeof(desc));
-                int is_tg = !strcasecmp(desc, "replaygain_track_gain");
-                int is_tp = !strcasecmp(desc, "replaygain_track_peak");
-                int is_ag = !strcasecmp(desc, "replaygain_album_gain");
-                int is_ap = !strcasecmp(desc, "replaygain_album_peak");
-                if (is_tg || is_tp || is_ag || is_ap) {
-                    id3_string(enc, body + 1 + dlen, fsize - 1 - dlen, val, &vn, sizeof(val));
-                    char *endp = NULL;
-                    float v = strtof(val, &endp);
-                    if (endp != val && isfinite(v)) {
-                        if (is_tg)                { x->replay_gain = v; x->has_replay_gain = 1; }
-                        else if (is_tp && v > 0)  { x->replay_peak = v; x->has_replay_peak = 1; }
-                        else if (is_ag)           { x->album_gain = v;  x->has_album_gain = 1; }
-                        else if (is_ap && v > 0)  { x->album_peak = v;  x->has_album_peak = 1; }
-                    }
+        if (ver == 2) fsize = ((size_t)src[pos + 3] << 16) | ((size_t)src[pos + 4] << 8) | src[pos + 5];
+        else          fsize = id3_size(&src[pos + 4], ver == 4);
+        if (fsize == 0 || pos + hdr_len + fsize > src_len) break;
+        const uint8_t *fid = &src[pos];
+        const uint8_t *body = &src[pos + hdr_len];
+        size_t blen = fsize;
+        uint8_t *frame_dec = NULL;
+        uint8_t small_dec[512];
+        int frame_borrows = borrows_ok;
+        int skip = 0;
+        if (ver == 4) {
+            uint8_t fl = src[pos + 9];
+            if (fl & 0x0C) skip = 1; /* compressed or encrypted */
+            if (!skip && (fl & 0x40)) { if (blen < 1) skip = 1; else { body++; blen--; } }
+            if (!skip && (fl & 0x01)) { if (blen < 4) skip = 1; else { body += 4; blen -= 4; } } /* data length indicator */
+            if (!skip && (tag_unsync || (fl & 0x02)) && id3_has_unsync(body, blen)) {
+                uint8_t *dst = (blen <= sizeof(small_dec)) ? small_dec : (frame_dec = (uint8_t *)malloc(blen));
+                if (dst) {
+                    blen = id3_deunsync(body, blen, dst);
+                    body = dst;
+                    frame_borrows = 0;
                 }
             }
+        } else if (ver == 3) {
+            uint8_t fl = src[pos + 9];
+            if (fl & 0xC0) skip = 1; /* compressed or encrypted */
+            if (!skip && (fl & 0x20)) { if (blen < 1) skip = 1; else { body++; blen--; } }
         }
-        if (!memcmp(&data[pos], "RVA2", id_len) && fsize >= 5) {
-            const uint8_t *p = body;
-            size_t rem = fsize;
-            while (rem > 0 && *p != 0) { p++; rem--; }
-            if (rem >= 5 && *p == 0) {
-                int album = (p - body == 5 && !strncasecmp((const char *)body, "album", 5));
-                p++; rem--;
-                if (p[0] == 1) {
-                    int16_t adj = (int16_t)(((uint16_t)p[1] << 8) | p[2]);
-                    float gain = (float)adj / 512.0f;
-                    if (album) { x->album_gain = gain; x->has_album_gain = 1; }
-                    else       { x->replay_gain = gain; x->has_replay_gain = 1; }
-                    int pbits = p[3];
-                    size_t pbytes = (size_t)(pbits + 7) / 8;
-                    if (pbits > 0 && pbits <= 32 && 4 + pbytes <= rem) {
-                        uint32_t raw = 0;
-                        for (size_t k = 0; k < pbytes; k++) raw = (raw << 8) | p[4 + k];
-                        float pk = (float)ldexp((double)raw, -(pbits - 1));
-                        if (pk > 0.0f && isfinite(pk)) {
-                            if (album) { x->album_peak = pk; x->has_album_peak = 1; }
-                            else       { x->replay_peak = pk; x->has_replay_peak = 1; }
+        if (!skip && blen > 0) {
+            if (!memcmp(fid, ver == 2 ? "TT2" : "TIT2", id_len)) id3_text(body, blen, title, title_max);
+            if (!memcmp(fid, ver == 2 ? "TP1" : "TPE1", id_len)) id3_text(body, blen, artist, artist_max);
+            if (!memcmp(fid, ver == 2 ? "TT2" : "TIT2", id_len)) id3_text_utf8(body, blen, x->title, sizeof(x->title));
+            if (!memcmp(fid, ver == 2 ? "TP1" : "TPE1", id_len)) id3_text_utf8(body, blen, x->artist, sizeof(x->artist));
+            if (!memcmp(fid, ver == 2 ? "TAL" : "TALB", id_len)) id3_text_utf8(body, blen, x->album, sizeof(x->album));
+            if (!memcmp(fid, ver == 2 ? "TRK" : "TRCK", id_len)) {
+                char num[16];
+                id3_text(body, blen, num, sizeof(num));
+                x->track_no = atoi(num);
+            }
+            if (!memcmp(fid, ver == 2 ? "TXX" : "TXXX", id_len) && blen >= 2 && body[0] <= 3) {
+                int enc = body[0];
+                size_t dlen = id3_string_end(enc, body + 1, blen - 1);
+                if (1 + dlen < blen) {
+                    char desc[64], val[64];
+                    size_t dn = 0, vn = 0;
+                    id3_string(enc, body + 1, dlen, desc, &dn, sizeof(desc));
+                    int is_tg = !strcasecmp(desc, "replaygain_track_gain");
+                    int is_tp = !strcasecmp(desc, "replaygain_track_peak");
+                    int is_ag = !strcasecmp(desc, "replaygain_album_gain");
+                    int is_ap = !strcasecmp(desc, "replaygain_album_peak");
+                    if (is_tg || is_tp || is_ag || is_ap) {
+                        id3_string(enc, body + 1 + dlen, blen - 1 - dlen, val, &vn, sizeof(val));
+                        char *endp = NULL;
+                        float v = strtof(val, &endp);
+                        if (endp != val && isfinite(v)) {
+                            if (is_tg)                { x->replay_gain = v; x->has_replay_gain = 1; }
+                            else if (is_tp && v > 0)  { x->replay_peak = v; x->has_replay_peak = 1; }
+                            else if (is_ag)           { x->album_gain = v;  x->has_album_gain = 1; }
+                            else if (is_ap && v > 0)  { x->album_peak = v;  x->has_album_peak = 1; }
                         }
                     }
                 }
             }
+            if (!memcmp(fid, "RVA2", id_len) && blen >= 5) {
+                const uint8_t *p = body;
+                size_t rem = blen;
+                while (rem > 0 && *p != 0) { p++; rem--; }
+                if (rem >= 5 && *p == 0) {
+                    int album = (p - body == 5 && !strncasecmp((const char *)body, "album", 5));
+                    p++; rem--;
+                    if (p[0] == 1) {
+                        int16_t adj = (int16_t)(((uint16_t)p[1] << 8) | p[2]);
+                        float gain = (float)adj / 512.0f;
+                        if (album) { x->album_gain = gain; x->has_album_gain = 1; }
+                        else       { x->replay_gain = gain; x->has_replay_gain = 1; }
+                        int pbits = p[3];
+                        size_t pbytes = (size_t)(pbits + 7) / 8;
+                        if (pbits > 0 && pbits <= 32 && 4 + pbytes <= rem) {
+                            uint32_t raw = 0;
+                            for (size_t k = 0; k < pbytes; k++) raw = (raw << 8) | p[4 + k];
+                            float pk = (float)ldexp((double)raw, -(pbits - 1));
+                            if (pk > 0.0f && isfinite(pk)) {
+                                if (album) { x->album_peak = pk; x->has_album_peak = 1; }
+                                else       { x->replay_peak = pk; x->has_replay_peak = 1; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (frame_borrows) {
+                if (!memcmp(fid, ver == 2 ? "PIC" : "APIC", id_len)) id3_picture(body, blen, ver == 2, x);
+                if (!memcmp(fid, ver == 2 ? "ULT" : "USLT", id_len) && !x->uslt) { x->uslt = body; x->uslt_len = blen; }
+                if (!memcmp(fid, ver == 2 ? "SLT" : "SYLT", id_len) && !x->sylt) { x->sylt = body; x->sylt_len = blen; }
+            }
         }
-        if (!memcmp(&data[pos], ver == 2 ? "PIC" : "APIC", id_len)) id3_picture(body, fsize, ver == 2, x);
-        if (!memcmp(&data[pos], ver == 2 ? "ULT" : "USLT", id_len) && !x->uslt) { x->uslt = body; x->uslt_len = fsize; }
-        if (!memcmp(&data[pos], ver == 2 ? "SLT" : "SYLT", id_len) && !x->sylt) { x->sylt = body; x->sylt_len = fsize; }
+        free(frame_dec);
         pos += hdr_len + fsize;
     }
+    free(whole_dec);
     return tag_end;
 }
 

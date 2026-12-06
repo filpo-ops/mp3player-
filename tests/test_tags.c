@@ -258,6 +258,33 @@ int main(void) {
     parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
     CHECK(!strcmp(title, "Keep V2") && !strcmp(x.title, "Keep V2"), "ID3v1 does not overwrite ID3v2");
 
+    /* ID3v2.3 tag-level unsynchronisation (0xFF 0x00 inserted after 0xFF in UTF-16 BOM) */
+    f.n = 0;
+    static const uint8_t cafe_raw[] = { 1, 0xFF, 0xFE, 'C', 0, 'a', 0, 'f', 0, 0xE9, 0 };
+    frame(&f, 3, "TIT2", cafe_raw, sizeof(cafe_raw));
+    Buf unsynced;
+    unsynced.n = 0;
+    for (size_t i = 0; i < f.n; i++) {
+        put_byte(&unsynced, f.b[i]);
+        if (f.b[i] == 0xFF && i + 1 < f.n && (f.b[i + 1] == 0x00 || (f.b[i + 1] & 0xE0) == 0xE0)) put_byte(&unsynced, 0x00);
+    }
+    finish(&t, 3, 0x80, &unsynced);
+    parse(&t, artist, title, &x, &end);
+    CHECK(end == t.n && !strcmp(title, "Cafe") && !strcmp(x.title, "Caf\xC3\xA9"),
+          "v2.3 unsync: '%s' / '%s'", title, x.title);
+
+    /* ID3v2.4 per-frame unsynchronisation + Data Length Indicator (flags 0x03) */
+    f.n = 0;
+    static const uint8_t dli_unsync[] = { 0, 0, 0, 11, 1, 0xFF, 0x00, 0xFE, 'O', 0, 'k', 0 };
+    put(&f, "TIT2", 4);
+    put_size(&f, sizeof(dli_unsync), 1);
+    put_byte(&f, 0);
+    put_byte(&f, 0x03); /* unsync + DLI */
+    put(&f, dli_unsync, sizeof(dli_unsync));
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "Ok") && !strcmp(x.title, "Ok"), "v2.4 frame unsync+DLI: '%s' / '%s'", title, x.title);
+
     /* The text helpers on their own */
     char out[16];
     text_utf8((const uint8_t *)"Na\xC3\xAFve \xE2\x80\x99s", 11, out, sizeof(out));
