@@ -606,8 +606,9 @@ int main(int argc, char *argv[]) {
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             Mp3FrameHeader hdr = g_eng.hdr;
             memcpy(&view, dec, sizeof(view));
-            if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
-            else            render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
+            if (gui.mode == 3) render_tui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused);
+            else if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
+            else                 render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
             last_frame = now;
             next_frame = now + (g_eng.paused ? 0.1 : 0.05);
             pthread_mutex_unlock(&g_lock);

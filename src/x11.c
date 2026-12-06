@@ -4,6 +4,7 @@
 #include "gui.h"
 #include "input.h"
 #include "playlist.h"
+#include "screen.h"
 #include "sound.h"
 
 /* ============================================================================
@@ -928,17 +929,10 @@ void gui_present(GuiWindow *win) {
             win->shm_sent = now_seconds();
         }
     } else if (win->mode == 3) {
-        printf("\033[H");
-        for (int ty = 0; ty < 20; ty++) {
-            for (int tx = 0; tx < 80; tx++) {
-                uint32_t c = g_fb[(PANEL_Y + ty * PANEL_H / 20) * GUI_W + PANEL_X + tx * PANEL_W / 80];
-                printf("\033[48;2;%d;%d;%dm ", (c >> 16) & 255, (c >> 8) & 255, c & 255);
-            }
-            printf("\033[0m\n");
+        if (g_tui_buf[0]) {
+            fwrite(g_tui_buf, 1, strlen(g_tui_buf), stdout);
+            fflush(stdout);
         }
-        printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
-        printf(" [Z] Sleep timer  [B] A-B loop  [ [ / ] ] Speed  [X] Crossfade\033[K\n");
-        fflush(stdout);
     }
 }
 
@@ -968,6 +962,16 @@ void gui_poll(GuiWindow *win) {
         ssize_t r;
         while ((r = read(STDIN_FILENO, &ch, 1)) == 1) {
             g_input_seen = 1;
+            if (ch == '\033') {
+                char seq[2];
+                if (read(STDIN_FILENO, &seq[0], 1) == 1 && seq[0] == '[' && read(STDIN_FILENO, &seq[1], 1) == 1) {
+                    if (seq[1] == 'A') set_volume(g_volume + 5);      /* Up */
+                    else if (seq[1] == 'B') set_volume(g_volume - 5); /* Down */
+                    else if (seq[1] == 'C') input_push(4);            /* Right */
+                    else if (seq[1] == 'D') input_push(3);            /* Left */
+                }
+                continue;
+            }
             if (ch == ' ') input_push(1);
             else if (ch == 'o' || ch == 'O') input_push(6);
             else if (ch == 'a' || ch == 'A') input_push(3);
