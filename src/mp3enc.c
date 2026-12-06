@@ -658,7 +658,7 @@ static void mp3enc_frame(Mp3Enc *e) {
         e->md = grown;
         e->md_cap = cap;
     }
-    memcpy(e->md + start, w->buf, w->len);
+    if (w->len) memcpy(e->md + start, w->buf, w->len);   /* a silent frame has no bits, and no buffer yet */
     e->data_end = start + (long)w->len;
 
     if (e->n_frames == e->cap_frames) {
