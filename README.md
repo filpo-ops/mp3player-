@@ -128,5 +128,5 @@ is shown in the title bar too, and the desktop's media controls can set it.
   converter reads Ogg Vorbis but does not write it.
 - Lyrics are drawn in the player's pixel fonts: accented letters lose their
   accents, and other scripts show as `?`.
-- The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
-  at the same bitrate it sounds worse than LAME.
+- The MP3 encoder has a simple psychoacoustic model but no short blocks yet, so
+  sharp attacks (drums, castanets) can smear into a faint pre-echo.

@@ -114,26 +114,194 @@ static void granule_write(BitWriter *w, const int ix[576], int sr_index, const G
     }
 }
 
-/* ix = nint((|xr| / step)^(3/4) - 0.0946), step = 2^((gain - 210) / 4); returns max |ix| */
-static int quantize(const float *xr34, const float *xr, int gain, int ix[576]) {
-    float istep = powf(2.0f, -0.1875f * (float)(gain - 210)), max = 0.0f;
-    for (int i = 0; i < 576; i++) {
-        float v = xr34[i] * istep;
-        if (v > 8206.5f) return 100000;
-        if (v > max) max = v;
-        int q = (int)(v + 0.4054f);
-        ix[i] = (xr[i] < 0.0f) ? -q : q;
+/* ---- Quantizing: ix = nint((|xr| / step)^(3/4) - 0.0946), step = 2^((u - 210) / 4) ---- */
+static float g_enc_pow43[8207];   /* ix^(4/3): what the decoder makes of a value */
+static float g_enc_step[256];     /* step, for gain u */
+static float g_enc_istep34[256];  /* step^(-3/4) */
+
+static void enc_tables(void) {
+    if (g_enc_step[255] != 0.0f) return;
+    for (int i = 0; i < 8207; i++) g_enc_pow43[i] = (float)pow((double)i, 4.0 / 3.0);
+    for (int u = 0; u < 256; u++) {
+        g_enc_step[u] = (float)pow(2.0, (u - 210) / 4.0);
+        g_enc_istep34[u] = (float)pow(2.0, -0.1875 * (u - 210));
     }
-    return (int)(max + 0.4054f);
 }
 
-/* Bits for all granules of a frame at one gain; INT32_MAX when it cannot be coded */
-static int frame_bits(Mp3Enc *e, float xr34[4][576], float xr[4][576], int slots, int gain) {
+/* Quantize lines [lo, hi) at gain u (into ix, when given); the noise energy that
+ * leaves, or -1 when a value would be too big to code */
+static float band_quantize(const float *xr, const float *xr34, int lo, int hi, int u, int *ix) {
+    float istep = g_enc_istep34[u], step = g_enc_step[u], noise = 0.0f;
+    for (int i = lo; i < hi; i++) {
+        float v = xr34[i] * istep;
+        if (v > 8206.5f) return -1.0f;
+        int q = (int)(v + 0.4054f);
+        float d = fabsf(xr[i]) - g_enc_pow43[q] * step;
+        noise += d * d;
+        if (ix) ix[i] = (xr[i] < 0.0f) ? -q : q;
+    }
+    return noise;
+}
+
+/* The coarsest gain at which band [lo, hi) stays within its allowed noise; floor
+ * when even that one is too noisy. floor leaves room for scalefactors to make
+ * the step up to four gains finer without a value growing too big. */
+static int band_gain(const float *xr, const float *xr34, int lo, int hi, float allowed, int floor) {
+    if (floor >= 255) return 255;
+    float top = band_quantize(xr, xr34, lo, hi, 255, NULL);
+    if (top >= 0.0f && top <= allowed) return 255;
+    int a = floor, b = 254;
+    while (a < b) {
+        int mid = (a + b + 1) / 2;
+        float n = band_quantize(xr, xr34, lo, hi, mid, NULL);
+        if (n >= 0.0f && n <= allowed) a = mid;
+        else b = mid - 1;
+    }
+    return a;
+}
+
+/* The bits of the scalefactors for each scalefac_compress: slen1 for bands 0 - 10, slen2 for 11 - 20 */
+static const uint8_t ENC_SLEN[16][2] = {
+    { 0, 0 }, { 0, 1 }, { 0, 2 }, { 0, 3 }, { 3, 0 }, { 1, 1 }, { 1, 2 }, { 1, 3 },
+    { 2, 1 }, { 2, 2 }, { 2, 3 }, { 3, 1 }, { 3, 2 }, { 3, 3 }, { 4, 2 }, { 4, 3 }
+};
+
+/* The threshold of hearing at f Hz, in dB SPL (Terhardt) */
+static double psy_ath_db(double f) {
+    double k = (f < 20.0 ? 20.0 : f) / 1000.0;
+    return 3.64 * pow(k, -0.8) - 6.5 * exp(-0.6 * (k - 3.3) * (k - 3.3)) + 0.001 * k * k * k * k;
+}
+
+static double psy_bark_of(double f) { return 13.0 * atan(0.00076 * f) + 3.5 * atan((f / 7500.0) * (f / 7500.0)); }
+
+/* The bands' Barks, the threshold of hearing in each (a full-scale sine is 96 dB and
+ * comes out of the filterbank with an energy of 1) and the spreading of masking
+ * from each band to each other (Schroeder: about 25 dB per Bark downwards, 10
+ * upwards) */
+static void psy_init(Mp3Enc *e) {
+    const int *sfb = SFB_LONG[e->sr_index];
+    double hz = e->sample_rate / 1152.0;
+    for (int b = 0; b < 22; b++) {
+        double lowest = 1e9;
+        for (int i = sfb[b]; i < sfb[b + 1]; i++) {
+            double a = psy_ath_db((i + 0.5) * hz);
+            if (a < lowest) lowest = a;
+        }
+        e->psy_ath[b] = (float)pow(10.0, (lowest - 96.0) / 10.0);
+        e->psy_bark[b] = (float)psy_bark_of((sfb[b] + sfb[b + 1]) * 0.5 * hz);
+    }
+    for (int b = 0; b < 22; b++)
+        for (int k = 0; k < 22; k++) {
+            double dz = e->psy_bark[b] - e->psy_bark[k] + 0.474;
+            double db = 15.81 + 7.5 * dz - 17.5 * sqrt(1.0 + dz * dz);
+            e->psy_spread[b][k] = (db < -60.0) ? 0.0f : (float)pow(10.0, db / 10.0);
+        }
+    for (int b = 0; b < 22; b++) {
+        float sum = 0.0f;
+        for (int k = 0; k < 22; k++) sum += e->psy_spread[b][k];
+        e->psy_norm[b] = 1.0f / sum;
+    }
+}
+
+/* How much noise energy each band of granule xr can hide, after ISO model 2: a
+ * tonal band masks noise 29 dB below itself, a noisy one 6 dB, and never less
+ * than a minimum that is strictest in the bass. Tonality comes from the
+ * spectral flatness of at least 16 lines around the band. The masking spreads
+ * to the neighbours (normalized, so a flat spectrum masks as much as one band
+ * alone), and a band's threshold may not more than double from the granule
+ * before, which keeps the noise down just ahead of a sudden attack. */
+static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float thr[22]) {
+    const int *sfb = SFB_LONG[e->sr_index];
+    float masker[22];
+    for (int b = 0; b < 22; b++) {
+        double sum = 0.0, wsum = 0.0, logs = 0.0;
+        for (int i = sfb[b]; i < sfb[b + 1]; i++) sum += (double)xr[i] * xr[i];
+        int lo = sfb[b], hi = sfb[b + 1];
+        while (hi - lo < 16) { if (lo > 0) lo--; if (hi < 576) hi++; }
+        for (int i = lo; i < hi; i++) {
+            double p = (double)xr[i] * xr[i] + 1e-12;
+            wsum += p;
+            logs += log(p);
+        }
+        /* spectral flatness: about -2.5 dB for noise, far below for a tone */
+        double flat_db = 10.0 / log(10.0) * (logs / (hi - lo) - log(wsum / (hi - lo)));
+        double tonal = (-flat_db - 3.0) / 12.0;
+        tonal = tonal < 0.0 ? 0.0 : tonal > 1.0 ? 1.0 : tonal;
+        double z = e->psy_bark[b];
+        double least = z < 2.5 ? 24.5 : z < 5.0 ? 20.0 : z < 6.5 ? 18.0 : z < 9.0 ? 12.0 : z < 10.0 ? 6.0 : z < 15.0 ? 3.0 : 0.0;
+        double offset_db = tonal * 29.0 + (1.0 - tonal) * 6.0;
+        if (offset_db < least) offset_db = least;
+        masker[b] = (float)(sum * pow(10.0, -offset_db / 10.0));
+    }
+    for (int b = 0; b < 22; b++) {
+        float t = 0.0f;
+        for (int k = 0; k < 22; k++) t += masker[k] * e->psy_spread[b][k];
+        t *= e->psy_norm[b];
+        if (prev[b] > 0.0f && t > 2.0f * prev[b]) t = 2.0f * prev[b];
+        prev[b] = t;
+        thr[b] = t > e->psy_ath[b] ? t : e->psy_ath[b];
+    }
+}
+
+/* Quantize slot s so that every band keeps within q times its threshold, with as
+ * few bits as the scalefactors allow: each band gets the coarsest gain that
+ * holds its noise down, the global gain is the coarsest any band can be brought
+ * down from, and the scalefactors make up the rest. The coarser scalefactor steps
+ * (scalefac_scale) are tried when the fine ones run out of range. Returns the
+ * granule's bits, or -1 when it cannot be coded. */
+static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34, const float thr[22],
+                            const int floor[22], float q) {
+    const int *sfb = SFB_LONG[e->sr_index];
+    int want[22], best = -1;
+    static int ix[576];
+    for (int b = 0; b < 22; b++) want[b] = band_gain(xr, xr34, sfb[b], sfb[b + 1], thr[b] * q, floor[b]);
+    for (int scale = 0; scale < 2; scale++) {
+        int m = scale ? 4 : 2, gain = want[21], sf[22] = { 0 }, maxed = 0;
+        for (int b = 0; b < 21; b++) {
+            int reach = want[b] + m * (b < 11 ? 15 : 7);
+            if (reach < gain) gain = reach;
+        }
+        int top[2] = { 0, 0 };
+        for (int b = 0; b < 21; b++) {
+            sf[b] = (gain > want[b]) ? (gain - want[b] + m - 1) / m : 0;
+            if (sf[b] > top[b > 10]) top[b > 10] = sf[b];
+            maxed |= sf[b] == (b < 11 ? 15 : 7);
+        }
+        int compress = -1, part2 = 0;
+        for (int c = 0; c < 16; c++)
+            if (top[0] < (1 << ENC_SLEN[c][0]) && top[1] < (1 << ENC_SLEN[c][1]) &&
+                (compress < 0 || 11 * ENC_SLEN[c][0] + 10 * ENC_SLEN[c][1] < part2)) {
+                compress = c;
+                part2 = 11 * ENC_SLEN[c][0] + 10 * ENC_SLEN[c][1];
+            }
+        int ok = 1;
+        for (int b = 0; b < 22 && ok; b++) ok = band_quantize(xr, xr34, sfb[b], sfb[b + 1], gain - m * sf[b], ix) >= 0.0f;
+        GranuleInfo g;
+        int bits = ok ? granule_bits(ix, e->sr_index, &g) : -1;
+        if (bits >= 0 && bits + part2 <= 4095 && (best < 0 || bits + part2 < best)) {
+            best = bits + part2;
+            g.part2_3_length = best;
+            g.global_gain = gain;
+            g.scalefac_compress = compress;
+            g.scalefac_scale = scale;
+            e->gi[s] = g;
+            memcpy(e->ix[s], ix, sizeof(ix));
+            memcpy(e->sf[s], sf, sizeof(sf));
+        }
+        if (!maxed) break;
+    }
+    return best;
+}
+
+/* Bits for all granules of a frame at noise-to-mask level qi (half dB); INT32_MAX
+ * when one cannot be coded */
+static int frame_bits(Mp3Enc *e, int slots, float xr[4][576], float xr34[4][576], float thr[4][22],
+                      int floor[4][22], int qi) {
+    float q = powf(10.0f, (float)qi * 0.05f);
     int total = 0;
     for (int s = 0; s < slots; s++) {
-        if (quantize(xr34[s], xr[s], gain, e->ix[s]) > 8206) return INT32_MAX;
-        int b = granule_bits(e->ix[s], e->sr_index, &e->gi[s]);
-        if (b < 0 || b > 4095) return INT32_MAX; /* part2_3_length is 12 bits */
+        int b = granule_quantize(e, s, xr[s], xr34[s], thr[s], floor[s], q);
+        if (b < 0) return INT32_MAX;
         total += b;
     }
     return total;
@@ -156,6 +324,10 @@ static void mp3enc_frame(Mp3Enc *e) {
                 }
         }
     }
+    /* What each band can hide, from left and right as heard; mid / side noise
+     * reaches both, so either gets the lower of the two */
+    static float thr[4][22];
+    for (int s = 0; s < slots; s++) psy_granule(e, xr[s], e->psy_prev[s % nch], thr[s]);
     int ms = 0;
     if (nch == 2) {
         double em = 0.0, es = 0.0;
@@ -172,12 +344,28 @@ static void mp3enc_frame(Mp3Enc *e) {
                 xr[gr * 2][i] = (l + r) * 0.70710678f;
                 xr[gr * 2 + 1][i] = (l - r) * 0.70710678f;
             }
+        for (int gr = 0; ms && gr < 2; gr++)
+            for (int b = 0; b < 22; b++) {
+                float lower = fminf(thr[gr * 2][b], thr[gr * 2 + 1][b]);
+                thr[gr * 2][b] = thr[gr * 2 + 1][b] = lower;
+            }
     }
-    for (int s = 0; s < slots; s++)
+    /* |xr|^(3/4), and per band the finest gain that keeps its biggest value codable
+     * with four gains to spare for the scalefactors */
+    static int floor_gain[4][22];
+    const int *sfb = SFB_LONG[e->sr_index];
+    for (int s = 0; s < slots; s++) {
         for (int i = 0; i < 576; i++) {
             float a = fabsf(xr[s][i]);
             xr34[s][i] = sqrtf(a * sqrtf(a));
         }
+        for (int b = 0; b < 22; b++) {
+            float big = 0.0f;
+            for (int i = sfb[b]; i < sfb[b + 1]; i++) if (xr34[s][i] > big) big = xr34[s][i];
+            int f = (big > 0.0f) ? (int)ceilf(210.0f + log2f(big / 8206.0f) / 0.1875f) + 4 : 255;
+            floor_gain[s][b] = f < 0 ? 0 : f > 255 ? 255 : f;
+        }
+    }
 
     /* Frame size with the padding byte spreading 44.1 kHz's fractional bytes */
     long num = 144L * e->kbps * 1000;
@@ -191,26 +379,29 @@ static void mp3enc_frame(Mp3Enc *e) {
     if (start < e->data_end) start = e->data_end;
     long avail = (e->slots_end + slot - start) * 8;
 
-    /* Finest gain that fits, then no finer than the running target so easy frames
-     * bank bytes for hard ones; the target drifts to keep the reservoir half full */
-    int lo = 0, hi = 255;
+    /* The least noise (as a level against the thresholds, in half dB, from -60 to
+     * +80 dB) that fits, then no less than the running target so easy frames bank
+     * bytes for hard ones; the target drifts to keep the reservoir half full */
+    int lo = -120, hi = 160;
     while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (frame_bits(e, xr34, xr, slots, mid) <= avail) hi = mid; else lo = mid + 1;
+        int mid = lo + (hi - lo) / 2;   /* (lo + hi) / 2 rounds the wrong way below zero */
+        if (frame_bits(e, slots, xr, xr34, thr, floor_gain, mid) <= avail) hi = mid; else lo = mid + 1;
     }
-    int gain = lo;
+    int level = lo;
     if (e->res_max > 0) {
-        if (e->target < 0.0f) e->target = (float)gain;
+        if (e->target < -1000.0f) e->target = (float)level;
         int t = (int)lroundf(e->target);
-        if (t > gain && frame_bits(e, xr34, xr, slots, t) <= avail) gain = t;
+        if (t > level && frame_bits(e, slots, xr, xr34, thr, floor_gain, t) <= avail) level = t;
     }
-    frame_bits(e, xr34, xr, slots, gain);
+    frame_bits(e, slots, xr, xr34, thr, floor_gain, level);
 
+    /* Main data: each granule's scalefactors, then its Huffman codes */
     BitWriter *w = &e->bw;
     w->len = 0;
     w->nacc = 0;
     for (int s = 0; s < slots; s++) {
-        e->gi[s].global_gain = gain;
+        const uint8_t *slen = ENC_SLEN[e->gi[s].scalefac_compress];
+        for (int b = 0; b < 21; b++) if (slen[b > 10]) bw_put(w, (uint32_t)e->sf[s][b], slen[b > 10]);
         granule_write(w, e->ix[s], e->sr_index, &e->gi[s]);
     }
     bw_align(w);
@@ -250,11 +441,13 @@ static void mp3enc_frame(Mp3Enc *e) {
         bw_put(&sw, (uint32_t)g->part2_3_length, 12);
         bw_put(&sw, (uint32_t)g->big_values, 9);
         bw_put(&sw, (uint32_t)g->global_gain, 8);
-        bw_put(&sw, 0, 4 + 1); /* scalefac_compress, window_switching */
+        bw_put(&sw, (uint32_t)g->scalefac_compress, 4);
+        bw_put(&sw, 0, 1);     /* window_switching */
         for (int r = 0; r < 3; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
         bw_put(&sw, (uint32_t)g->region0_count, 4);
         bw_put(&sw, (uint32_t)g->region1_count, 3);
-        bw_put(&sw, 0, 2); /* preflag, scalefac_scale */
+        bw_put(&sw, 0, 1);     /* preflag */
+        bw_put(&sw, (uint32_t)g->scalefac_scale, 1);
         bw_put(&sw, (uint32_t)g->count1table_select, 1);
     }
     memcpy(f->side, sw.buf, (size_t)side_len);
@@ -263,7 +456,7 @@ static void mp3enc_frame(Mp3Enc *e) {
 
     if (e->res_max > 0) {
         float fill = (float)(e->slots_end - e->data_end) / (float)e->res_max;
-        e->target += (fill > 0.8f) ? -0.25f : (fill < 0.4f) ? 0.25f : 0.0f;
+        e->target += (fill > 0.8f) ? -0.75f : (fill < 0.4f) ? 0.75f : 0.0f;
     }
 }
 
@@ -275,7 +468,7 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
     e->channels = channels;
     e->sample_rate = sample_rate;
     e->kbps = kbps;
-    e->target = -1.0f;
+    e->target = -1e9f;   /* set by the first frame */
     /* ISO caps the decoder's input buffer at 7680 bits, frame included */
     e->res_max = (7680 - 144 * kbps * 1000 / sample_rate * 8) / 8;
     if (e->res_max > 511) e->res_max = 511;
@@ -291,6 +484,8 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
         float d = (float)i - (line - 8.0f);
         e->lowpass[i] = (d <= 0.0f) ? 1.0f : (d >= 8.0f) ? 0.0f : 0.5f + 0.5f * cosf((float)M_PI * d / 8.0f);
     }
+    enc_tables();
+    psy_init(e);
     return 1;
 }
 
