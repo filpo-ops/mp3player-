@@ -156,6 +156,38 @@ static void mp3_timing(int rate, int channels, int kbps) {
     track_free(&t);
 }
 
+/* Bursts of noise after silence: short blocks keep the noise of each attack from
+ * running ahead of it. The 20 ms before each onset stay 40 dB under the burst
+ * (with long blocks only it was 27 to 36). */
+static void mp3_attacks(void) {
+    long gap = RATE / 2, len = RATE / 20, n = 4 * (gap + len) + gap;
+    int32_t *in = (int32_t *)calloc((size_t)(n * 2), sizeof(int32_t));
+    uint32_t seed = 7;
+    for (int k = 0; k < 4; k++)
+        for (long i = 0; i < len; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            long at = k * (gap + len) + gap + i;
+            in[at * 2] = in[at * 2 + 1] = ((int32_t)(seed >> 8) - (1 << 23)) / 2;
+        }
+    const char *path = test_tmp("bursts.mp3");
+    write_file(path, FMT_MP3, 2, 16, in, n, 192, "", "");
+    Track t;
+    long got;
+    int32_t *out = read_file(path, &t, &got);
+    CHECK(out && got == n, "bursts: %ld samples back, %ld in", got, n);
+    for (int k = 0; out && got == n && k < 4; k++) {
+        long on = k * (gap + len) + gap;
+        double before = 0.0, burst = 0.0;
+        for (long i = on - RATE / 50; i < on - 64; i++) before += (double)out[i * 2] * out[i * 2];
+        for (long i = on; i < on + len; i++) burst += (double)out[i * 2] * out[i * 2];
+        double db = 10 * log10((before / (RATE / 50 - 64) + 1.0) / (burst / len));
+        CHECK(db < -40.0, "bursts: %.1f dB of noise ahead of burst %d", db, k);
+    }
+    free(in);
+    free(out);
+    track_free(&t);
+}
+
 /* convert_file from one format to another keeps the samples (lossless) and the tags */
 static void conversions(void) {
     long n = RATE + 100;
@@ -194,6 +226,7 @@ int main(void) {
     mp3_timing(44100, 2, 192);
     mp3_timing(48000, 1, 32);
     mp3_timing(32000, 2, 128);
+    mp3_attacks();
     conversions();
     return test_done("codecs");
 }
