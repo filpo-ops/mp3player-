@@ -581,7 +581,7 @@ static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
         uint32_t req[6] = { 24 | (6u << 16), gui_active_wid(win), win->xdnd_selection, win->xdnd_uri_list, win->xdnd_prop, d[2] }; /* ConvertSelection */
         x11_send(win->x11_fd, req, sizeof(req));
     } else if (win->atom_delete && d[0] == win->atom_delete) {
-        g_gui_action = 5;
+        input_push(5);
     }
 }
 
@@ -847,7 +847,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
         req[7] = (uint32_t)win->depth | (2u << 8) | ((last ? 1u : 0u) << 16); /* ZPixmap; send a completion event */
         req[8] = win->shm_seg;
         req[9] = 0;
-        if (!x11_send(win->x11_fd, req, sizeof(req))) g_gui_action = 5; /* lost the X server */
+        if (!x11_send(win->x11_fd, req, sizeof(req))) input_push(5); /* lost the X server */
         return;
     }
     /* Through the socket: scaled, one drawn row (s window rows) per request, which
@@ -877,7 +877,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
             ok = x11_send(win->x11_fd, hdr, 24) && x11_send(win->x11_fd, rows, (size_t)w * s * s * 4);
         }
     }
-    if (!ok) g_gui_action = 5; /* lost the X server */
+    if (!ok) input_push(5); /* lost the X server */
 }
 
 void gui_present(GuiWindow *win) {
@@ -954,7 +954,7 @@ void gui_poll(GuiWindow *win) {
         for (;;) {
             ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen,
                              sizeof(win->inbuf) - win->inlen, MSG_DONTWAIT);
-            if (r == 0) { g_gui_action = 5; break; }
+            if (r == 0) { input_push(5); break; }
             if (r < 0) break;
             win->inlen += (int)r;
             int off = 0;
@@ -968,22 +968,22 @@ void gui_poll(GuiWindow *win) {
         ssize_t r;
         while ((r = read(STDIN_FILENO, &ch, 1)) == 1) {
             g_input_seen = 1;
-            if (ch == ' ') g_gui_action = 1;
-            else if (ch == 'o' || ch == 'O') g_gui_action = 6;
-            else if (ch == 'a' || ch == 'A') g_gui_action = 3;
-            else if (ch == 'd' || ch == 'D') g_gui_action = 4;
-            else if (ch == 'p' || ch == 'P') g_gui_action = 40;
-            else if (ch == 'n' || ch == 'N') g_gui_action = 41;
+            if (ch == ' ') input_push(1);
+            else if (ch == 'o' || ch == 'O') input_push(6);
+            else if (ch == 'a' || ch == 'A') input_push(3);
+            else if (ch == 'd' || ch == 'D') input_push(4);
+            else if (ch == 'p' || ch == 'P') input_push(40);
+            else if (ch == 'n' || ch == 'N') input_push(41);
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();
-            else if (ch == 'z' || ch == 'Z') g_gui_action = 60;
-            else if (ch == 'b' || ch == 'B') g_gui_action = 61;
-            else if (ch == '[') g_gui_action = 62;
-            else if (ch == ']') g_gui_action = 63;
-            else if (ch == 'x' || ch == 'X') g_gui_action = 64;
-            else if (ch == 'q' || ch == 'Q') g_gui_action = 5;
+            else if (ch == 'z' || ch == 'Z') input_push(60);
+            else if (ch == 'b' || ch == 'B') input_push(61);
+            else if (ch == '[') input_push(62);
+            else if (ch == ']') input_push(63);
+            else if (ch == 'x' || ch == 'X') input_push(64);
+            else if (ch == 'q' || ch == 'Q') input_push(5);
         }
         if (r == 0) win->stdin_eof = 1;
     }

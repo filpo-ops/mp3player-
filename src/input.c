@@ -13,7 +13,24 @@
 #include "sound.h"
 #include "track.h"
 
-int g_gui_action = 0;
+enum { ACTION_Q_CAP = 32 };
+static int g_act_q[ACTION_Q_CAP];
+static int g_act_head, g_act_tail;
+
+void input_push(int action) {
+    if (!action) return;
+    int next = (g_act_tail + 1) % ACTION_Q_CAP;
+    if (next == g_act_head) g_act_head = (g_act_head + 1) % ACTION_Q_CAP;
+    g_act_q[g_act_tail] = action;
+    g_act_tail = next;
+}
+
+int input_pop(void) {
+    if (g_act_head == g_act_tail) return 0;
+    int act = g_act_q[g_act_head];
+    g_act_head = (g_act_head + 1) % ACTION_Q_CAP;
+    return act;
+}
 
 /* Show a button pushed in for a few frames */
 static void gui_push(const GuiRect *r) {
@@ -23,7 +40,7 @@ static void gui_push(const GuiRect *r) {
 
 /* Fire an action and show its button pushed in */
 static void gui_press(const GuiRect *r, int action) {
-    g_gui_action = action;
+    input_push(action);
     gui_push(r);
 }
 
@@ -62,12 +79,12 @@ int handle_mouse_click(int button, int mx, int my) {
         if (g_bar_mode ? in_rect(&RB_VOL, mx, my) : (in_rect(&R_VOL, mx, my) || in_rect(&R_MUTE, mx, my)))
             set_volume(g_volume + (button == 4 ? 5 : -5));
         else
-            g_gui_action = (button == 4) ? 4 : 3;
+            input_push((button == 4) ? 4 : 3);
         return 1;
     }
     if (button == 3 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
         int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-        if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
+        if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
         return 1;
     }
     if (button != 1) return 1;
@@ -77,25 +94,25 @@ int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_HELP_PANEL, mx, my) || in_rect(&R_HELP, mx, my)) return 1;
     }
     if (g_bar_mode) {
-        if (in_rect(&RB_SEEK, mx, my)) { g_gui_action = 1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w; return 1; }
+        if (in_rect(&RB_SEEK, mx, my)) { input_push(1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w); return 1; }
         if (in_rect(&RB_PREV, mx, my))    { gui_press(&RB_PREV, 40); return 1; }
         if (in_rect(&RB_PLAY, mx, my))    { gui_press(&RB_PLAY, 1); return 1; }
         if (in_rect(&RB_NEXT, mx, my))    { gui_press(&RB_NEXT, 41); return 1; }
         if (in_rect(&RB_OPEN, mx, my))    { gui_press(&RB_OPEN, 6); return 1; }
         if (in_rect(&RB_RESTORE, mx, my)) { gui_press(&RB_RESTORE, 7); return 1; }
-        if (in_rect(&RB_CLOSE, mx, my))   { g_gui_action = 5; return 1; }
+        if (in_rect(&RB_CLOSE, mx, my))   { input_push(5); return 1; }
         return 0;
     }
     if (in_rect(&R_SEEK, mx, my)) {
         int pct = ((mx - R_SEEK.x) * 1000) / R_SEEK.w;
-        g_gui_action = 1000 + pct;
+        input_push(1000 + pct);
         return 1;
     }
     if (in_rect(&R_REPEAT, mx, my))  { gui_push(&R_REPEAT); cycle_repeat(); return 1; }
     if (in_rect(&R_SHUFFLE, mx, my)) { gui_push(&R_SHUFFLE); toggle_shuffle(); return 1; }
     if (in_rect(&R_MUTE, mx, my))    { gui_push(&R_MUTE); toggle_mute(); return 1; }
     if (in_rect(&R_VOL, mx, my))     { set_volume(volume_at(mx)); g_vol_drag = 1; return 1; }
-    if (g_albumart.ok && in_rect(&R_ART, mx, my)) { g_gui_action = 53; return 1; }
+    if (g_albumart.ok && in_rect(&R_ART, mx, my)) { input_push(53); return 1; }
     if (g_pl_open) {
         if (in_rect(&R_PL_CLOSE, mx, my)) { gui_press(&R_PL_CLOSE, 50); return 1; }
         if (in_rect(&R_PL_ADD, mx, my))   {
@@ -111,7 +128,7 @@ int handle_mouse_click(int button, int mx, int my) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
             if (row < g_pl_matched_n) {
                 int real_idx = g_pl_matches[row];
-                g_gui_action = (mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -real_idx - 1 : 2000 + real_idx;
+                input_push((mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -real_idx - 1 : 2000 + real_idx);
             }
             return 1;
         }
@@ -209,7 +226,7 @@ int handle_mouse_click(int button, int mx, int my) {
         }
         return 1;
     }
-    if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
+    if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { input_push(5); return 1; }
     if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
     if (in_rect(&R_HELP, mx, my))  { g_help_open = 1; return 1; }
     return 0;
@@ -403,24 +420,24 @@ void handle_key(uint32_t key) {
             if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
         }
         break;
-    case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
-    case 0xFF53:     g_gui_action = 4; break;                         /* Right = 5 s forward */
+    case 0xFF51:     input_push(3); break;                         /* Left = 5 s back */
+    case 0xFF53:     input_push(4); break;                         /* Right = 5 s forward */
     case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
     case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
     case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
     case 'c':        if (!bar) gui_press(&R_CONV, 8); break;
     case 'l':        if (!bar) gui_press(&R_LIST, 50); break;
-    case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
+    case 'a':        if (!bar && g_albumart.ok) input_push(53); break; /* Big cover */
     case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
         g_lyrics_open = !g_lyrics_open;
         if (g_lyrics_open && !bar) g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = 0;
         if (bar) osd_show(!g_lyrics_open ? "LYRICS OFF" : !g_lyrics.n ? "NO LYRICS" : g_lyrics.synced ? "LYRICS ON" : "LYRICS NOT SYNCED");
         break;
-    case 'z':        g_gui_action = 60; break;                        /* Sleep timer */
-    case 'b':        g_gui_action = 61; break;                        /* A-B loop */
-    case '[':        g_gui_action = 62; break;                        /* Slower */
-    case ']':        g_gui_action = 63; break;                        /* Faster */
-    case 'x':        g_gui_action = 64; break;                        /* Crossfade */
+    case 'z':        input_push(60); break;                        /* Sleep timer */
+    case 'b':        input_push(61); break;                        /* A-B loop */
+    case '[':        input_push(62); break;                        /* Slower */
+    case ']':        input_push(63); break;                        /* Faster */
+    case 'x':        input_push(64); break;                        /* Crossfade */
     case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
     case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
     case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
@@ -430,12 +447,12 @@ void handle_key(uint32_t key) {
     case 0xFFFF:     /* Delete: the list row under the pointer */
         if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
             int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-            if (row < g_pl_matched_n) g_gui_action = -g_pl_matches[row] - 1;
+            if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
         }
         break;
-    case 0x1008FF14: g_gui_action = 1; break;                         /* Media keys, when they reach us */
-    case 0x1008FF16: g_gui_action = 40; break;
-    case 0x1008FF17: g_gui_action = 41; break;
+    case 0x1008FF14: input_push(1); break;                         /* Media keys, when they reach us */
+    case 0x1008FF16: input_push(40); break;
+    case 0x1008FF17: input_push(41); break;
     case 0xFF1B:     /* Esc closes a panel, else quits */
         if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
         else if (g_pl_open && !bar) {
@@ -450,10 +467,10 @@ void handle_key(uint32_t key) {
         else if (g_eq_open && !bar) g_eq_open = 0;
         else if (g_lyrics_open && !bar) g_lyrics_open = 0;
         else if (g_albumart.ok && g_albumart.show_big && !bar) g_albumart.show_big = 0;
-        else g_gui_action = 5;
+        else input_push(5);
         break;
     case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */
-    case 'q':        g_gui_action = 5; break;
+    case 'q':        input_push(5); break;
     default: break;
     }
 }

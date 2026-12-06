@@ -272,12 +272,9 @@ int main(int argc, char *argv[]) {
         }
 
         const char *to_load = NULL;   /* a file to open, its folder becoming the list */
-        int step = 0;                 /* -1 / 1: to the previous / next list item */
-        int did_seek = 0;
-        int act = g_gui_action;
-        g_gui_action = 0;
-        if (act == 5) break;
-        if (act != 0) {
+        int did_seek = 0, quit = 0;
+        for (int act; (act = input_pop()) != 0; ) {
+            if (act == 5) { quit = 1; break; }
             int rate = trk->sample_rate > 0 ? trk->sample_rate : 44100;
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             int skip = (int)(5.0 * rate / 1152.0 + 0.5);
@@ -312,7 +309,10 @@ int main(int argc, char *argv[]) {
                 /* Like a CD player, PREV first goes back to the start of a track
                  * that has been playing for more than three seconds */
                 if (act == 40 && g_eng.cur_frame * 1152.0 / rate > 3.0) do_seek = 1;
-                else step = (act == 40) ? -1 : 1;
+                else {
+                    int dir = (act == 40) ? -1 : 1;
+                    engine_jump(pl_walk(dir, 0, 1), dir);
+                }
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
                 if (g_pl_open) {
@@ -400,6 +400,7 @@ int main(int argc, char *argv[]) {
                 did_seek = 1;
             }
         }
+        if (quit) break;
         if (g_seek_to >= 0.0 && trk->total_frames > 0) {
             int target = (int)((g_seek_to * trk->sample_rate + (double)trk->skip_start) / 1152.0);
             g_eng.cur_frame = seek_track(dec, trk, target);
@@ -489,8 +490,6 @@ int main(int argc, char *argv[]) {
             else osd_show("CANNOT READ THAT FILE");
             g_open_uri_path[0] = '\0';
         }
-
-        if (step) engine_jump(pl_walk(step, 0, 1), step);
 
         /* The sleep timer: as it goes off the sound fades out over 8 s, then pauses */
         if (g_eng.sleep_at > 0 && now >= g_eng.sleep_at) {
