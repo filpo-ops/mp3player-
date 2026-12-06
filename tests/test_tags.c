@@ -73,6 +73,29 @@ int main(void) {
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
 
+    /* TXXX ReplayGain in UTF-16 (with BOMs), and an unterminated frame right at EOF */
+    f.n = 0;
+    static const uint8_t rg16[] = {
+        0xFF, 0xFE, 'r', 0, 'e', 0, 'p', 0, 'l', 0, 'a', 0, 'y', 0, 'g', 0, 'a', 0, 'i', 0, 'n', 0,
+        '_', 0, 't', 0, 'r', 0, 'a', 0, 'c', 0, 'k', 0, '_', 0, 'g', 0, 'a', 0, 'i', 0, 'n', 0, 0, 0,
+        0xFF, 0xFE, '+', 0, '2', 0, '.', 0, '2', 0, '5', 0, ' ', 0, 'd', 0, 'B', 0
+    };
+    text(&f, 3, "TXXX", 1, rg16, sizeof(rg16));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain - 2.25f) < 0.01f, "UTF-16 TXXX ReplayGain: %d %.2f", x.has_replay_gain, x.replay_gain);
+
+    /* Unterminated TXXX followed by digits right past the frame must not read past fsize */
+    f.n = 0;
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0-3", 24);
+    finish(&t, 3, 0, &f);
+    uint8_t *exact_buf = (uint8_t *)malloc(t.n);
+    memcpy(exact_buf, t.b, t.n);
+    memset(&x, 0, sizeof(x));
+    parse_id3v2(exact_buf, t.n, artist, 64, title, 64, &x);
+    free(exact_buf);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain + 3.0f) < 0.01f, "unterminated TXXX ReplayGain: %d %.2f", x.has_replay_gain, x.replay_gain);
+
     /* v2.4: syncsafe frame sizes, UTF-8 and big-endian UTF-16 without a BOM */
     f.n = 0;
     text(&f, 4, "TIT2", 3, "\xE2\x99\xAA Song", 8);

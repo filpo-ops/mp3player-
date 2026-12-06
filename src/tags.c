@@ -314,16 +314,19 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             id3_text(body, fsize, num, sizeof(num));
             x->track_no = atoi(num);
         }
-        if (!memcmp(&data[pos], ver == 2 ? "TXX" : "TXXX", id_len) && fsize >= 2) {
-            uint8_t enc = body[0];
-            if (enc == 0 || enc == 3) {
-                const char *desc = (const char *)body + 1;
-                size_t dlen = 0;
-                while (1 + dlen < fsize && desc[dlen]) dlen++;
-                if (1 + dlen + 1 < fsize) {
-                    const char *val = desc + dlen + 1;
-                    if (!strcasecmp(desc, "replaygain_track_gain") || !strcasecmp(desc, "REPLAYGAIN_TRACK_GAIN")) {
-                        x->replay_gain = (float)atof(val);
+        if (!memcmp(&data[pos], ver == 2 ? "TXX" : "TXXX", id_len) && fsize >= 2 && body[0] <= 3) {
+            int enc = body[0];
+            size_t dlen = id3_string_end(enc, body + 1, fsize - 1);
+            if (1 + dlen < fsize) {
+                char desc[64], val[64];
+                size_t dn = 0, vn = 0;
+                id3_string(enc, body + 1, dlen, desc, &dn, sizeof(desc));
+                if (!strcasecmp(desc, "replaygain_track_gain")) {
+                    id3_string(enc, body + 1 + dlen, fsize - 1 - dlen, val, &vn, sizeof(val));
+                    char *endp = NULL;
+                    float rg = strtof(val, &endp);
+                    if (endp != val && isfinite(rg)) {
+                        x->replay_gain = rg;
                         x->has_replay_gain = 1;
                     }
                 }
