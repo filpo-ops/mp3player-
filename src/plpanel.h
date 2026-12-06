@@ -21,9 +21,11 @@ extern char g_pl_filter[64];
 extern int g_pl_filtering;
 extern int *g_pl_matches;
 extern int g_pl_matched_n;
+extern int g_pl_sel;
 
 void pl_update_filter(void);
 void pl_clamp_scroll(void);
+void pl_select_current(void);
 void gui_playlist(int cur_sec);
 
 #endif

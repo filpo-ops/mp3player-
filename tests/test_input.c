@@ -70,6 +70,22 @@ int main(void) {
     handle_drag(1);
     CHECK(g_pl.scroll == 20 - PL_ROWS, "playlist scrollbar drag clamps at bottom (%d)", g_pl.scroll);
     handle_release();
+
+    /* Playlist keyboard navigation: Up/Down/End/Enter/Delete */
+    g_mouse_x = g_mouse_y = -1;
+    g_pl.scroll = 0;
+    g_pl_sel = 0;
+    handle_key(0xFF54); /* Down -> 1 */
+    handle_key(0xFF54); /* Down -> 2 */
+    CHECK(g_pl_sel == 2, "playlist Down moves selection to 2 (%d)", g_pl_sel);
+    handle_key(0xFF0D); /* Enter -> play item 2 */
+    CHECK(input_pop() == 2002, "playlist Enter queues item 2");
+    handle_key(0xFF57); /* End -> 19 */
+    CHECK(g_pl_sel == 19 && g_pl.scroll == 20 - PL_ROWS, "playlist End jumps to last row (%d, scroll %d)", g_pl_sel, g_pl.scroll);
+    handle_key(0xFFFF); /* Delete -> remove item 19 */
+    CHECK(input_pop() == -20, "playlist Delete removes selected row");
+    handle_key(0xFF50); /* Home -> 0 */
+    CHECK(g_pl_sel == 0 && g_pl.scroll == 0, "playlist Home returns to top");
     g_pl_open = 0;
     pl_clear();
 

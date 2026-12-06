@@ -228,6 +228,8 @@ int handle_mouse_click(int button, int mx, int my) {
         g_pl_open = !g_pl_open;
         if (g_pl_open) {
             g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+            pl_update_filter();
+            pl_select_current();
             pl_show_current();
         }
         return 1;
@@ -333,20 +335,21 @@ void handle_key(uint32_t key) {
         }
         if (key == 0xFF0D) { /* Enter */
             if (g_pl_matched_n > 0) {
-                int real_idx = g_pl_matches[0];
-                pl_set_cur(real_idx);
-                if (engine_jump(real_idx, 0)) g_eng.paused = 0;
+                int pick = (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) ? g_pl_sel : 0;
+                input_push(2000 + g_pl_matches[pick]);
             }
             g_pl_filtering = 0;
             return;
         }
         if (key == 0xFF52) { /* Up */
-            if (g_pl.scroll > 0) g_pl.scroll--;
+            if (g_pl_sel > 0) g_pl_sel--;
+            else if (g_pl_matched_n > 0) g_pl_sel = 0;
+            if (g_pl_sel >= 0 && g_pl_sel < g_pl.scroll) g_pl.scroll = g_pl_sel;
             return;
         }
         if (key == 0xFF54) { /* Down */
-            int top = g_pl_matched_n - PL_ROWS;
-            if (g_pl.scroll < top) g_pl.scroll++;
+            if (g_pl_sel + 1 < g_pl_matched_n) g_pl_sel++;
+            if (g_pl_sel >= g_pl.scroll + PL_ROWS) g_pl.scroll = g_pl_sel - PL_ROWS + 1;
             return;
         }
         if (key >= 32 && key <= 126) {
@@ -355,11 +358,55 @@ void handle_key(uint32_t key) {
                 g_pl_filter[flen] = (char)key;
                 g_pl_filter[flen + 1] = '\0';
                 g_pl.scroll = 0;
+                g_pl_sel = 0;
                 pl_update_filter();
             }
             return;
         }
         return;
+    }
+
+    if (g_pl_open && !bar && g_pl_matched_n > 0) {
+        if (key == 0xFF52) { /* Up */
+            if (g_pl_sel < 0) pl_select_current();
+            else if (g_pl_sel > 0) g_pl_sel--;
+            if (g_pl_sel < g_pl.scroll) g_pl.scroll = g_pl_sel;
+            return;
+        }
+        if (key == 0xFF54) { /* Down */
+            if (g_pl_sel < 0) pl_select_current();
+            else if (g_pl_sel + 1 < g_pl_matched_n) g_pl_sel++;
+            if (g_pl_sel >= g_pl.scroll + PL_ROWS) g_pl.scroll = g_pl_sel - PL_ROWS + 1;
+            return;
+        }
+        if (key == 0xFF50) { /* Home */
+            g_pl_sel = 0;
+            g_pl.scroll = 0;
+            return;
+        }
+        if (key == 0xFF57) { /* End */
+            g_pl_sel = g_pl_matched_n - 1;
+            g_pl.scroll = g_pl_matched_n - PL_ROWS;
+            pl_clamp_scroll();
+            return;
+        }
+        if (key == 0xFF55) { /* PageUp */
+            g_pl.scroll -= PL_ROWS;
+            pl_clamp_scroll();
+            g_pl_sel = g_pl.scroll;
+            return;
+        }
+        if (key == 0xFF56) { /* PageDown */
+            g_pl.scroll += PL_ROWS;
+            pl_clamp_scroll();
+            g_pl_sel = g_pl.scroll;
+            return;
+        }
+        if (key == 0xFF0D) { /* Enter: play selected row */
+            if (g_pl_sel < 0) pl_select_current();
+            if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) input_push(2000 + g_pl_matches[g_pl_sel]);
+            return;
+        }
     }
 
     if (g_fbrowse.open && !bar) {
@@ -490,10 +537,14 @@ void handle_key(uint32_t key) {
     case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
     case 0xFF55:     if (g_pl_open) { g_pl.scroll -= PL_ROWS; pl_clamp_scroll(); } break; /* Page Up */
     case 0xFF56:     if (g_pl_open) { g_pl.scroll += PL_ROWS; pl_clamp_scroll(); } break; /* Page Down */
-    case 0xFFFF:     /* Delete: the list row under the pointer */
-        if (g_pl_open && !bar && in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
-            int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-            if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
+    case 0xFFFF:     /* Delete: row under the pointer, else the keyboard selection */
+        if (g_pl_open && !bar) {
+            if (in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
+                int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+                if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
+            } else if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) {
+                input_push(-g_pl_matches[g_pl_sel] - 1);
+            }
         }
         break;
     case 0x1008FF14: input_push(1); break;                         /* Media keys, when they reach us */

@@ -16,6 +16,13 @@ char g_pl_filter[64] = "";
 int g_pl_filtering = 0;
 int *g_pl_matches = NULL;
 int g_pl_matched_n = 0;
+int g_pl_sel = -1;
+
+void pl_select_current(void) {
+    g_pl_sel = g_pl_matched_n > 0 ? 0 : -1;
+    for (int i = 0; i < g_pl_matched_n; i++)
+        if (g_pl_matches[i] == g_pl.cur) { g_pl_sel = i; break; }
+}
 
 void pl_update_filter(void) {
     if (!g_pl_matches || g_pl.cap > 0) {
@@ -37,6 +44,8 @@ void pl_update_filter(void) {
     int top = g_pl_matched_n - PL_ROWS;
     if (g_pl.scroll > top) g_pl.scroll = top;
     if (g_pl.scroll < 0) g_pl.scroll = 0;
+    if (g_pl_matched_n == 0) g_pl_sel = -1;
+    else if (g_pl_sel >= g_pl_matched_n) g_pl_sel = g_pl_matched_n - 1;
 }
 
 void pl_clamp_scroll(void) {
@@ -87,10 +96,11 @@ void gui_playlist(int cur_sec) {
         int i = g_pl_matches[g_pl.scroll + r], y = R_PL_LIST.y + r * PL_ROW_H;
         const PlItem *it = &g_pl.it[i];
         GuiRect row = { R_PL_LIST.x, y, R_PL_LIST.w, PL_ROW_H };
-        int here = gui_hover(&row), cur = (i == g_pl.cur);
+        int here = gui_hover(&row), cur = (i == g_pl.cur), sel = (g_pl.scroll + r == g_pl_sel);
         if (cur) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
-        else if (here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
-        uint32_t ink = it->bad ? C_RED : cur ? C_YELLOW : here ? C_WHITE : C_ICE;
+        else if (sel || here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
+        if (sel) gui_rect(row.x + 2, y + 2, 2, PL_ROW_H - 4, C_CYAN);
+        uint32_t ink = it->bad ? C_RED : cur ? C_YELLOW : (sel || here) ? C_WHITE : C_ICE;
 
         snprintf(num, sizeof(num), "%d", i + 1);
         if (cur) {
