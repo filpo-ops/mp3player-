@@ -306,6 +306,31 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     win->bar_wid = res_base | 3;
     win->root   = root_win;
 
+    /* Monitor rectangles (RandR 1.5 GetMonitors), so the top bar goes to the top
+     * of the monitor the player is on rather than the top of the whole desktop.
+     * Asked first: how big the windows can be depends on them. */
+    win->n_mon = 0;
+    uint8_t randr = x11_query_extension(fd, "RANDR");
+    uint32_t version[3] = { randr | (0u << 8) | (3u << 16), 1, 5 }; /* RRQueryVersion 1.5 */
+    uint8_t rep[32];
+    if (randr && x11_send(fd, version, sizeof(version)) && x11_recv_all(fd, rep, 32) && rep[0] == 1 &&
+        *(uint32_t *)&rep[8] == 1 && *(uint32_t *)&rep[12] >= 5) {
+        uint32_t get[3] = { randr | (42u << 8) | (3u << 16), root_win, 1 }; /* RRGetMonitors, active only */
+        if (x11_send(fd, get, sizeof(get)) && x11_recv_all(fd, rep, 32) && rep[0] == 1) {
+            size_t extra = (size_t)(*(uint32_t *)&rep[4]) * 4;
+            uint8_t *body = (uint8_t *)malloc(extra + 1);
+            if (body && x11_recv_all(fd, body, extra)) {
+                int count = (int)*(uint32_t *)&rep[12];
+                size_t off = 0;
+                for (int m = 0; m < count && win->n_mon < 8 && off + 24 <= extra; m++) {
+                    memcpy(win->mon[win->n_mon++], body + off + 8, 4 * sizeof(int16_t));
+                    off += 24 + 4 * (size_t)*(uint16_t *)&body[off + 6];
+                }
+            }
+            free(body);
+        }
+    }
+
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
     uint32_t events = 0x00008065; /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
@@ -396,29 +421,6 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     if (xdnd_aware) {
         x11_set_property(win, win->wid, xdnd_aware, 4 /* ATOM */, 32, &xdnd_version, 1);
         x11_set_property(win, win->bar_wid, xdnd_aware, 4 /* ATOM */, 32, &xdnd_version, 1);
-    }
-
-    /* Monitor rectangles (RandR 1.5 GetMonitors), so the top bar goes to the top
-     * of the monitor the player is on rather than the top of the whole desktop */
-    uint8_t randr = x11_query_extension(fd, "RANDR");
-    uint32_t version[3] = { randr | (0u << 8) | (3u << 16), 1, 5 }; /* RRQueryVersion 1.5 */
-    uint8_t rep[32];
-    if (randr && x11_send(fd, version, sizeof(version)) && x11_recv_all(fd, rep, 32) && rep[0] == 1 &&
-        *(uint32_t *)&rep[8] == 1 && *(uint32_t *)&rep[12] >= 5) {
-        uint32_t get[3] = { randr | (42u << 8) | (3u << 16), root_win, 1 }; /* RRGetMonitors, active only */
-        if (x11_send(fd, get, sizeof(get)) && x11_recv_all(fd, rep, 32) && rep[0] == 1) {
-            size_t extra = (size_t)(*(uint32_t *)&rep[4]) * 4;
-            uint8_t *body = (uint8_t *)malloc(extra + 1);
-            if (body && x11_recv_all(fd, body, extra)) {
-                int count = (int)*(uint32_t *)&rep[12];
-                size_t off = 0;
-                for (int m = 0; m < count && win->n_mon < 8 && off + 24 <= extra; m++) {
-                    memcpy(win->mon[win->n_mon++], body + off + 8, 4 * sizeof(int16_t));
-                    off += 24 + 4 * (size_t)*(uint16_t *)&body[off + 6];
-                }
-            }
-            free(body);
-        }
     }
 
     /* MapWindow waits for the first frame, so the shape is in place before it shows */
