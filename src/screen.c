@@ -89,7 +89,9 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     char modes[64];
     modes_text(modes, sizeof(modes));
     if (modes[0]) {
-        gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+        /* the small font when the big one would run under the buttons */
+        if (ox + 48 + 11 * 9 + TEXT_W(modes, 1) < R_HELP.x - 6) gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+        else                                                    gui_small(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW);
     } else {
         gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
         for (int i = 0; i < 6; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
