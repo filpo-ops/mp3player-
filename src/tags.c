@@ -372,3 +372,47 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
     return tag_end;
 }
 
+static size_t id3v1_len(const uint8_t *p, size_t max) {
+    size_t n = 0;
+    while (n < max && p[n]) n++;
+    while (n > 0 && p[n - 1] == ' ') n--;
+    return n;
+}
+
+int parse_id3v1(const uint8_t *data, size_t size, char *artist, size_t artist_max,
+                char *title, size_t title_max, ExtraTags *x) {
+    if (size < 128) return 0;
+    const uint8_t *t = data + size - 128;
+    if (t[0] != 'T' || t[1] != 'A' || t[2] != 'G') return 0;
+    size_t tl = id3v1_len(t + 3, 30), al = id3v1_len(t + 33, 30), bl = id3v1_len(t + 63, 30);
+    if (!title[0] && tl) {
+        size_t n = 0;
+        for (size_t i = 0; i < tl; i++) ascii_put(title, &n, title_max, t[3 + i]);
+        ascii_end(title, n);
+    }
+    if (!artist[0] && al) {
+        size_t n = 0;
+        for (size_t i = 0; i < al; i++) ascii_put(artist, &n, artist_max, t[33 + i]);
+        ascii_end(artist, n);
+    }
+    if (x) {
+        if (!x->title[0] && tl) {
+            size_t n = 0;
+            for (size_t i = 0; i < tl; i++) if (!utf8_put(x->title, &n, sizeof(x->title), t[3 + i])) break;
+            x->title[n] = '\0';
+        }
+        if (!x->artist[0] && al) {
+            size_t n = 0;
+            for (size_t i = 0; i < al; i++) if (!utf8_put(x->artist, &n, sizeof(x->artist), t[33 + i])) break;
+            x->artist[n] = '\0';
+        }
+        if (!x->album[0] && bl) {
+            size_t n = 0;
+            for (size_t i = 0; i < bl; i++) if (!utf8_put(x->album, &n, sizeof(x->album), t[63 + i])) break;
+            x->album[n] = '\0';
+        }
+        if (x->track_no == 0 && t[125] == 0 && t[126] != 0) x->track_no = t[126];
+    }
+    return 1;
+}
+

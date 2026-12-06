@@ -785,6 +785,7 @@ void pl_probe(PlItem *it) {
                 pos += 4 + len;
             }
         } else if (format_from_path(it->path) == FMT_MP3) {
+            parse_id3v1(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
             /* The first frame: a Xing tag gives the exact length, its bitrate a good guess */
             size_t lim = (size - pos > 262144) ? pos + 262144 : size;
             Mp3FrameHeader h;

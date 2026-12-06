@@ -569,6 +569,7 @@ static int mp3_open(Track *t) {
     size_t file_size = t->size;
     if (file_size < 128) return 0;
     size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags);
+    if (parse_id3v1(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags)) file_size -= 128;
     size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
     if (!offs) return 0;
     int count = 0, in_sync = 0, delay = -1, padding = -1;

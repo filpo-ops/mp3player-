@@ -238,6 +238,26 @@ int main(void) {
     parse(&t, artist, title, &x, &end);
     CHECK(end == 0, "not a tag: end %zu", end);
 
+    /* ID3v1.1 fallback at the end of a file, without overwriting ID3v2 fields */
+    uint8_t v1[128];
+    memset(v1, ' ', sizeof(v1));
+    memcpy(v1, "TAG", 3);
+    memcpy(v1 + 3, "Caf\xE9", 4);
+    memcpy(v1 + 33, "Bj\xF6rk", 5);
+    memcpy(v1 + 63, "Debut", 5);
+    v1[125] = 0;
+    v1[126] = 7;
+    memset(&x, 0, sizeof(x));
+    artist[0] = title[0] = '\0';
+    CHECK(parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x), "ID3v1.1 recognized");
+    CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "ID3v1 ASCII: '%s' / '%s'", title, artist);
+    CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk") && !strcmp(x.album, "Debut") && x.track_no == 7,
+          "ID3v1 UTF-8: '%s' / '%s' / '%s' #%d", x.title, x.artist, x.album, x.track_no);
+    snprintf(title, sizeof(title), "Keep V2");
+    snprintf(x.title, sizeof(x.title), "Keep V2");
+    parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
+    CHECK(!strcmp(title, "Keep V2") && !strcmp(x.title, "Keep V2"), "ID3v1 does not overwrite ID3v2");
+
     /* The text helpers on their own */
     char out[16];
     text_utf8((const uint8_t *)"Na\xC3\xAFve \xE2\x80\x99s", 11, out, sizeof(out));
