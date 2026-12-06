@@ -415,9 +415,10 @@ void handle_key(uint32_t key) {
     case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
     case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
     case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
-    case 'y':        /* Lyrics */
+    case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
         g_lyrics_open = !g_lyrics_open;
         if (g_lyrics_open && !bar) g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = 0;
+        if (bar) osd_show(!g_lyrics_open ? "LYRICS OFF" : !g_lyrics.n ? "NO LYRICS" : g_lyrics.synced ? "LYRICS ON" : "LYRICS NOT SYNCED");
         break;
     case 'z':        g_gui_action = 60; break;                        /* Sleep timer */
     case 'b':        g_gui_action = 61; break;                        /* A-B loop */

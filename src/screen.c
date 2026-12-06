@@ -33,6 +33,12 @@ static void modes_text(char *out, size_t max) {
     (void)n;
 }
 
+/* How far into its file the track is, in seconds: synced lyrics are timed from
+ * the start of the file, which a CUE sheet's track is not */
+static double file_seconds(const Track *trk, int cur_frame, int rate) {
+    return (trk->base + (trk->skip_start - trk->whole_skip) + cur_frame * 1152.0) / rate;
+}
+
 /* Where the A-B loop's ends fall on the seek bar, 0 to 1; -1 when not set */
 static void loop_ends(int total_frames, float *a, float *b) {
     int on = g_eng.loop_state && total_frames > 0;
@@ -166,9 +172,7 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     if (g_help_open) {
         gui_help();
     } else if (g_lyrics_open) {
-        /* synced lines are timed from the start of the file, which a CUE sheet's track is not */
-        double into = (trk->base + (trk->skip_start - trk->whole_skip) + cur_frame * 1152.0) / rate;
-        gui_lyrics(into, total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
+        gui_lyrics(file_seconds(trk, cur_frame, rate), total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
     } else if (g_conv.open) {
         gui_converter(trk, tick);
     } else if (g_pl_open) {
@@ -321,7 +325,18 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
 
     int rate = sample_rate ? sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    /* With lyrics on, the line being sung stands in for the title */
+    int sung = (g_lyrics_open && g_lyrics.synced) ? lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate)) : -1;
+    char line[128] = "";
+    if (sung >= 0) text_utf8((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
+    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space, with an ellipsis */
+        int cut = 364 / 6 - 3;
+        while (cut > 30 && line[cut] != ' ') cut--;
+        snprintf(line + cut, sizeof(line) - (size_t)cut, "...");
+    }
     if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
+    else if (line[0] && TEXT_W(line, 1) <= 364) gui_text(164, 9, line, C_YELLOW, 1);
+    else if (line[0]) gui_small(164, 9, line, C_YELLOW);
     else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
     float loop_a, loop_b;
     loop_ends(total_frames, &loop_a, &loop_b);

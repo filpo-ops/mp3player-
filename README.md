@@ -92,7 +92,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
 | C | Converter |
 | A | Big cover view |
-| Y | Lyrics |
+| Y | Lyrics (in the mini bar: the line being sung, in place of the title) |
 | M | Switch between the player and the mini bar |
 | ? or F1 | The keys, over the player (also the ? button in the title bar; any key or click closes them) |
 | Esc | Close the open panel, or quit |
