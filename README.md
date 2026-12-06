@@ -22,13 +22,17 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   stands in for the file it splits, so opening either gives the tracks.
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
-  changed.
+  changed. MP3s start with an Info frame giving the encoder delay and padding,
+  so they play back at exactly their length and join without gaps.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
   curve, ReplayGain, a 5-band equalizer with presets and a short fade-in after
   seeks. A sound device that only takes 16 bits gets TPDF dither.
 - **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
+- **Lyrics:** synced (LRC) or plain, from a `song.lrc` beside `song.mp3` or from
+  the tags (ID3 USLT and SYLT, Vorbis `LYRICS`). Synced lyrics keep the line
+  being sung in the middle of the panel; plain ones scroll through the song.
 - **Desktop integration:** media keys and the desktop media widget through MPRIS,
   drag and drop from the file manager (XDND), and a mini always-on-top bar mode.
 - **Fallbacks:** without an X server the player runs in the terminal; without a
@@ -67,6 +71,14 @@ At run time the player needs:
   OPEN button of the mini bar;
 - optionally a D-Bus session bus, for media keys and the desktop media widget.
 
+On a high-DPI screen the window is drawn 2x (or 3x, 4x) bigger, pixel for pixel,
+following the desktop's scale (`GDK_SCALE`, or `Xft.dpi` in the X resources);
+never bigger than the largest monitor. `MP3_PLAYER_SCALE=1` to `4` sets it:
+
+```sh
+MP3_PLAYER_SCALE=2 ./mp3_player
+```
+
 The volume, modes, equalizer, last track and playlist are saved in
 `$XDG_CONFIG_HOME/mp3_player/` (normally `~/.config/mp3_player/`).
 
@@ -89,7 +101,9 @@ The volume, modes, equalizer, last track and playlist are saved in
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
 | C | Converter |
 | A | Big cover view |
+| Y | Lyrics (in the mini bar: the line being sung, in place of the title) |
 | M | Switch between the player and the mini bar |
+| ? or F1 | The keys, over the player (also the ? button in the title bar; any key or click closes them) |
 | Esc | Close the open panel, or quit |
 | Q | Quit |
 
@@ -112,5 +126,7 @@ is shown in the title bar too, and the desktop's media controls can set it.
 
 - MP3 means Layer III: Layer I and II files are not supported, nor is Opus. The
   converter reads Ogg Vorbis but does not write it.
-- The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
-  at the same bitrate it sounds worse than LAME.
+- Lyrics are drawn in the player's pixel fonts: accented letters lose their
+  accents, and other scripts show as `?`.
+- The MP3 encoder writes constant bitrate only, and its psychoacoustic model
+  is simpler than LAME's.

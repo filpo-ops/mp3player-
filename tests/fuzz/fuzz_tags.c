@@ -1,6 +1,12 @@
-/* Fuzz the ID3v2 reader and the text helpers. Tags are read from a track's
- * buffer, which has 16 zero bytes after the file: so has this one. */
+/* Fuzz the ID3v2 reader, the lyrics in it, the LRC parser and the text helpers.
+ * Tags are read from a track's buffer, which has 16 zero bytes after the file:
+ * so has this one. */
+#include "lyrics.h"
 #include "tags.h"
+
+static int inside(const uint8_t *p, size_t len, const uint8_t *buf, size_t size) {
+    return !p || (p >= buf && p + len <= buf + size);
+}
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     uint8_t *buf = (uint8_t *)calloc(size + 16, 1);
@@ -10,7 +16,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     ExtraTags x;
     memset(&x, 0, sizeof(x));
     parse_id3v2(buf, size, artist, sizeof(artist), title, sizeof(title), &x);
-    if (x.art && (x.art < buf || x.art + x.art_len > buf + size)) __builtin_trap();
+    if (!inside(x.art, x.art_len, buf, size) || !inside(x.uslt, x.uslt_len, buf, size) ||
+        !inside(x.sylt, x.sylt_len, buf, size)) __builtin_trap();
+    Lyrics l = { 0 };
+    char *words = id3_lyrics(&x, 44100);
+    if (words) lyrics_parse(&l, words, strlen(words));
+    free(words);
+    lyrics_parse(&l, (const char *)buf, size);   /* the input as an LRC file */
+    for (int i = 1; i < l.n; i++)
+        if (l.synced && l.line[i].t < l.line[i - 1].t) __builtin_trap();
+    lyrics_at(&l, 12.5);
+    lyrics_free(&l);
     text_utf8(buf, size, text, sizeof(text));
     utf8_copy(buf, size, text, sizeof(text));
     free(buf);

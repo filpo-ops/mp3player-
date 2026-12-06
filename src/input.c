@@ -1,5 +1,6 @@
 /* What the player does with input: mouse clicks on the layout, drags, and keys, turned into actions for the main loop */
 #include "input.h"
+#include "lyrics.h"
 #include "browser.h"
 #include "controls.h"
 #include "convert.h"
@@ -70,6 +71,11 @@ int handle_mouse_click(int button, int mx, int my) {
         return 1;
     }
     if (button != 1) return 1;
+    /* A click closes the keys; one on them does nothing else */
+    if (g_help_open && !g_bar_mode) {
+        g_help_open = 0;
+        if (in_rect(&R_HELP_PANEL, mx, my) || in_rect(&R_HELP, mx, my)) return 1;
+    }
     if (g_bar_mode) {
         if (in_rect(&RB_SEEK, mx, my)) { g_gui_action = 1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w; return 1; }
         if (in_rect(&RB_PREV, mx, my))    { gui_press(&RB_PREV, 40); return 1; }
@@ -95,7 +101,7 @@ int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_PL_ADD, mx, my))   {
             g_fbrowse.open = 1;
             g_fbrowse.purpose = 1;
-            g_pl_open = g_conv.open = g_eq_open = 0;
+            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             return 1;
         }
@@ -179,20 +185,20 @@ int handle_mouse_click(int button, int mx, int my) {
     }
     if (in_rect(&R_CONV, mx, my))  {
         gui_press(&R_CONV, 8);
-        if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0;
+        if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
         return 1;
     }
     if (in_rect(&R_LIST, mx, my))  {
         g_pl_open = !g_pl_open;
         if (g_pl_open) {
-            g_conv.open = g_eq_open = g_fbrowse.open = 0;
+            g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
             pl_show_current();
         }
         return 1;
     }
     if (in_rect(&R_EQ, mx, my))    {
         g_eq_open = !g_eq_open;
-        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
+        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
         return 1;
     }
     if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
@@ -202,13 +208,14 @@ int handle_mouse_click(int button, int mx, int my) {
         g_fbrowse.open = !g_fbrowse.open;
         g_fbrowse.purpose = 0;
         if (g_fbrowse.open) {
-            g_pl_open = g_conv.open = g_eq_open = 0;
+            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
         }
         return 1;
     }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { g_gui_action = 5; return 1; }
     if (in_rect(&R_MIN, mx, my))   { gui_press(&R_MIN, 7); return 1; }
+    if (in_rect(&R_HELP, mx, my))  { g_help_open = 1; return 1; }
     return 0;
 }
 
@@ -241,6 +248,14 @@ void handle_release(void) {
 /* A key press, as an X keysym. An open panel or the search gets first look. */
 void handle_key(uint32_t key) {
     int bar = g_bar_mode;
+
+    /* Shift, Ctrl, Alt, AltGr and the locks on their own do nothing: ? takes a Shift */
+    if ((key >= 0xFFE1 && key <= 0xFFEE) || (key >= 0xFE01 && key <= 0xFE0F) || key == 0xFF7E || key == 0xFF7F) return;
+    /* Any key closes the keys; ?, F1 and Esc do only that */
+    if (g_help_open) {
+        g_help_open = 0;
+        if (key == '?' || key == 0xFFBE || key == 0xFF1B) return;
+    }
 
     if (g_pl_filtering && !bar) {
         if (key == 0xFF1B) { /* Esc */
@@ -373,14 +388,14 @@ void handle_key(uint32_t key) {
             g_fbrowse.open = !g_fbrowse.open;
             g_fbrowse.purpose = 0;
             if (g_fbrowse.open) {
-                g_pl_open = g_conv.open = g_eq_open = 0;
+                g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
                 if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             }
         }
         break;
     case '/':
         if (!bar) {
-            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = 0; }
+            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; }
             g_pl_filtering = 1;
             g_pl_filter[0] = '\0';
             pl_update_filter();
@@ -389,7 +404,7 @@ void handle_key(uint32_t key) {
     case 'e':
         if (!bar) {
             g_eq_open = !g_eq_open;
-            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
+            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
         }
         break;
     case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
@@ -397,9 +412,14 @@ void handle_key(uint32_t key) {
     case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
     case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
     case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-    case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0; } break;
-    case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = 0; } break;
+    case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
+    case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
     case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
+    case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
+        g_lyrics_open = !g_lyrics_open;
+        if (g_lyrics_open && !bar) g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = 0;
+        if (bar) osd_show(!g_lyrics_open ? "LYRICS OFF" : !g_lyrics.n ? "NO LYRICS" : g_lyrics.synced ? "LYRICS ON" : "LYRICS NOT SYNCED");
+        break;
     case 'z':        g_gui_action = 60; break;                        /* Sleep timer */
     case 'b':        g_gui_action = 61; break;                        /* A-B loop */
     case '[':        g_gui_action = 62; break;                        /* Slower */
@@ -432,8 +452,10 @@ void handle_key(uint32_t key) {
             }
         } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
         else if (g_eq_open && !bar) g_eq_open = 0;
+        else if (g_lyrics_open && !bar) g_lyrics_open = 0;
         else g_gui_action = 5;
         break;
+    case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */
     case 'q':        g_gui_action = 5; break;
     default: break;
     }

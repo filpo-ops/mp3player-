@@ -11,9 +11,10 @@
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  *
  * This file is the main loop. The rest, by layer:
- *   audio files  tags.c mp3dec.c track.c (readers), filterbank.c bitwriter.c
- *                flacenc.c mp3enc.c writer.c (encoders), convert.c
- *   playback     engine.c (its own thread), sound.c (volume, EQ), audio_out.c
+ *   audio files  tags.c mp3dec.c vorbis.c track.c (readers), lyrics.c, filterbank.c
+ *                bitwriter.c flacenc.c mp3enc.c writer.c (encoders), convert.c
+ *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
+ *                audio_out.c
  *   the list     playlist.c, state.c (kept between runs)
  *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
  *                cover.c, plpanel.c, browser.c, panels.c, screen.c (the frames),
@@ -30,6 +31,7 @@
 #include "engine.h"
 #include "gui.h"
 #include "input.h"
+#include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
 #include "picker.h"
@@ -94,6 +96,17 @@ static void on_signal(int sig) {
     g_quit = 1;
 }
 
+
+/* Find the lyrics for the track. The lock is let go while a .lrc file is read. */
+static void lyrics_track_changed(void) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s", g_eng.trk.path);
+    char *embedded = g_eng.trk.lyrics ? strdup(g_eng.trk.lyrics) : NULL;
+    pthread_mutex_unlock(&g_lock);
+    lyrics_load(&g_lyrics, path, embedded);
+    free(embedded);
+    pthread_mutex_lock(&g_lock);
+}
 
 /* Bring the cover for the track up to date, for the window and the desktop. The
  * lock is let go while the picture is decoded. */
@@ -276,7 +289,7 @@ int main(int argc, char *argv[]) {
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
-            else if (act == 8) { g_conv.open = !g_conv.open; g_pl_open = 0; }
+            else if (act == 8) { g_conv.open = !g_conv.open; g_pl_open = g_lyrics_open = 0; }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
                 else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
@@ -298,7 +311,7 @@ int main(int argc, char *argv[]) {
                 else step = (act == 40) ? -1 : 1;
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
-                g_conv.open = 0;
+                g_conv.open = g_lyrics_open = 0;
                 pl_show_current();
             } else if (act == 51) {
                 pl_clear();
@@ -532,6 +545,7 @@ int main(int argc, char *argv[]) {
             }
             pl_show_current();
             art_track_changed();
+            lyrics_track_changed();
             if (g_eng.serial != seen_serial) continue;
         }
 

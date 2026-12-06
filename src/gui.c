@@ -10,6 +10,7 @@ uint32_t g_fb[GUI_W * GUI_H];
 uint8_t g_cover[GUI_W * GUI_H];
 #define C_LCD_GLOW  0x383913
 #define C_LCD_OFF   0x10183A
+const GuiRect R_HELP  = PANEL_RECT(396,   8,  22, 18);
 const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
 const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
 const GuiRect R_SEEK  = PANEL_RECT( 12, 320, 470, 26);
@@ -29,6 +30,7 @@ const GuiRect R_QUIT  = PANEL_RECT(650, 356,  58, 44);
 
 /* Equalizer panel, drawn over the visualizers */
 const GuiRect R_EQ_PANEL  = PANEL_RECT(12, 132, 696, 178);
+const GuiRect R_HELP_PANEL = PANEL_RECT(12, 132, 696, 178);
 const GuiRect R_EQ_BYPASS = PANEL_RECT(360, 136, 68, 16);
 const GuiRect R_EQ_FLAT   = PANEL_RECT(434, 136, 44, 16);
 const GuiRect R_EQ_PRESET[4] = {
@@ -165,6 +167,7 @@ const Icon ICON_LIST  = { 9, 7, { "##.######", ".........", "##.######", "......
 const Icon ICON_EQ    = { 9, 7, { ".#..#..#.", ".#..#..#.", "###.#..#.", ".#.###.#.", ".#..#.###", ".#..#..#.", ".#..#..#." } };
 const Icon ICON_MIN   = { 5, 5, { ".....", ".....", ".....", ".....", "#####" } };
 const Icon ICON_CLOSE = { 5, 5, { "#...#", ".#.#.", "..#..", ".#.#.", "#...#" } };
+const Icon ICON_HELP  = { 5, 5, { ".###.", "#...#", "..##.", ".....", "..#.." } };
 
 const uint8_t BAYER4[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
 

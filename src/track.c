@@ -1,6 +1,7 @@
 /* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
 #include "track.h"
 #include "filterbank.h"
+#include "lyrics.h"
 #include "vorbis.h"
 
 /* ============================================================================
@@ -372,6 +373,16 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
             t->tags.replay_gain = (float)atof(num);
             t->tags.has_replay_gain = 1;
         }
+        /* Lyrics, synced (LRC) or not; synced ones win */
+        size_t key = (cl > 7 && !strncasecmp(c, "LYRICS=", 7)) ? 7 : (cl > 15 && !strncasecmp(c, "UNSYNCEDLYRICS=", 15)) ? 15 : 0;
+        if (key && (!t->lyrics || (!lyrics_looks_synced(t->lyrics, strlen(t->lyrics)) && lyrics_looks_synced(c + key, cl - key)))) {
+            char *text = (char *)malloc(cl - key + 1);
+            if (text) {
+                utf8_copy(d + p + key, cl - key, text, cl - key + 1);
+                free(t->lyrics);
+                t->lyrics = text;
+            }
+        }
         /* Ogg keeps its cover here: a FLAC picture block in base64 */
         if (cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->art_buf) {
             t->art_buf = (uint8_t *)malloc((cl - 23) * 3 / 4 + 16);
@@ -535,7 +546,8 @@ static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *d
             uint32_t flags = be32(p + 4);
             size_t off = 8 + ((flags & 1) ? 4 : 0) + ((flags & 2) ? 4 : 0) + ((flags & 4) ? 100 : 0) + ((flags & 8) ? 4 : 0);
             const uint8_t *e = p + off, *end = frame + hdr->frame_size;
-            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4))) {
+            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4) ||
+                                   !memcmp(e, "MP3Player", 9))) {   /* this player's own encoder */
                 *delay = (e[21] << 4) | (e[22] >> 4);
                 *padding = ((e[22] & 0x0F) << 8) | e[23];
             }
@@ -581,6 +593,8 @@ static int mp3_open(Track *t) {
         offset = next_off;
     }
     if (count == 0) { free(offs); return 0; }
+    free(t->lyrics);   /* from a reader that gave up on the file */
+    t->lyrics = id3_lyrics(&t->tags, first.sample_rate);
     /* MPEG-2 frames hold half as many samples: a block is two of them */
     int per_frame = first.lsf ? 576 : 1152;
     t->format = FMT_MP3;
@@ -613,6 +627,7 @@ void track_free(Track *t) {
     free(t->cache);
     if (!t->shares || --*t->shares == 0) {
         free(t->art_buf);
+        free(t->lyrics);
         free(t->buf);
         free(t->offsets);
         free(t->seek);

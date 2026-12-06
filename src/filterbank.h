@@ -13,5 +13,11 @@ typedef struct {
 } Analysis;
 
 void analysis_granule(Analysis *a, const float *pcm, int stride, float xr[576]);
+/* The same in two steps, so the encoder can choose the block type in between:
+ * 0 long, 1 start (long into short), 2 three short windows, 3 stop (short into
+ * long). Short blocks come out in the order the decoder's IMDCT reads them,
+ * subband by subband, line 3 * k + window. */
+void analysis_subbands(Analysis *a, const float *pcm, int stride, float sb[18][32]);
+void analysis_mdct(Analysis *a, const float sb[18][32], int block_type, float xr[576]);
 
 #endif

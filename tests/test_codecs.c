@@ -114,7 +114,7 @@ static void mp3_round_trip(int channels, int kbps) {
     CHECK(out != NULL, "%s does not load", name);
     if (out) {
         CHECK(t.sample_rate == RATE && t.channels == channels, "%s: %d Hz %d ch", name, t.sample_rate, t.channels);
-        CHECK(got >= n && got < n + 3 * 1152, "%s: %ld samples back, %ld in", name, got, n);
+        CHECK(got == n, "%s: %ld samples back, %ld in", name, got, n);
         for (int c = 0; c < channels; c++) {
             double p = pitch(out, channels, c, RATE / 2, RATE * 5 / 2);
             double level = 20 * log10(rms(out, channels, c, RATE / 2, RATE * 5 / 2) / rms(in, channels, c, RATE / 2, RATE * 5 / 2));
@@ -123,6 +123,65 @@ static void mp3_round_trip(int channels, int kbps) {
         }
         CHECK(!strcmp(t.artist, "Mp3 Artist") && !strcmp(t.song, "Mp3 Song"),
               "%s: tags read back as '%s' / '%s'", name, t.artist, t.song);
+    }
+    free(in);
+    free(out);
+    track_free(&t);
+}
+
+/* MP3 does not keep the samples, but it keeps the time: the Info frame tells the
+ * decoder the encoder's delay and padding, so a click comes back at its sample
+ * and the length is the input's. At 32 kbps the Info frame needs a bigger frame
+ * than the music's. */
+static void mp3_timing(int rate, int channels, int kbps) {
+    long n = rate + 333, at = rate / 3;
+    int32_t *in = (int32_t *)calloc((size_t)(n * channels), sizeof(int32_t));
+    for (int c = 0; c < channels; c++) in[at * channels + c] = 6000000;
+    char name[64];
+    snprintf(name, sizeof(name), "click_%d_%dch_%d.mp3", rate, channels, kbps);
+    const char *path = test_tmp(name);
+    Writer w;
+    CHECK(writer_open(&w, path, FMT_MP3, channels, rate, 16, kbps, "", ""), "cannot write %s", name);
+    for (long i = 0; i < n; i += 1152) writer_push(&w, in + i * channels, (int)(n - i < 1152 ? n - i : 1152));
+    CHECK(writer_close(&w), "closing %s", name);
+    Track t;
+    long got, peak = -1;
+    int32_t *out = read_file(path, &t, &got);
+    for (long i = 0, best = -1; out && i < got; i++)
+        if (abs(out[i * channels]) > best) { best = abs(out[i * channels]); peak = i; }
+    CHECK(out && got == n, "%s: %ld samples back, %ld in", name, got, n);
+    CHECK(peak == at, "%s: the click at %ld came back at %ld", name, at, peak);
+    free(in);
+    free(out);
+    track_free(&t);
+}
+
+/* Bursts of noise after silence: short blocks keep the noise of each attack from
+ * running ahead of it. The 20 ms before each onset stay 40 dB under the burst
+ * (with long blocks only it was 27 to 36). */
+static void mp3_attacks(void) {
+    long gap = RATE / 2, len = RATE / 20, n = 4 * (gap + len) + gap;
+    int32_t *in = (int32_t *)calloc((size_t)(n * 2), sizeof(int32_t));
+    uint32_t seed = 7;
+    for (int k = 0; k < 4; k++)
+        for (long i = 0; i < len; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            long at = k * (gap + len) + gap + i;
+            in[at * 2] = in[at * 2 + 1] = ((int32_t)(seed >> 8) - (1 << 23)) / 2;
+        }
+    const char *path = test_tmp("bursts.mp3");
+    write_file(path, FMT_MP3, 2, 16, in, n, 192, "", "");
+    Track t;
+    long got;
+    int32_t *out = read_file(path, &t, &got);
+    CHECK(out && got == n, "bursts: %ld samples back, %ld in", got, n);
+    for (int k = 0; out && got == n && k < 4; k++) {
+        long on = k * (gap + len) + gap;
+        double before = 0.0, burst = 0.0;
+        for (long i = on - RATE / 50; i < on - 64; i++) before += (double)out[i * 2] * out[i * 2];
+        for (long i = on; i < on + len; i++) burst += (double)out[i * 2] * out[i * 2];
+        double db = 10 * log10((before / (RATE / 50 - 64) + 1.0) / (burst / len));
+        CHECK(db < -40.0, "bursts: %.1f dB of noise ahead of burst %d", db, k);
     }
     free(in);
     free(out);
@@ -164,6 +223,10 @@ int main(void) {
     }
     mp3_round_trip(1, 96);
     mp3_round_trip(2, 192);
+    mp3_timing(44100, 2, 192);
+    mp3_timing(48000, 1, 32);
+    mp3_timing(32000, 2, 128);
+    mp3_attacks();
     conversions();
     return test_done("codecs");
 }

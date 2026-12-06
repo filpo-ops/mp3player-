@@ -9,11 +9,20 @@ uint32_t id3_size(const uint8_t *p, int syncsafe) {
 }
 
 /* The GUI font is ASCII: append code point cp with accented Latin letters
- * reduced to their base letter and anything else outside ASCII as '?' */
+ * reduced to their base letter, typographic dashes, quotes, spaces and the
+ * ellipsis as their plain look-alikes, and anything else outside ASCII as '?' */
 static void ascii_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
     static const char LATIN1[] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy";
+    if (cp == 0x2026) {   /* ... */
+        for (int i = 0; i < 3 && *n + 1 < out_max; i++) out[(*n)++] = '.';
+        return;
+    }
     char c = (cp >= 32 && cp < 127) ? (char)cp : (cp >= 0xC0 && cp <= 0xFF) ? LATIN1[cp - 0xC0] :
-             (cp == 0x2018 || cp == 0x2019) ? '\'' : (cp >= 0xA0) ? '?' : 0;
+             (cp >= 0x2018 && cp <= 0x201B) || cp == 0xB4 || cp == 0x2032 ? '\'' :
+             (cp >= 0x201C && cp <= 0x201F) || cp == 0xAB || cp == 0xBB || cp == 0x2033 ? '"' :
+             (cp >= 0x2010 && cp <= 0x2015) || cp == 0x2212 ? '-' :
+             cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x3000 ? ' ' :
+             cp == 0x2022 || cp == 0xB7 ? '*' : (cp >= 0xA0) ? '?' : 0;
     if (c && *n + 1 < out_max) out[(*n)++] = c;
 }
 
@@ -75,6 +84,29 @@ void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
         for (int k = 0; k <= extra; k++) out[n++] = (char)p[i++];
     }
     out[n] = '\0';
+}
+
+/* Whether the NUL-terminated text s is UTF-8 */
+int utf8_ok(const char *s) {
+    for (const uint8_t *p = (const uint8_t *)s; *p; ) {
+        int extra = (*p < 0x80) ? 0 : (*p >= 0xC2 && *p < 0xE0) ? 1 : (*p >= 0xE0 && *p < 0xF0) ? 2 : (*p >= 0xF0 && *p < 0xF5) ? 3 : -1;
+        if (extra < 0) return 0;
+        for (p++; extra > 0; extra--, p++) if ((*p & 0xC0) != 0x80) return 0;
+    }
+    return 1;
+}
+
+/* Latin-1 into UTF-8, for text written by older Windows programs; 0 when out
+ * (max bytes) is too small, which twice the length plus one never is */
+int latin1_utf8(const char *in, char *out, size_t max) {
+    size_t n = 0;
+    for (const uint8_t *p = (const uint8_t *)in; *p; p++) {
+        if (n + 3 > max) return 0;
+        if (*p < 0x80) out[n++] = (char)*p;
+        else { out[n++] = (char)(0xC0 | *p >> 6); out[n++] = (char)(0x80 | (*p & 0x3F)); }
+    }
+    out[n] = '\0';
+    return 1;
 }
 
 /* Append code point cp as UTF-8; 0, with nothing written, when it does not fit */
@@ -141,6 +173,119 @@ static void id3_picture(const uint8_t *p, size_t len, int v22, ExtraTags *x) {
     x->art_front = (type == 3);
 }
 
+/* Where an ID3 string in encoding enc ends, its NUL (two in UTF-16) included */
+static size_t id3_string_end(int enc, const uint8_t *p, size_t len) {
+    size_t i = 0;
+    if (enc == 1 || enc == 2) {
+        for (; i + 1 < len; i += 2)
+            if (!p[i] && !p[i + 1]) return i + 2;
+        return len;
+    }
+    while (i < len && p[i]) i++;
+    return i < len ? i + 1 : len;
+}
+
+/* An ID3 string in encoding enc (0 Latin-1, 1 UTF-16 with a byte order mark,
+ * 2 UTF-16BE, 3 UTF-8), up to its NUL, appended to out as UTF-8. out has
+ * room for out_max bytes: 2 * len + 1 more always fits. */
+static void id3_string(int enc, const uint8_t *p, size_t len, char *out, size_t *n, size_t out_max) {
+    len = id3_string_end(enc, p, len);
+    if (enc == 1 || enc == 2) {
+        int be = (enc == 2);
+        size_t i = 0;
+        if (enc == 1 && len >= 2 && ((p[0] == 0xFE && p[1] == 0xFF) || (p[0] == 0xFF && p[1] == 0xFE))) {
+            be = (p[0] == 0xFE);
+            i = 2;
+        }
+        for (; i + 1 < len; i += 2) {
+            uint32_t cp = be ? ((uint32_t)p[i] << 8 | p[i + 1]) : ((uint32_t)p[i + 1] << 8 | p[i]);
+            if (!cp) break;
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 3 < len) { /* surrogate pair */
+                uint32_t lo = be ? ((uint32_t)p[i + 2] << 8 | p[i + 3]) : ((uint32_t)p[i + 3] << 8 | p[i + 2]);
+                if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 2; }
+                else cp = '?';
+            } else if (cp >= 0xD800 && cp < 0xE000) cp = '?';
+            if (!utf8_put(out, n, out_max, cp)) break;
+        }
+    } else if (enc == 3) {
+        utf8_copy(p, len, out + *n, out_max - *n);
+        *n += strlen(out + *n);
+    } else {
+        for (size_t i = 0; i < len && p[i]; i++) if (!utf8_put(out, n, out_max, p[i])) break;
+    }
+    out[*n] = '\0';
+}
+
+/* USLT: encoding, language, a description, then the words */
+static char *id3_uslt(const uint8_t *p, size_t len) {
+    if (len < 5 || p[0] > 3) return NULL;
+    size_t i = 4 + id3_string_end(p[0], p + 4, len - 4), max = 2 * len + 16, n = 0;
+    char *out = (char *)malloc(max);
+    if (!out) return NULL;
+    id3_string(p[0], p + i, len - i, out, &n, max);
+    if (n == 0) { free(out); return NULL; }
+    return out;
+}
+
+/* SYLT: encoding, language, time format (1: MPEG frames, 2: milliseconds), content
+ * type, a description, then pieces of text each followed by its 32-bit time. As
+ * LRC lines; when pieces after the first start with a line break, the pieces
+ * between breaks are syllables of one line, which takes its first piece's time. */
+static char *id3_sylt(const uint8_t *p, size_t len, int sample_rate) {
+    if (len < 7 || p[0] > 3 || p[4] < 1 || p[4] > 2 || p[5] > 2) return NULL;
+    int enc = p[0];
+    double ms_per_unit = (p[4] == 1) ? 1152000.0 / (sample_rate > 0 ? sample_rate : 44100) : 1.0;
+    size_t i = 6 + id3_string_end(enc, p + 6, len - 6);
+    /* the pieces, as UTF-8 one after another, and where each starts and when */
+    size_t count = (len - (i < len ? i : len)) / 5 + 1, tmax = 2 * len + 16, tn = 0;
+    char *tmp = (char *)malloc(tmax);
+    size_t *at = (size_t *)malloc(sizeof(size_t) * count);
+    double *ms = (double *)malloc(sizeof(double) * count);
+    char *out = NULL;
+    size_t pieces = 0, breaks = 0;
+    if (!tmp || !at || !ms) goto done;
+    while (i < len && pieces < count) {
+        size_t end = i + id3_string_end(enc, p + i, len - i);
+        if (end + 4 > len) break;
+        at[pieces] = tn;
+        id3_string(enc, p + i, end - i, tmp, &tn, tmax);
+        tn++;                      /* past the NUL */
+        ms[pieces] = be32(p + end) * ms_per_unit;
+        if (pieces > 0 && (tmp[at[pieces]] == '\n' || tmp[at[pieces]] == '\r')) breaks++;
+        pieces++;
+        i = end + 4;
+    }
+    if (pieces == 0) goto done;
+    size_t omax = tn + pieces * 32 + 16, on = 0;   /* a time takes at most 17 bytes */
+    if (!(out = (char *)malloc(omax))) goto done;
+    for (size_t k = 0; k < pieces; k++) {
+        const char *s = tmp + at[k];
+        int starts = (k == 0 || !breaks || *s == '\n' || *s == '\r');
+        if (starts) {
+            if (k > 0) out[on++] = '\n';
+            long cs = (long)(ms[k] / 10.0 + 0.5);
+            on += (size_t)snprintf(out + on, omax - on, "[%02ld:%02ld.%02ld]", cs / 6000, cs / 100 % 60, cs % 100);
+        }
+        for (; *s; s++) {
+            if ((*s == '\n' || *s == '\r') && starts && s == tmp + at[k]) continue;   /* the break that starts it */
+            out[on++] = (*s == '\n' || *s == '\r') ? ' ' : *s;
+            starts = 0;
+        }
+    }
+    out[on] = '\0';
+done:
+    free(tmp);
+    free(at);
+    free(ms);
+    return out;
+}
+
+char *id3_lyrics(const ExtraTags *x, int sample_rate) {
+    char *text = x->sylt ? id3_sylt(x->sylt, x->sylt_len, sample_rate) : NULL;
+    if (!text && x->uslt) text = id3_uslt(x->uslt, x->uslt_len);
+    return text;
+}
+
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max,
                           char *title, size_t title_max, ExtraTags *x) {
     if (size < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
@@ -198,6 +343,8 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             }
         }
         if (!memcmp(&data[pos], ver == 2 ? "PIC" : "APIC", id_len)) id3_picture(body, fsize, ver == 2, x);
+        if (!memcmp(&data[pos], ver == 2 ? "ULT" : "USLT", id_len) && !x->uslt) { x->uslt = body; x->uslt_len = fsize; }
+        if (!memcmp(&data[pos], ver == 2 ? "SLT" : "SYLT", id_len) && !x->sylt) { x->sylt = body; x->sylt_len = fsize; }
         pos += hdr_len + fsize;
     }
     return tag_end;

@@ -7,6 +7,7 @@
 #include "convert.h"
 #include "cover.h"
 #include "gui.h"
+#include "lyrics.h"
 #include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -30,6 +31,12 @@ static void modes_text(char *out, size_t max) {
     if (g_eng.xfade) n += (size_t)snprintf(out + n, max - n, "%sFADE %dS", n ? "  " : "// ", g_eng.xfade);
     if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
     (void)n;
+}
+
+/* How far into its file the track is, in seconds: synced lyrics are timed from
+ * the start of the file, which a CUE sheet's track is not */
+static double file_seconds(const Track *trk, int cur_frame, int rate) {
+    return (trk->base + (trk->skip_start - trk->whole_skip) + cur_frame * 1152.0) / rate;
 }
 
 /* Where the A-B loop's ends fall on the seek bar, 0 to 1; -1 when not set */
@@ -89,12 +96,16 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     char modes[64];
     modes_text(modes, sizeof(modes));
     if (modes[0]) {
-        gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+        /* the small font when the big one would run under the buttons */
+        if (ox + 48 + 11 * 9 + TEXT_W(modes, 1) < R_HELP.x - 6) gui_text(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW, 1);
+        else                                                    gui_small(ox + 48 + 11 * 9, oy + 13, modes, C_YELLOW);
     } else {
         gui_text(ox + 48 + 11 * 9, oy + 13, "// LAYER III DECODER", C_DIM, 1);
-        for (int i = 0; i < 9; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
+        for (int i = 0; i < 6; i++) gui_line(ox + 340 + i * 8, oy + 22, ox + 346 + i * 8, oy + 10, C_PANEL_HI, 2);
     }
-    int push = gui_button(&R_MIN, &BTN_DARK);
+    int push = gui_button(&R_HELP, g_help_open ? &BTN_LIT : &BTN_DARK);
+    gui_icon(&ICON_HELP, R_HELP.x + 6 + push, R_HELP.y + 4 + push, g_help_open ? C_YELLOW : C_ICE, 2);
+    push = gui_button(&R_MIN, &BTN_DARK);
     gui_icon(&ICON_MIN, R_MIN.x + 6 + push, R_MIN.y + 4 + push, C_ICE, 2);
     push = gui_button(&R_CLOSE, &BTN_RED);
     gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
@@ -158,7 +169,11 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
 
     int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
-    if (g_conv.open) {
+    if (g_help_open) {
+        gui_help();
+    } else if (g_lyrics_open) {
+        gui_lyrics(file_seconds(trk, cur_frame, rate), total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
+    } else if (g_conv.open) {
         gui_converter(trk, tick);
     } else if (g_pl_open) {
         gui_playlist(cur_sec);
@@ -310,7 +325,18 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
 
     int rate = sample_rate ? sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    /* With lyrics on, the line being sung stands in for the title */
+    int sung = (g_lyrics_open && g_lyrics.synced) ? lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate)) : -1;
+    char line[128] = "";
+    if (sung >= 0) text_utf8((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
+    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space, with an ellipsis */
+        int cut = 364 / 6 - 3;
+        while (cut > 30 && line[cut] != ' ') cut--;
+        snprintf(line + cut, sizeof(line) - (size_t)cut, "...");
+    }
     if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
+    else if (line[0] && TEXT_W(line, 1) <= 364) gui_text(164, 9, line, C_YELLOW, 1);
+    else if (line[0]) gui_small(164, 9, line, C_YELLOW);
     else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
     float loop_a, loop_b;
     loop_ends(total_frames, &loop_a, &loop_b);
