@@ -191,7 +191,8 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     PROP_B("HasTrackList", 0)
     PROP_S("Identity", "MP3 Player")
     if (!strcmp(name, "SupportedUriSchemes") || !strcmp(name, "SupportedMimeTypes")) {
-        static const char *const MIME[] = { "audio/mpeg", "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/aiff", "audio/x-aiff" };
+        static const char *const MIME[] = { "audio/mpeg", "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/aiff", "audio/x-aiff",
+                                             "audio/ogg", "audio/x-vorbis+ogg", "audio/x-mpegurl", "audio/x-scpls", "application/x-cue" };
         db_sig(d, "as");
         size_t start, at = db_array_begin(d, 4, &start);
         if (name[9] == 'U') db_str(d, "file");
