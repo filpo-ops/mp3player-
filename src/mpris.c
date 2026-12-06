@@ -2,6 +2,7 @@
 #include "mpris.h"
 #include "engine.h"
 #include "input.h"
+#include "lyrics.h"
 #include "playlist.h"
 #include "sound.h"
 #include "tags.h"
@@ -176,6 +177,19 @@ static void mpris_put_metadata(DBuf *d) {
         file_url(t->path, url, sizeof(url));
         db_kv_str(d, "xesam:url", url);
         if (g_mpris_art[0]) db_kv_str(d, "mpris:artUrl", g_mpris_art);
+        /* The lyrics, line by line without their times; checked to be UTF-8, which
+         * the bus insists on and an .lrc file need not be */
+        if (g_lyrics.n > 0) {
+            static char words[16384];
+            size_t n = 0;
+            for (int i = 0; i < g_lyrics.n && n + 2 < sizeof(words); i++) {
+                utf8_copy((const uint8_t *)g_lyrics.line[i].text, strlen(g_lyrics.line[i].text), words + n, sizeof(words) - n - 1);
+                n += strlen(words + n);
+                words[n++] = '\n';
+            }
+            words[n - 1] = '\0';
+            db_kv_str(d, "xesam:asText", words);
+        }
     }
     db_array_end(d, at, start);
 }
