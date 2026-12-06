@@ -654,7 +654,8 @@ void track_free(Track *t) {
     if (!t->shares || --*t->shares == 0) {
         free(t->art_buf);
         free(t->lyrics);
-        free(t->buf);
+        if (t->mapped) { if (t->buf) munmap(t->buf, t->size); }
+        else           free(t->buf);
         free(t->offsets);
         free(t->seek);
         free(t->shares);
@@ -701,27 +702,17 @@ int track_share(Track *src, Track *out) {
     return 1;
 }
 
-/* Load any supported file; out is replaced only on success */
-int load_track(const char *path, Track *out) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsize < 0) { fclose(f); return 0; }
-    uint8_t *buf = (uint8_t *)malloc((size_t)fsize + 16);
-    if (!buf || fread(buf, 1, (size_t)fsize, f) != (size_t)fsize) { fclose(f); free(buf); return 0; }
-    fclose(f);
-    return track_from_memory(path, buf, (size_t)fsize, out);
-}
-
-int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
-    if (size < 16) { free(buf); return 0; }
+static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, Track *out) {
+    if (size < 16) {
+        if (mapped) munmap(buf, size);
+        else        free(buf);
+        return 0;
+    }
     Track t;
     memset(&t, 0, sizeof(t));
     t.size = size;
     t.buf = buf;
-    memset(t.buf + t.size, 0, 16);
+    t.mapped = mapped;
     snprintf(t.path, sizeof(t.path), "%s", path);
 
     if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
@@ -768,6 +759,41 @@ int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
     track_free(out);
     *out = t;
     return 1;
+}
+
+/* Load any supported file via read-only mmap (falling back to heap read); out is replaced only on success */
+int load_track(const char *path, Track *out) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16) { close(fd); return 0; }
+    size_t fsize = (size_t)st.st_size;
+    if (S_ISREG(st.st_mode)) {
+        void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map != MAP_FAILED) {
+            close(fd);
+            madvise(map, fsize, MADV_SEQUENTIAL);
+            return track_init(path, (uint8_t *)map, fsize, 1, out);
+        }
+    }
+    uint8_t *buf = (uint8_t *)malloc(fsize + 16);
+    if (!buf) { close(fd); return 0; }
+    size_t got = 0;
+    while (got < fsize) {
+        ssize_t r = read(fd, buf + got, fsize - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { close(fd); free(buf); return 0; }
+        got += (size_t)r;
+    }
+    close(fd);
+    memset(buf + fsize, 0, 16);
+    return track_init(path, buf, fsize, 0, out);
+}
+
+int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out) {
+    if (size < 16) { free(buf); return 0; }
+    memset(buf + size, 0, 16);
+    return track_init(path, buf, size, 0, out);
 }
 
 static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3FrameHeader *hdr) {

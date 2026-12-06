@@ -20,8 +20,9 @@ typedef struct {
     char title[168];             /* "ARTIST - TITLE" for the header */
     char artist[64], song[100];  /* tags, carried over by the converter */
     char kind[24];               /* header chip, e.g. "FLAC 16-BIT" */
-    uint8_t *buf;                /* the whole file, plus 16 zero bytes */
+    uint8_t *buf;                /* the file (mmap'd when mapped != 0, else malloc'd) */
     size_t size;
+    int mapped;
     int sample_rate, channels, bits, kbps;
     long total_samples;          /* per channel */
     int total_frames;            /* 1152-sample blocks (MPEG-1: frames, MPEG-2: frame pairs) */
