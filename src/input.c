@@ -44,12 +44,25 @@ static void gui_press(const GuiRect *r, int action) {
     gui_push(r);
 }
 
-/* Set while the left button, pressed on the volume wedge, is held down */
-static int g_vol_drag;
+/* Set while the left button, pressed on a draggable control, is held down */
+static int g_vol_drag, g_seek_drag, g_seek_last_pct = -1;
+static int g_pl_bar_drag, g_fb_bar_drag;
+
+static int seek_pct_at(const GuiRect *r, int mx) {
+    int pct = ((mx - r->x) * 1000) / r->w;
+    return (pct < 0) ? 0 : (pct > 999) ? 999 : pct;
+}
+
+static int bar_scroll_at(const GuiRect *r, int my, int count) {
+    int top = count - PL_ROWS;
+    if (top <= 0) return 0;
+    int s = (my - r->y) * top / (r->h > 1 ? r->h - 1 : 1);
+    return (s < 0) ? 0 : (s > top) ? top : s;
+}
 
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 int handle_mouse_click(int button, int mx, int my) {
-    g_vol_drag = 0;
+    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
     if (button == 4 || button == 5) {
         if (!g_bar_mode && g_pl_open && in_rect(&R_PL_PANEL, mx, my)) {
             g_pl.scroll += (button == 4) ? -3 : 3;
@@ -94,7 +107,13 @@ int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_HELP_PANEL, mx, my) || in_rect(&R_HELP, mx, my)) return 1;
     }
     if (g_bar_mode) {
-        if (in_rect(&RB_SEEK, mx, my)) { input_push(1000 + ((mx - RB_SEEK.x) * 1000) / RB_SEEK.w); return 1; }
+        if (in_rect(&RB_SEEK, mx, my)) {
+            int pct = seek_pct_at(&RB_SEEK, mx);
+            input_push(1000 + pct);
+            g_seek_drag = 1;
+            g_seek_last_pct = pct;
+            return 1;
+        }
         if (in_rect(&RB_PREV, mx, my))    { gui_press(&RB_PREV, 40); return 1; }
         if (in_rect(&RB_PLAY, mx, my))    { gui_press(&RB_PLAY, 1); return 1; }
         if (in_rect(&RB_NEXT, mx, my))    { gui_press(&RB_NEXT, 41); return 1; }
@@ -104,8 +123,10 @@ int handle_mouse_click(int button, int mx, int my) {
         return 0;
     }
     if (in_rect(&R_SEEK, mx, my)) {
-        int pct = ((mx - R_SEEK.x) * 1000) / R_SEEK.w;
+        int pct = seek_pct_at(&R_SEEK, mx);
         input_push(1000 + pct);
+        g_seek_drag = 1;
+        g_seek_last_pct = pct;
         return 1;
     }
     if (in_rect(&R_REPEAT, mx, my))  { gui_push(&R_REPEAT); cycle_repeat(); return 1; }
@@ -133,7 +154,8 @@ int handle_mouse_click(int button, int mx, int my) {
             return 1;
         }
         if (in_rect(&R_PL_BAR, mx, my) && g_pl_matched_n > PL_ROWS) {
-            g_pl.scroll = (my - R_PL_BAR.y) * (g_pl_matched_n - PL_ROWS) / (R_PL_BAR.h - 1);
+            g_pl.scroll = bar_scroll_at(&R_PL_BAR, my, g_pl_matched_n);
+            g_pl_bar_drag = 1;
             return 1;
         }
     }
@@ -150,7 +172,8 @@ int handle_mouse_click(int button, int mx, int my) {
             }
         }
         if (in_rect(&R_FB_BAR, mx, my) && g_fbrowse.n > PL_ROWS) {
-            g_fbrowse.scroll = (my - R_FB_BAR.y) * (g_fbrowse.n - PL_ROWS) / (R_FB_BAR.h - 1);
+            g_fbrowse.scroll = bar_scroll_at(&R_FB_BAR, my, g_fbrowse.n);
+            g_fb_bar_drag = 1;
             return 1;
         }
     }
@@ -232,12 +255,34 @@ int handle_mouse_click(int button, int mx, int my) {
     return 0;
 }
 
-/* The pointer moved: with the left button held (held), a drag along the volume
- * wedge or an equalizer band goes on; without, it is over */
+/* The pointer moved: with the left button held (held), an active drag goes on;
+ * without, it is over */
 void handle_drag(int held) {
     if (g_vol_drag) {
         if (held) set_volume(volume_at(g_mouse_x));
         else g_vol_drag = 0;
+    }
+    if (g_seek_drag) {
+        if (held) {
+            int pct = seek_pct_at(g_bar_mode ? &RB_SEEK : &R_SEEK, g_mouse_x);
+            if (pct != g_seek_last_pct) {
+                input_push(1000 + pct);
+                g_seek_last_pct = pct;
+            }
+        } else {
+            g_seek_drag = 0;
+            g_seek_last_pct = -1;
+        }
+    }
+    if (g_pl_bar_drag) {
+        if (held && g_pl_open && g_pl_matched_n > PL_ROWS)
+            g_pl.scroll = bar_scroll_at(&R_PL_BAR, g_mouse_y, g_pl_matched_n);
+        else g_pl_bar_drag = 0;
+    }
+    if (g_fb_bar_drag) {
+        if (held && g_fbrowse.open && g_fbrowse.n > PL_ROWS)
+            g_fbrowse.scroll = bar_scroll_at(&R_FB_BAR, g_mouse_y, g_fbrowse.n);
+        else g_fb_bar_drag = 0;
     }
     if (g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
         if (held) {
@@ -254,7 +299,8 @@ void handle_drag(int held) {
 
 /* A mouse button came up: any drag is over */
 void handle_release(void) {
-    g_vol_drag = 0;
+    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_seek_last_pct = -1;
     g_eq_drag = -1;
 }
 

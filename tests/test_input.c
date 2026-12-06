@@ -1,7 +1,10 @@
-/* Input handling: action queue ordering and overflow, and Esc closing big cover view */
+/* Input handling: action queue ordering and overflow, dragging, and Esc closing big cover view */
 #include "test.h"
 #include "cover.h"
+#include "gui.h"
 #include "input.h"
+#include "playlist.h"
+#include "plpanel.h"
 
 int main(void) {
     /* Empty queue pops 0; pushing 0 is a no-op */
@@ -36,6 +39,39 @@ int main(void) {
     /* Esc with nothing open queues quit (5) */
     handle_key(0xFF1B);
     CHECK(input_pop() == 5, "Esc with no panel open queues quit");
+
+    /* Seek bar click-and-drag: tracks movement, clamps at edges, stops on release */
+    g_bar_mode = 0;
+    CHECK(handle_mouse_click(1, R_SEEK.x + R_SEEK.w / 2, R_SEEK.y + R_SEEK.h / 2) == 1, "seek bar click handled");
+    int s0 = input_pop();
+    CHECK(s0 >= 1495 && s0 <= 1505, "seek click midpoint (%d)", s0);
+    g_mouse_x = R_SEEK.x + R_SEEK.w + 50;
+    handle_drag(1);
+    CHECK(input_pop() == 1999, "seek drag clamps at 999");
+    handle_drag(1);
+    CHECK(input_pop() == 0, "seek drag deduplicates unchanged pct");
+    handle_release();
+    g_mouse_x = R_SEEK.x;
+    handle_drag(1);
+    CHECK(input_pop() == 0, "seek drag stops after release");
+
+    /* Playlist scrollbar drag clamps within 0..matched - PL_ROWS */
+    pl_clear();
+    for (int i = 0; i < 20; i++) {
+        char p[32];
+        snprintf(p, sizeof(p), "/tmp/track_%02d.mp3", i);
+        pl_append(p);
+    }
+    pl_update_filter();
+    g_pl_open = 1;
+    CHECK(handle_mouse_click(1, R_PL_BAR.x + 2, R_PL_BAR.y) == 1, "playlist scrollbar click");
+    CHECK(g_pl.scroll == 0, "playlist scrollbar top = 0");
+    g_mouse_y = R_PL_BAR.y + R_PL_BAR.h + 20;
+    handle_drag(1);
+    CHECK(g_pl.scroll == 20 - PL_ROWS, "playlist scrollbar drag clamps at bottom (%d)", g_pl.scroll);
+    handle_release();
+    g_pl_open = 0;
+    pl_clear();
 
     return test_done("input");
 }
