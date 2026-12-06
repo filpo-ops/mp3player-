@@ -41,9 +41,21 @@ int convert_file(const char *in_path, const char *out_path, int format, int kbps
         return 0;
     }
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    WriterMeta meta = {
+        .title = t.tags.title[0] ? t.tags.title : t.song,
+        .artist = t.tags.artist[0] ? t.tags.artist : t.artist,
+        .album = t.tags.album,
+        .track_no = t.tags.track_no,
+        .has_replay_gain = t.tags.has_replay_gain, .replay_gain = t.tags.replay_gain,
+        .has_replay_peak = t.tags.has_replay_peak, .replay_peak = t.tags.replay_peak,
+        .has_album_gain = t.tags.has_album_gain,   .album_gain = t.tags.album_gain,
+        .has_album_peak = t.tags.has_album_peak,   .album_peak = t.tags.album_peak,
+        .lyrics = t.lyrics,
+        .art = t.tags.art, .art_len = t.tags.art_len
+    };
     Writer w;
-    if (!dec || !writer_open(&w, out_path, format, t.channels, t.sample_rate, t.bits > 16 ? 24 : 16,
-                             kbps, t.artist, t.song)) {
+    if (!dec || !writer_open_meta(&w, out_path, format, t.channels, t.sample_rate, t.bits > 16 ? 24 : 16,
+                                  kbps, &meta)) {
         snprintf(err, err_max, "CANNOT WRITE %s", strerror(errno));
         free(dec);
         track_free(&t);

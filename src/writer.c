@@ -46,10 +46,13 @@ static void rs_push(Resampler *r, const float *in, int n, Mp3Enc *e) {
     r->pos -= drop;
 }
 
-static size_t riff_info(uint8_t *p, const char *artist, const char *song) {
+static size_t riff_info(uint8_t *p, const Writer *w) {
     size_t n = 12;
-    const char *ids[2] = { "INAM", "IART" }, *texts[2] = { song, artist };
-    for (int k = 0; k < 2; k++) {
+    char trk[16] = "";
+    if (w->track_no > 0) snprintf(trk, sizeof(trk), "%d", w->track_no);
+    const char *ids[4] = { "INAM", "IART", "IPRD", "ITRK" };
+    const char *texts[4] = { w->song, w->artist, w->album, trk };
+    for (int k = 0; k < 4; k++) {
         size_t len = strlen(texts[k]) + 1;
         if (len == 1) continue;
         memcpy(p + n, ids[k], 4);
@@ -67,12 +70,12 @@ static size_t riff_info(uint8_t *p, const char *artist, const char *song) {
 
 /* Header for the WAV / AIFF data written so far (rewritten at the end with the sizes) */
 static void pcm_header(Writer *w) {
-    uint8_t h[512];
+    uint8_t h[1200];
     size_t n = 0;
     uint32_t bytes = (uint32_t)(w->samples * w->channels * (w->bits / 8)), align = (uint32_t)w->channels * (w->bits / 8);
     if (w->format == FMT_WAV) {
-        uint8_t info[300];
-        size_t il = riff_info(info, w->artist, w->song);
+        uint8_t info[1024];
+        size_t il = riff_info(info, w);
         memcpy(h, "RIFF", 4);
         put_le32(h + 4, (uint32_t)(4 + 24 + il + 8 + bytes + (bytes & 1)));
         memcpy(h + 8, "WAVEfmt ", 8);
@@ -122,71 +125,139 @@ static void pcm_header(Writer *w) {
     fwrite(h, 1, n, w->f);
 }
 
-int writer_open(Writer *w, const char *path, int format, int channels, int rate, int bits,
-                       int kbps, const char *artist, const char *song) {
+static void write_flac_meta(const Writer *w) {
+    static const char VENDOR[] = "mp3_player";
+    const char *keys[9], *vals[9];
+    char trk[16], tg[32], tp[32], ag[32], ap[32];
+    int count = 0;
+#define ADD_VC(k, v) do { const char *val_ = (v); if (val_ && val_[0]) { keys[count] = (k); vals[count] = val_; count++; } } while (0)
+    ADD_VC("TITLE=", w->song);
+    ADD_VC("ARTIST=", w->artist);
+    ADD_VC("ALBUM=", w->album);
+    if (w->track_no > 0) { snprintf(trk, sizeof(trk), "%d", w->track_no); ADD_VC("TRACKNUMBER=", trk); }
+    if (w->has_replay_gain) { snprintf(tg, sizeof(tg), "%+.2f dB", w->replay_gain); ADD_VC("REPLAYGAIN_TRACK_GAIN=", tg); }
+    if (w->has_replay_peak) { snprintf(tp, sizeof(tp), "%.6f", w->replay_peak);     ADD_VC("REPLAYGAIN_TRACK_PEAK=", tp); }
+    if (w->has_album_gain)  { snprintf(ag, sizeof(ag), "%+.2f dB", w->album_gain);  ADD_VC("REPLAYGAIN_ALBUM_GAIN=", ag); }
+    if (w->has_album_peak)  { snprintf(ap, sizeof(ap), "%.6f", w->album_peak);      ADD_VC("REPLAYGAIN_ALBUM_PEAK=", ap); }
+    ADD_VC("LYRICS=", w->lyrics);
+#undef ADD_VC
+
+    size_t vc_body = 4 + (sizeof(VENDOR) - 1) + 4;
+    for (int k = 0; k < count; k++) vc_body += 4 + strlen(keys[k]) + strlen(vals[k]);
+    int has_vc = count > 0 && vc_body <= 0xFFFFFFu;
+    int has_art = w->art && w->art_len > 2 && w->art_len <= 0xFFFFFFu - 64;
+
+    uint8_t head[8 + 34];
+    memcpy(head, "fLaC", 4);
+    head[4] = (has_vc || has_art) ? 0x00 : 0x80; /* STREAMINFO */
+    head[5] = 0; head[6] = 0; head[7] = 34;
+    flac_streaminfo(w->flac, head + 8);
+    fwrite(head, 1, sizeof(head), w->f);
+
+    if (has_vc) {
+        uint8_t *vc = (uint8_t *)malloc(4 + vc_body);
+        if (vc) {
+            size_t n = 4;
+            put_le32(vc + n, sizeof(VENDOR) - 1);
+            memcpy(vc + n + 4, VENDOR, sizeof(VENDOR) - 1);
+            n += 4 + sizeof(VENDOR) - 1;
+            put_le32(vc + n, (uint32_t)count);
+            n += 4;
+            for (int k = 0; k < count; k++) {
+                size_t kl = strlen(keys[k]), vl = strlen(vals[k]);
+                put_le32(vc + n, (uint32_t)(kl + vl));
+                memcpy(vc + n + 4, keys[k], kl);
+                memcpy(vc + n + 4 + kl, vals[k], vl);
+                n += 4 + kl + vl;
+            }
+            vc[0] = (uint8_t)((has_art ? 0x00 : 0x80) | 4); /* VORBIS_COMMENT */
+            vc[1] = (uint8_t)(vc_body >> 16); vc[2] = (uint8_t)(vc_body >> 8); vc[3] = (uint8_t)vc_body;
+            fwrite(vc, 1, n, w->f);
+            free(vc);
+        }
+    }
+    if (has_art) {
+        const char *mime = (w->art[0] == 0xFF && w->art[1] == 0xD8) ? "image/jpeg" : "image/png";
+        size_t ml = strlen(mime), pic_body = 4 + 4 + ml + 4 + 16 + 4 + w->art_len;
+        uint8_t hdr[64];
+        size_t n = 4;
+        put_be32(hdr + n, 3); n += 4;             /* front cover */
+        put_be32(hdr + n, (uint32_t)ml); n += 4;
+        memcpy(hdr + n, mime, ml); n += ml;
+        put_be32(hdr + n, 0); n += 4;             /* description */
+        memset(hdr + n, 0, 16); n += 16;          /* width, height, depth, colors */
+        put_be32(hdr + n, (uint32_t)w->art_len); n += 4;
+        hdr[0] = 0x86;                            /* PICTURE, last block */
+        hdr[1] = (uint8_t)(pic_body >> 16); hdr[2] = (uint8_t)(pic_body >> 8); hdr[3] = (uint8_t)pic_body;
+        fwrite(hdr, 1, n, w->f);
+        fwrite(w->art, 1, w->art_len, w->f);
+    }
+}
+
+static void writer_free_meta(Writer *w) {
+    free(w->lyrics);
+    free(w->art);
+    w->lyrics = NULL;
+    w->art = NULL;
+    w->art_len = 0;
+}
+
+int writer_open_meta(Writer *w, const char *path, int format, int channels, int rate, int bits,
+                     int kbps, const WriterMeta *meta) {
     memset(w, 0, sizeof(*w));
     w->format = format;
     w->channels = channels;
     w->sample_rate = rate;
     w->bits = bits;
-    snprintf(w->artist, sizeof(w->artist), "%s", artist);
-    snprintf(w->song, sizeof(w->song), "%s", song);
+    if (meta) {
+        if (meta->artist) snprintf(w->artist, sizeof(w->artist), "%s", meta->artist);
+        if (meta->title)  snprintf(w->song, sizeof(w->song), "%s", meta->title);
+        if (meta->album)  snprintf(w->album, sizeof(w->album), "%s", meta->album);
+        w->track_no = meta->track_no;
+        w->has_replay_gain = meta->has_replay_gain; w->replay_gain = meta->replay_gain;
+        w->has_replay_peak = meta->has_replay_peak; w->replay_peak = meta->replay_peak;
+        w->has_album_gain = meta->has_album_gain;   w->album_gain = meta->album_gain;
+        w->has_album_peak = meta->has_album_peak;   w->album_peak = meta->album_peak;
+        if (meta->lyrics && meta->lyrics[0]) w->lyrics = strdup(meta->lyrics);
+        if (meta->art && meta->art_len > 0) {
+            w->art = (uint8_t *)malloc(meta->art_len);
+            if (w->art) { memcpy(w->art, meta->art, meta->art_len); w->art_len = meta->art_len; }
+        }
+    }
     if (format == FMT_MP3) {
         /* Resample rates MPEG-1 cannot carry to the nearest family member */
         int to = (rate == 32000 || rate == 44100 || rate == 48000) ? rate :
                  (rate % 11025 == 0) ? 44100 : (rate <= 16000 && rate % 8000 == 0) ? 32000 : 48000;
         w->mp3 = (Mp3Enc *)malloc(sizeof(Mp3Enc));
-        if (!w->mp3 || !mp3enc_init(w->mp3, channels, to, kbps)) { free(w->mp3); return 0; }
+        if (!w->mp3 || !mp3enc_init(w->mp3, channels, to, kbps)) { free(w->mp3); writer_free_meta(w); return 0; }
         if (to != rate) {
             w->rs = (Resampler *)malloc(sizeof(Resampler));
-            if (!w->rs) { free(w->mp3); return 0; }
+            if (!w->rs) { free(w->mp3); writer_free_meta(w); return 0; }
             rs_init(w->rs, channels, rate, to);
         }
     }
     w->f = fopen(path, "wb");
-    if (!w->f) { free(w->mp3); free(w->rs); return 0; }
+    if (!w->f) { free(w->mp3); free(w->rs); writer_free_meta(w); return 0; }
     if (format == FMT_WAV || format == FMT_AIFF) pcm_header(w);
     if (format == FMT_FLAC) {
         w->flac = (FlacEnc *)calloc(1, sizeof(FlacEnc));
-        if (!w->flac) { fclose(w->f); return 0; }
+        if (!w->flac) { fclose(w->f); writer_free_meta(w); return 0; }
         w->flac->channels = channels;
         w->flac->bits = bits;
         w->flac->sample_rate = rate;
         md5_init(&w->flac->md5);
-        uint8_t head[8 + 34];
-        memcpy(head, "fLaC", 4);
-        int has_tags = artist[0] || song[0];
-        head[4] = has_tags ? 0x00 : 0x80; /* STREAMINFO, last block unless tags follow */
-        head[5] = 0; head[6] = 0; head[7] = 34;
-        flac_streaminfo(w->flac, head + 8);
-        fwrite(head, 1, sizeof(head), w->f);
-        if (has_tags) {
-            uint8_t vc[256];
-            static const char VENDOR[] = "mp3_player";
-            size_t n = 4;
-            put_le32(vc + n, sizeof(VENDOR) - 1);
-            memcpy(vc + n + 4, VENDOR, sizeof(VENDOR) - 1);
-            n += 4 + sizeof(VENDOR) - 1;
-            size_t count_at = n;
-            n += 4;
-            uint32_t count = 0;
-            const char *keys[2] = { "TITLE=", "ARTIST=" }, *texts[2] = { w->song, w->artist };
-            for (int k = 0; k < 2; k++) {
-                if (!texts[k][0]) continue;
-                size_t kl = strlen(keys[k]), tl = strlen(texts[k]);
-                put_le32(vc + n, (uint32_t)(kl + tl));
-                memcpy(vc + n + 4, keys[k], kl);
-                memcpy(vc + n + 4 + kl, texts[k], tl);
-                n += 4 + kl + tl;
-                count++;
-            }
-            put_le32(vc + count_at, count);
-            vc[0] = 0x84; /* VORBIS_COMMENT, last block */
-            vc[1] = (uint8_t)((n - 4) >> 16); vc[2] = (uint8_t)((n - 4) >> 8); vc[3] = (uint8_t)(n - 4);
-            fwrite(vc, 1, n, w->f);
-        }
+        write_flac_meta(w);
     }
     return 1;
+}
+
+int writer_open(Writer *w, const char *path, int format, int channels, int rate, int bits,
+                int kbps, const char *artist, const char *song) {
+    WriterMeta m;
+    memset(&m, 0, sizeof(m));
+    m.artist = artist;
+    m.title = song;
+    return writer_open_meta(w, path, format, channels, rate, bits, kbps, &m);
 }
 
 int32_t to16(int32_t v) {
@@ -251,9 +322,18 @@ int writer_close(Writer *w) {
             rs_push(w->rs, silence, RS_TAPS, w->mp3);
             free(w->rs);
         }
-        mp3enc_finish(w->mp3, w->f, w->artist, w->song);
+        WriterMeta m = {
+            .title = w->song, .artist = w->artist, .album = w->album, .track_no = w->track_no,
+            .has_replay_gain = w->has_replay_gain, .has_replay_peak = w->has_replay_peak,
+            .replay_gain = w->replay_gain, .replay_peak = w->replay_peak,
+            .has_album_gain = w->has_album_gain, .has_album_peak = w->has_album_peak,
+            .album_gain = w->album_gain, .album_peak = w->album_peak,
+            .lyrics = w->lyrics, .art = w->art, .art_len = w->art_len
+        };
+        mp3enc_finish_meta(w->mp3, w->f, &m);
         free(w->mp3);
     }
+    writer_free_meta(w);
     int ok = !ferror(w->f);
     return (fclose(w->f) == 0) && ok;
 }

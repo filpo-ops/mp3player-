@@ -212,6 +212,68 @@ static void conversions(void) {
     free(in);
 }
 
+/* convert_file keeps UTF-8 metadata, ReplayGain, lyrics, and embedded cover art */
+static void convert_metadata(void) {
+    long n = RATE / 2;
+    int32_t *in = make_signal(n, 2, 16);
+    static const uint8_t fake_jpg[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0xFF, 0xD9 };
+    WriterMeta meta = {
+        .title = "Caf\xC3\xA9 \xE2\x99\xAA",
+        .artist = "Bj\xC3\xB6rk",
+        .album = "Homog\xC3\xA9nic",
+        .track_no = 4,
+        .has_replay_gain = 1, .replay_gain = -5.25f,
+        .has_replay_peak = 1, .replay_peak = 0.912345f,
+        .has_album_gain = 1,  .album_gain = -4.50f,
+        .has_album_peak = 1,  .album_peak = 0.987654f,
+        .lyrics = "[00:01.00]Line one\n[00:02.00]Caf\xC3\xA9",
+        .art = fake_jpg, .art_len = sizeof(fake_jpg)
+    };
+    const char *src = test_tmp("meta_src.flac");
+    Writer w;
+    CHECK(writer_open_meta(&w, src, FMT_FLAC, 2, RATE, 16, 0, &meta), "write meta_src.flac");
+    for (long i = 0; i < n; i += 1152) writer_push(&w, in + i * 2, (int)(n - i < 1152 ? n - i : 1152));
+    CHECK(writer_close(&w), "close meta_src.flac");
+
+    /* FLAC -> MP3 -> FLAC keeps every tag, ReplayGain gain/peak, lyrics and cover art */
+    const char *mp3_dst = test_tmp("meta_out.mp3");
+    const char *flac_dst = test_tmp("meta_roundtrip.flac");
+    const char *wav_dst = test_tmp("meta_out.wav");
+    char err[96] = "";
+    CHECK(convert_file(src, mp3_dst, FMT_MP3, 192, -1, err, sizeof(err)), "FLAC->MP3 meta: %s", err);
+    CHECK(convert_file(mp3_dst, flac_dst, FMT_FLAC, 0, -1, err, sizeof(err)), "MP3->FLAC meta: %s", err);
+    CHECK(convert_file(src, wav_dst, FMT_WAV, 0, -1, err, sizeof(err)), "FLAC->WAV meta: %s", err);
+
+    const char *paths[2] = { mp3_dst, flac_dst };
+    for (int k = 0; k < 2; k++) {
+        Track t;
+        memset(&t, 0, sizeof(t));
+        CHECK(load_track(paths[k], &t), "load %s", paths[k]);
+        CHECK(!strcmp(t.tags.title, meta.title) && !strcmp(t.tags.artist, meta.artist) && !strcmp(t.tags.album, meta.album),
+              "%s UTF-8 tags: '%s' / '%s' / '%s'", paths[k], t.tags.title, t.tags.artist, t.tags.album);
+        CHECK(t.tags.track_no == 4, "%s track_no %d", paths[k], t.tags.track_no);
+        CHECK(t.tags.has_replay_gain && fabsf(t.tags.replay_gain + 5.25f) < 0.02f &&
+              t.tags.has_replay_peak && fabsf(t.tags.replay_peak - 0.912345f) < 0.001f,
+              "%s track RG: %d %.2f / %d %.4f", paths[k], t.tags.has_replay_gain, t.tags.replay_gain, t.tags.has_replay_peak, t.tags.replay_peak);
+        CHECK(t.tags.has_album_gain && fabsf(t.tags.album_gain + 4.50f) < 0.02f &&
+              t.tags.has_album_peak && fabsf(t.tags.album_peak - 0.987654f) < 0.001f,
+              "%s album RG: %d %.2f / %d %.4f", paths[k], t.tags.has_album_gain, t.tags.album_gain, t.tags.has_album_peak, t.tags.album_peak);
+        CHECK(t.lyrics && !strcmp(t.lyrics, meta.lyrics), "%s lyrics preserved", paths[k]);
+        CHECK(t.tags.art && t.tags.art_len == sizeof(fake_jpg) && !memcmp(t.tags.art, fake_jpg, sizeof(fake_jpg)) && t.tags.art_front,
+              "%s front cover art preserved (%zu bytes)", paths[k], t.tags.art_len);
+        track_free(&t);
+    }
+
+    Track tw;
+    memset(&tw, 0, sizeof(tw));
+    CHECK(load_track(wav_dst, &tw), "load meta_out.wav");
+    CHECK(!strcmp(tw.tags.title, meta.title) && !strcmp(tw.tags.artist, meta.artist) &&
+          !strcmp(tw.tags.album, meta.album) && tw.tags.track_no == 4,
+          "WAV UTF-8 tags: '%s' / '%s' / '%s' #%d", tw.tags.title, tw.tags.artist, tw.tags.album, tw.tags.track_no);
+    track_free(&tw);
+    free(in);
+}
+
 int main(void) {
     init_dsp_tables();
     for (int ch = 1; ch <= 2; ch++) {
@@ -228,5 +290,6 @@ int main(void) {
     mp3_timing(32000, 2, 128);
     mp3_attacks();
     conversions();
+    convert_metadata();
     return test_done("codecs");
 }
