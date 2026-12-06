@@ -34,6 +34,7 @@ void pl_clear(void) {
     g_pl.gap = 0;
     g_pl.order_n = 0;
     g_pl.scroll = 0;
+    g_pl.rev++;
 }
 
 int pl_append(const char *path) {
@@ -59,6 +60,7 @@ int pl_append(const char *path) {
     text_utf8((const uint8_t *)base, len, it->label, sizeof(it->label));
     g_pl.n++;
     g_pl.order_n = 0;
+    g_pl.rev++;
     return 1;
 }
 
@@ -701,6 +703,7 @@ void pl_remove(int i) {
     memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
     g_pl.n--;
     g_pl.order_n = 0;
+    g_pl.rev++;
     if (g_pl.cur == i) { g_pl.cur = -1; g_pl.gap = i; }
     else if (g_pl.cur > i) g_pl.cur--;
     else if (g_pl.cur < 0 && g_pl.gap > i) g_pl.gap--;
@@ -805,8 +808,8 @@ void pl_probe(PlItem *it) {
         if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
     } else {
         if (seconds >= 0) it->secs = (int)seconds;
-        if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
-        else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+        if (t.song[0] && t.artist[0]) { snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song); g_pl.rev++; }
+        else if (t.song[0])           { snprintf(it->label, sizeof(it->label), "%s", t.song); g_pl.rev++; }
     }
     free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
     free(t.lyrics);

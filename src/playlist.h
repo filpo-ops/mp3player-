@@ -30,6 +30,7 @@ typedef struct {
     int *order;        /* shuffle: every index in a random order, walked from pos */
     int order_n, pos;
     int scroll;
+    uint64_t rev;      /* bumped whenever items or their labels change */
 } Playlist;
 
 extern Playlist g_pl;
