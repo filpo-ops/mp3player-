@@ -133,18 +133,6 @@ static int list_kind(const char *path) {
 
 int pl_is_list(const char *path) { return list_kind(path) != 0; }
 
-/* Latin-1 into UTF-8, for lists written by older Windows players */
-static int latin1_utf8(const char *in, char *out, size_t max) {
-    size_t n = 0;
-    for (const uint8_t *p = (const uint8_t *)in; *p; p++) {
-        if (n + 3 > max) return 0;
-        if (*p < 0x80) out[n++] = (char)*p;
-        else { out[n++] = (char)(0xC0 | *p >> 6); out[n++] = (char)(0x80 | (*p & 0x3F)); }
-    }
-    out[n] = '\0';
-    return 1;
-}
-
 /* Drop the . folders and doubled slashes from a path, in place. (.. stays: through a
  * link it need not mean the folder the text before it names.) */
 static void path_tidy(char *p) {
@@ -315,15 +303,6 @@ int pl_append_cue(const char *path, const PlCue *src) {
 }
 
 typedef struct { int number, start, pregap, audio; char title[100], performer[64]; } CueTrack;
-
-static int utf8_ok(const char *s) {
-    for (const uint8_t *p = (const uint8_t *)s; *p; ) {
-        int extra = (*p < 0x80) ? 0 : (*p >= 0xC2 && *p < 0xE0) ? 1 : (*p >= 0xE0 && *p < 0xF0) ? 2 : (*p >= 0xF0 && *p < 0xF5) ? 3 : -1;
-        if (extra < 0) return 0;
-        for (p++; extra > 0; extra--, p++) if ((*p & 0xC0) != 0x80) return 0;
-    }
-    return 1;
-}
 
 /* A word of a CUE line, or a "quoted" string (tabs in it become spaces);
  * returns where the line goes on */
