@@ -7,6 +7,7 @@
 #include "convert.h"
 #include "cover.h"
 #include "gui.h"
+#include "lyrics.h"
 #include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -164,6 +165,10 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     if (g_help_open) {
         gui_help();
+    } else if (g_lyrics_open) {
+        /* synced lines are timed from the start of the file, which a CUE sheet's track is not */
+        double into = (trk->base + (trk->skip_start - trk->whole_skip) + cur_frame * 1152.0) / rate;
+        gui_lyrics(into, total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
     } else if (g_conv.open) {
         gui_converter(trk, tick);
     } else if (g_pl_open) {

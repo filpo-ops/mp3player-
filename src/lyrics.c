@@ -177,3 +177,52 @@ int lyrics_at(const Lyrics *l, double sec) {
     }
     return lo;
 }
+
+Lyrics g_lyrics;
+int g_lyrics_open;
+
+/* A text file of at most 1 MB, NUL-terminated; NULL when there is none */
+static char *lrc_read_file(const char *path, size_t *len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    char *text = NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20) &&
+        (text = (char *)malloc((size_t)st.st_size + 1))) {
+        ssize_t got = read(fd, text, (size_t)st.st_size);
+        if (got <= 0) { free(text); text = NULL; }
+        else { text[got] = '\0'; *len = (size_t)got; }
+    }
+    close(fd);
+    return text;
+}
+
+int lyrics_load(Lyrics *out, const char *track_path, const char *embedded) {
+    lyrics_free(out);
+    Lyrics file = { 0 }, tags = { 0 };
+    /* song.mp3 -> song.lrc (or .LRC) */
+    const char *slash = strrchr(track_path, '/'), *dot = strrchr(track_path, '.');
+    int stem = (int)((dot && (!slash || dot > slash)) ? (size_t)(dot - track_path) : strlen(track_path));
+    static const char *const EXT[] = { ".lrc", ".LRC" };
+    for (int i = 0; i < 2 && !file.n && track_path[0]; i++) {
+        char path[1100];
+        size_t len = 0;
+        if (snprintf(path, sizeof(path), "%.*s%s", stem, track_path, EXT[i]) >= (int)sizeof(path)) break;
+        char *text = lrc_read_file(path, &len);
+        if (text && lyrics_parse(&file, text, len)) {
+            const char *name = strrchr(path, '/');
+            snprintf(file.source, sizeof(file.source), "%.47s", name ? name + 1 : path);
+        }
+        free(text);
+    }
+    if (embedded && lyrics_parse(&tags, embedded, strlen(embedded))) snprintf(tags.source, sizeof(tags.source), "TAGS");
+    /* the file, unless only the tags are synced */
+    Lyrics *pick = (file.n && (file.synced || !tags.synced)) ? &file : tags.n ? &tags : NULL;
+    if (pick) {
+        *out = *pick;
+        memset(pick, 0, sizeof(*pick));
+    }
+    lyrics_free(&file);
+    lyrics_free(&tags);
+    return out->n > 0;
+}

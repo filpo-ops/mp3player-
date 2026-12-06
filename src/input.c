@@ -1,5 +1,6 @@
 /* What the player does with input: mouse clicks on the layout, drags, and keys, turned into actions for the main loop */
 #include "input.h"
+#include "lyrics.h"
 #include "browser.h"
 #include "controls.h"
 #include "convert.h"
@@ -100,7 +101,7 @@ int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_PL_ADD, mx, my))   {
             g_fbrowse.open = 1;
             g_fbrowse.purpose = 1;
-            g_pl_open = g_conv.open = g_eq_open = 0;
+            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             return 1;
         }
@@ -184,20 +185,20 @@ int handle_mouse_click(int button, int mx, int my) {
     }
     if (in_rect(&R_CONV, mx, my))  {
         gui_press(&R_CONV, 8);
-        if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0;
+        if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
         return 1;
     }
     if (in_rect(&R_LIST, mx, my))  {
         g_pl_open = !g_pl_open;
         if (g_pl_open) {
-            g_conv.open = g_eq_open = g_fbrowse.open = 0;
+            g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
             pl_show_current();
         }
         return 1;
     }
     if (in_rect(&R_EQ, mx, my))    {
         g_eq_open = !g_eq_open;
-        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
+        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
         return 1;
     }
     if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
@@ -207,7 +208,7 @@ int handle_mouse_click(int button, int mx, int my) {
         g_fbrowse.open = !g_fbrowse.open;
         g_fbrowse.purpose = 0;
         if (g_fbrowse.open) {
-            g_pl_open = g_conv.open = g_eq_open = 0;
+            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
         }
         return 1;
@@ -387,14 +388,14 @@ void handle_key(uint32_t key) {
             g_fbrowse.open = !g_fbrowse.open;
             g_fbrowse.purpose = 0;
             if (g_fbrowse.open) {
-                g_pl_open = g_conv.open = g_eq_open = 0;
+                g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
                 if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             }
         }
         break;
     case '/':
         if (!bar) {
-            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = 0; }
+            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; }
             g_pl_filtering = 1;
             g_pl_filter[0] = '\0';
             pl_update_filter();
@@ -403,7 +404,7 @@ void handle_key(uint32_t key) {
     case 'e':
         if (!bar) {
             g_eq_open = !g_eq_open;
-            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = 0;
+            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
         }
         break;
     case 0xFF51:     g_gui_action = 3; break;                         /* Left = 5 s back */
@@ -411,9 +412,13 @@ void handle_key(uint32_t key) {
     case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
     case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
     case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-    case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = 0; } break;
-    case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = 0; } break;
+    case 'c':        if (!bar) { gui_press(&R_CONV, 8); if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
+    case 'l':        if (!bar) { gui_press(&R_LIST, 50); if (g_pl_open) g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; } break;
     case 'a':        if (!bar && g_albumart.ok) g_gui_action = 53; break; /* Big cover */
+    case 'y':        /* Lyrics */
+        g_lyrics_open = !g_lyrics_open;
+        if (g_lyrics_open && !bar) g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = 0;
+        break;
     case 'z':        g_gui_action = 60; break;                        /* Sleep timer */
     case 'b':        g_gui_action = 61; break;                        /* A-B loop */
     case '[':        g_gui_action = 62; break;                        /* Slower */
@@ -446,6 +451,7 @@ void handle_key(uint32_t key) {
             }
         } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
         else if (g_eq_open && !bar) g_eq_open = 0;
+        else if (g_lyrics_open && !bar) g_lyrics_open = 0;
         else g_gui_action = 5;
         break;
     case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */

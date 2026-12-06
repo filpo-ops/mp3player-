@@ -1,9 +1,10 @@
-/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter and the keys */
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter, the lyrics and the keys */
 #include "panels.h"
 #include "controls.h"
 #include "convert.h"
 #include "cover.h"
 #include "gui.h"
+#include "lyrics.h"
 #include "sound.h"
 #include "tags.h"
 
@@ -318,7 +319,7 @@ void gui_converter(const Track *trk, unsigned tick) {
 int g_help_open = 0;
 void gui_help(void) {
     /* rows of { key, what it does }; a row with no key is a column heading */
-    static const char *const HELP[3][11][2] = {
+    static const char *const HELP[3][12][2] = {
         { { NULL, "PLAYBACK" },
           { "SPACE", "PLAY / PAUSE" },
           { "<- ->", "SEEK 5 S BACK / FORWARD" },
@@ -337,6 +338,7 @@ void gui_help(void) {
           { "E", "EQUALIZER" },
           { "C", "CONVERTER" },
           { "A", "BIG COVER" },
+          { "Y", "LYRICS" },
           { "M", "MINI BAR" },
           { "? F1", "THESE KEYS" },
           { "ESC", "CLOSE THE PANEL, OR QUIT" },
@@ -357,15 +359,73 @@ void gui_help(void) {
     gui_heading(ox + 24, oy + 140, 672, "KEYS", "ANY KEY OR CLICK CLOSES THIS");
     gui_screen(ox + 22, oy + 156, 676, 148);
     for (int c = 0; c < 3; c++) {
-        int x = ox + 34 + c * 222, y = oy + 164;
-        for (int r = 0; r < 11 && HELP[c][r][1]; r++, y += 12) {
+        int x = ox + 34 + c * 222, y = oy + 162;
+        for (int r = 0; r < 12 && HELP[c][r][1]; r++, y += 11) {
             if (!HELP[c][r][0]) {
                 gui_small(x, y, HELP[c][r][1], C_CYAN);
-                gui_rect(x, y + 9, SMALL_W(HELP[c][r][1]), 1, C_PANEL_HI);
+                gui_rect(x, y + 8, SMALL_W(HELP[c][r][1]), 1, C_PANEL_HI);
                 continue;
             }
             gui_small(x, y, HELP[c][r][0], C_YELLOW);
             gui_small(x + 48, y, HELP[c][r][1], C_ICE);
         }
     }
+}
+
+/* One lyric line centered in the panel at y: the line being sung in the big font
+ * when it fits, the others small. Text the fonts lack becomes ASCII or '?'. */
+static void lyric_row(const char *utf8, int y, int big, uint32_t col) {
+    const int left = PANEL_X + 28, width = 664;
+    char text[128];
+    text_utf8((const uint8_t *)utf8, strlen(utf8), text, sizeof(text));
+    if (!text[0] && g_lyrics.synced) snprintf(text, sizeof(text), "~ ~ ~");   /* a pause */
+    if (big && TEXT_W(text, 1) <= width) {
+        gui_text(left + (width - TEXT_W(text, 1)) / 2, y, text, col, 1);
+    } else {
+        int w = SMALL_W(text);
+        gui_small(w <= width ? left + (width - w) / 2 : left, y, text, col);
+    }
+}
+
+/* The lyrics, over the visualizers. Synced ones scroll the line being sung to the
+ * middle as its time comes; plain ones scroll through the song at an even pace. */
+void gui_lyrics(double sec, double progress) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    char sub[64];
+    if (!g_lyrics.n) snprintf(sub, sizeof(sub), "NONE FOUND");
+    else snprintf(sub, sizeof(sub), "%s, FROM %.40s", g_lyrics.synced ? "SYNCED" : "NOT SYNCED", g_lyrics.source);
+    for (char *c = sub; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;
+    gui_heading(ox + 24, oy + 140, 672, "LYRICS", sub);
+    gui_screen(ox + 22, oy + 156, 676, 148);
+    if (!g_lyrics.n) {
+        lyric_row("NO LYRICS FOR THIS TRACK", oy + 214, 1, C_MUTED);   /* (g_lyrics.synced is 0) */
+        lyric_row("PUT A .LRC FILE OF THE SAME NAME BESIDE IT", oy + 232, 0, C_MUTED);
+        return;
+    }
+    g_clip = (GuiRect){ ox + 24, oy + 158, 672, 144 };
+    if (g_lyrics.synced) {
+        /* where the list stands, in lines: the line being sung, sliding in over 0.2 s */
+        int cur = lyrics_at(&g_lyrics, sec);
+        double at = cur;
+        if (cur >= 0 && sec - g_lyrics.line[cur].t < 0.2) at = cur - 1 + (sec - g_lyrics.line[cur].t) / 0.2;
+        const int mid = oy + 226, step = 16;
+        for (int i = (int)at - 6; i <= (int)at + 6; i++) {
+            if (i < 0 || i >= g_lyrics.n) continue;
+            int y = mid + (int)lround((i - at) * step);
+            double away = fabs(i - at);
+            uint32_t col = (i == cur) ? C_YELLOW : away < 1.5 ? C_ICE : away < 3.5 ? C_DIM : C_MUTED;
+            lyric_row(g_lyrics.line[i].text, y & ~1, i == cur, col);
+        }
+    } else {
+        /* the whole text passes once over the length of the song */
+        const int rows = 12, step = 12;
+        double frac = progress < 0 ? 0 : progress > 1 ? 1 : progress;
+        double top = (g_lyrics.n > rows) ? frac * (g_lyrics.n - rows) : 0.0;
+        for (int i = (int)top; i <= (int)top + rows && i < g_lyrics.n; i++) {
+            int y = oy + 162 + (int)lround((i - top) * step);
+            lyric_row(g_lyrics.line[i].text, y & ~1, 0, C_ICE);
+        }
+    }
+    g_clip = FULL_CLIP;
 }

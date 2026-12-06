@@ -29,6 +29,9 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   seeks. A sound device that only takes 16 bits gets TPDF dither.
 - **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
+- **Lyrics:** synced (LRC) or plain, from a `song.lrc` beside `song.mp3` or from
+  the tags (ID3 USLT and SYLT, Vorbis `LYRICS`). Synced lyrics keep the line
+  being sung in the middle of the panel; plain ones scroll through the song.
 - **Desktop integration:** media keys and the desktop media widget through MPRIS,
   drag and drop from the file manager (XDND), and a mini always-on-top bar mode.
 - **Fallbacks:** without an X server the player runs in the terminal; without a
@@ -89,6 +92,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
 | C | Converter |
 | A | Big cover view |
+| Y | Lyrics |
 | M | Switch between the player and the mini bar |
 | ? or F1 | The keys, over the player (also the ? button in the title bar; any key or click closes them) |
 | Esc | Close the open panel, or quit |
@@ -113,5 +117,7 @@ is shown in the title bar too, and the desktop's media controls can set it.
 
 - MP3 means Layer III: Layer I and II files are not supported, nor is Opus. The
   converter reads Ogg Vorbis but does not write it.
+- Lyrics are drawn in the player's pixel fonts: accented letters lose their
+  accents, and other scripts show as `?`.
 - The MP3 encoder has no psychoacoustic model, scalefactors or short blocks, so
   at the same bitrate it sounds worse than LAME.

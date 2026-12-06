@@ -1,4 +1,4 @@
-/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter and the keys */
+/* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter, the lyrics and the keys */
 #ifndef PANELS_H
 #define PANELS_H
 
@@ -18,5 +18,9 @@ void gui_converter(const Track *trk, unsigned tick);
 /* The keys, shown over the panels until the next key or click */
 extern int g_help_open;
 void gui_help(void);
+
+/* The lyrics panel: synced lines are timed in sec from the start of the file,
+ * plain text scrolls with progress through the track, 0 to 1 */
+void gui_lyrics(double sec, double progress);
 
 #endif
