@@ -379,7 +379,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
-    uint32_t events = 0x00008065; /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
+    uint32_t events = 0x0000806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure */
     uint32_t colormap = res_base | 4;
     if (argb_visual) {
         uint32_t cm[4] = { 78 | (4u << 16), colormap, root_win, argb_visual }; /* CreateColormap, alloc None */
