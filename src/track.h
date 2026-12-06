@@ -51,6 +51,8 @@ typedef struct {
     /* Ogg Vorbis: the decoder; and a cover decoded out of a comment */
     struct VorbisDec *vorbis;
     uint8_t *art_buf;
+    /* the lyrics in the tags, UTF-8 (LRC when synced); shared like buf */
+    char *lyrics;
     float replay_gain;
     int has_replay_gain;
     ExtraTags tags;

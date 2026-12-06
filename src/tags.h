@@ -14,11 +14,17 @@ typedef struct {
     const uint8_t *art;
     size_t art_len;
     int art_front;   /* the picture is marked as the front cover */
+    /* the first lyrics frames, plain (USLT) and synced (SYLT), as found */
+    const uint8_t *uslt, *sylt;
+    size_t uslt_len, sylt_len;
 } ExtraTags;
 
 uint32_t id3_size(const uint8_t *p, int syncsafe);
 void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max);
 void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max);
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max, char *title, size_t title_max, ExtraTags *x);
+/* The lyrics in the tag's frames as UTF-8 text, newly allocated: SYLT as LRC (its
+ * times in frames are counted at sample_rate), else USLT; NULL when there are none */
+char *id3_lyrics(const ExtraTags *x, int sample_rate);
 
 #endif

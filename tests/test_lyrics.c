@@ -1,11 +1,41 @@
-/* Lyrics: LRC and plain text parsed, and the line being sung found */
+/* Lyrics: LRC and plain text parsed, the line being sung found, and lyrics taken
+ * from Vorbis comments and from an MP3's ID3 tag */
 #include "test.h"
 #include "lyrics.h"
+#include "track.h"
 
 static int parse(Lyrics *l, const char *text) { return lyrics_parse(l, text, strlen(text)); }
 
 static int line_is(const Lyrics *l, int i, double t, const char *text) {
     return i < l->n && fabs(l->line[i].t - t) < 1e-9 && !strcmp(l->line[i].text, text);
+}
+
+/* A Vorbis comment block (as FLAC and Ogg keep them) of the given NUL-terminated
+ * comments, ended by an empty string */
+static size_t comments(uint8_t *out, const char *const *c) {
+    size_t n = 0, count = 0;
+    put_le32(out, 6);
+    memcpy(out + 4, "vendor", 6);
+    n = 14;
+    for (; c[count][0]; count++) {
+        size_t len = strlen(c[count]);
+        put_le32(out + n, (uint32_t)len);
+        memcpy(out + n + 4, c[count], len);
+        n += 4 + len;
+    }
+    put_le32(out + 10, (uint32_t)count);
+    return n;
+}
+
+static int comment_lyrics(const char *const *c, const char *want) {
+    static uint8_t block[4096];
+    Track t;
+    memset(&t, 0, sizeof(t));
+    flac_comments(&t, block, comments(block, c));
+    int ok = want ? t.lyrics && !strcmp(t.lyrics, want) : !t.lyrics;
+    if (!ok) printf("  comments gave '%s'\n", t.lyrics ? t.lyrics : "(none)");
+    free(t.lyrics);
+    return ok;
 }
 
 int main(void) {
@@ -68,5 +98,38 @@ int main(void) {
     snprintf(many + n, sizeof(many) - n, "la");
     CHECK(parse(&l, many) && l.n == 32 && !strcmp(l.line[31].text, "la"), "many tags: %d lines", l.n);
     lyrics_free(&l);
+
+    /* Vorbis comments: LYRICS or UNSYNCEDLYRICS, and synced ones win whichever comes first */
+    static const char *const plain_first[] = { "TITLE=x", "LYRICS=just words", "UNSYNCEDLYRICS=[00:01.00]timed", "" };
+    static const char *const synced_first[] = { "lyrics=[00:01.00]timed", "UNSYNCEDLYRICS=just words", "" };
+    static const char *const two_plain[] = { "UNSYNCEDLYRICS=first", "LYRICS=second", "" };
+    static const char *const none[] = { "TITLE=x", "LYRICIST=someone", "" };
+    CHECK(comment_lyrics(plain_first, "[00:01.00]timed"), "comments: synced after plain");
+    CHECK(comment_lyrics(synced_first, "[00:01.00]timed"), "comments: synced before plain");
+    CHECK(comment_lyrics(two_plain, "first"), "comments: the first of two plain");
+    CHECK(comment_lyrics(none, NULL), "comments: no lyrics");
+
+    /* An MP3 with lyrics in its ID3 tag, loaded as the player loads it */
+    FILE *f = fopen("tests/data/tones_44.mp3", "rb");
+    static uint8_t mp3[1 << 20];
+    size_t got = f ? fread(mp3 + 64, 1, sizeof(mp3) - 128, f) : 0;
+    if (f) fclose(f);
+    static const uint8_t tag[] = { 'I', 'D', '3', 3, 0, 0, 0, 0, 0, 39 - 10 + 1,
+                                   'S', 'Y', 'L', 'T', 0, 0, 0, 20, 0, 0,
+                                   3, 'e', 'n', 'g', 2, 1, 0, 'S', 'u', 'n', 'g', 0, 0, 0, 0x30, 0x39,
+                                   'O', 'K', 0, 0 };
+    memcpy(mp3 + 64 - sizeof(tag), tag, sizeof(tag));
+    size_t size = got + sizeof(tag);
+    uint8_t *buf = (uint8_t *)malloc(size + 16);
+    memcpy(buf, mp3 + 64 - sizeof(tag), size);
+    Track t;
+    memset(&t, 0, sizeof(t));
+    CHECK(got > 0 && track_from_memory("tones.mp3", buf, size, &t), "MP3 with a tag: loads");
+    CHECK(t.lyrics && !strcmp(t.lyrics, "[00:12.35]Sung"), "MP3 with a tag: lyrics '%s'", t.lyrics ? t.lyrics : "(none)");
+    Track copy;
+    memset(&copy, 0, sizeof(copy));
+    CHECK(track_share(&t, &copy) && copy.lyrics == t.lyrics, "a shared track shares the lyrics");
+    track_free(&copy);
+    track_free(&t);
     return test_done("lyrics");
 }

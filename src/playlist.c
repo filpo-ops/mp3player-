@@ -828,7 +828,8 @@ void pl_probe(PlItem *it) {
         if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
         else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
     }
-    free(t.art_buf);   /* a cover out of a comment: not wanted here */
+    free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
+    free(t.lyrics);
     munmap(map, size);
 }
 /* Replace the playing track with list item idx. The file is read with the lock

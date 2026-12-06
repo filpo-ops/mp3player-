@@ -123,6 +123,71 @@ int main(void) {
     parse(&t, artist, title, &x, &end);
     CHECK(!strcmp(title, "Whole") && artist[0] == '\0' && end == t.n, "truncated: '%s' / '%s'", title, artist);
 
+    /* Lyrics. USLT: UTF-16 with a description, each string with its own byte order mark */
+    f.n = 0;
+    static const uint8_t uslt[] = { 1, 'e', 'n', 'g', 0xFF, 0xFE, 'd', 0, 0, 0,
+                                    0xFE, 0xFF, 0, 'L', 0, 'a', 0, '\n', 0, 0xE9, 0, 0 };
+    frame(&f, 3, "USLT", uslt, sizeof(uslt));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    char *ly = id3_lyrics(&x, 44100);
+    CHECK(ly && !strcmp(ly, "La\n\xC3\xA9"), "USLT: '%s'", ly ? ly : "(none)");
+    free(ly);
+
+    /* SYLT in UTF-8, in milliseconds: one line a piece; it wins over USLT */
+    static const uint8_t sylt[] = { 3, 'e', 'n', 'g', 2, 1, 'x', 0,
+                                    'H', 'e', 'l', 'l', 'o', 0, 0, 0, 0x03, 0xE8,
+                                    'W', 'o', 'r', 'l', 'd', 0, 0, 0, 0xEA, 0x60 };
+    frame(&f, 3, "SYLT", sylt, sizeof(sylt));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    ly = id3_lyrics(&x, 44100);
+    CHECK(ly && !strcmp(ly, "[00:01.00]Hello\n[01:00.00]World"), "SYLT: '%s'", ly ? ly : "(none)");
+    free(ly);
+
+    /* Syllables: pieces after a line break join it, at the time of its first piece */
+    f.n = 0;
+    static const uint8_t karaoke[] = { 0, 'e', 'n', 'g', 2, 1, 0,
+                                       'H', 'e', 'l', 0, 0, 0, 0x03, 0xE8,
+                                       'l', 'o', 0, 0, 0, 0x05, 0x14,
+                                       '\n', 'W', 0xF6, 'r', 'l', 'd', 0, 0, 0, 0x07, 0xD0,
+                                       ' ', 'a', 'g', 'a', 'i', 'n', 0, 0, 0, 0x09, 0xC4,
+                                       'c', 'u', 't', 0, 0, 0 };     /* no room for its time */
+    frame(&f, 4, "SYLT", karaoke, sizeof(karaoke));
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    ly = id3_lyrics(&x, 44100);
+    CHECK(ly && !strcmp(ly, "[00:01.00]Hello\n[00:02.00]W\xC3\xB6rld again"), "SYLT syllables: '%s'", ly ? ly : "(none)");
+    free(ly);
+
+    /* v2.2 SLT, timed in MPEG frames: 100 frames at 44.1 kHz is 2.61 s */
+    f.n = 0;
+    static const uint8_t slt[] = { 0, 'e', 'n', 'g', 1, 1, 0, 'O', 'n', 'e', 0, 0, 0, 0, 100 };
+    frame(&f, 2, "SLT", slt, sizeof(slt));
+    finish(&t, 2, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    ly = id3_lyrics(&x, 44100);
+    CHECK(ly && !strcmp(ly, "[00:02.61]One"), "SLT in frames: '%s'", ly ? ly : "(none)");
+    free(ly);
+
+    /* SYLT of another kind (5: events) is not lyrics: the USLT next to it is used */
+    f.n = 0;
+    static const uint8_t events[] = { 0, 'e', 'n', 'g', 2, 5, 0, 'E', 0, 0, 0, 0, 1 };
+    static const uint8_t uslt8[] = { 3, 'e', 'n', 'g', 0, 'W', 'o', 'r', 'd', 's' };
+    frame(&f, 3, "SYLT", events, sizeof(events));
+    frame(&f, 3, "USLT", uslt8, sizeof(uslt8));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    ly = id3_lyrics(&x, 44100);
+    CHECK(ly && !strcmp(ly, "Words"), "SYLT of events: '%s'", ly ? ly : "(none)");
+    free(ly);
+    static const uint8_t empty[] = { 3, 'e', 'n', 'g', 0 };
+    f.n = 0;
+    frame(&f, 3, "USLT", empty, sizeof(empty));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!id3_lyrics(&x, 44100), "empty USLT: no lyrics");
+
     /* Not a tag at all */
     memcpy(t.b, "ID2", 3);
     parse(&t, artist, title, &x, &end);
