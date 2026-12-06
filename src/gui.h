@@ -114,7 +114,7 @@ extern const GuiRect R_CV_CLOSE;
 extern const GuiRect R_CV_SRC[2];
 extern const GuiRect R_CV_CHOOSE;
 extern const GuiRect R_CV_FMT[FMT_COUNT];
-extern const GuiRect R_CV_KBPS[7];
+extern const GuiRect R_CV_KBPS[9];
 extern const GuiRect R_CV_GO;
 /* ... and the mini bar */
 extern const GuiRect RB_PREV;

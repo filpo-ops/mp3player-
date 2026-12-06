@@ -197,7 +197,7 @@ int handle_mouse_click(int button, int mx, int my) {
         if (g_conv.use_files && in_rect(&R_CV_CHOOSE, mx, my)) { gui_press(&R_CV_CHOOSE, 32); return 1; }
         for (int i = 0; i < FMT_COUNT; i++)
             if (in_rect(&R_CV_FMT[i], mx, my)) { gui_press(&R_CV_FMT[i], 10 + FMT_ORDER[i]); return 1; }
-        for (int i = 0; i < 7 && g_conv.format == FMT_MP3; i++)
+        for (int i = 0; i < CONV_QUALITIES && g_conv.format == FMT_MP3; i++)
             if (in_rect(&R_CV_KBPS[i], mx, my)) { gui_press(&R_CV_KBPS[i], 20 + i); return 1; }
     }
     if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }

@@ -74,7 +74,7 @@ int convert_file(const char *in_path, const char *out_path, int format, int kbps
     track_free(&t);
     return ok;
 }
-const int CONV_KBPS[7] = { 64, 96, 128, 160, 192, 256, 320 };
+const int CONV_KBPS[CONV_QUALITIES] = { 64, 96, 128, 160, 192, 256, 320, MP3_VBR(2), MP3_VBR(0) };
 
 Converter g_conv = { .format = FMT_MP3, .kbps_i = 2, .fd = -1 };
 

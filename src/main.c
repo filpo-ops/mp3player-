@@ -69,13 +69,23 @@ static int decode_to_file(const char *in_path, const char *out_path) {
     return 0;
 }
 
+/* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
+static int parse_mp3_quality(const char *s) {
+    if (!strcasecmp(s, "vbr")) return MP3_VBR(2);
+    if ((s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' && !s[2]) return MP3_VBR(s[1] - '0');
+    return atoi(s);
+}
+
 /* Headless conversion: the output format follows the output file's extension */
 static int convert_cli(const char *in_path, const char *out_path, int kbps) {
     int format = format_from_path(out_path);
     if (format < 0 || format >= FMT_COUNT) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
-    int valid = 0;
+    int valid = MP3_IS_VBR(kbps);
     for (int b = 1; b < 15; b++) valid |= (BITRATE_TAB[b] == kbps);
-    if (format == FMT_MP3 && !valid) { fprintf(stderr, "MP3 bitrates: 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n"); return 1; }
+    if (format == FMT_MP3 && !valid) {
+        fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
+        return 1;
+    }
     char err[96] = "";
     double t0 = now_seconds();
     if (!convert_file(in_path, out_path, format, kbps, -1, err, sizeof(err))) {
@@ -163,7 +173,7 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
-    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 192);
+    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -298,7 +308,7 @@ int main(int argc, char *argv[]) {
             } else if (act >= 10 && act < 10 + FMT_COUNT && g_conv.state != CONV_RUNNING) {
                 g_conv.format = act - 10;
                 g_conv.state = CONV_IDLE;
-            } else if (act >= 20 && act < 27 && g_conv.state != CONV_RUNNING) {
+            } else if (act >= 20 && act < 20 + CONV_QUALITIES && g_conv.state != CONV_RUNNING) {
                 g_conv.kbps_i = act - 20;
                 g_conv.state = CONV_IDLE;
             } else if (act >= 30 && act <= 32 && g_conv.state != CONV_RUNNING) {
