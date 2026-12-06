@@ -13,7 +13,9 @@
  * and no scalefactors, so the noise is spread evenly), and the result is Huffman
  * coded with the ISO tables the decoder reads. Long blocks only, a lowpass that
  * follows the bitrate, mid/side stereo when the channels are alike, and a bit
- * reservoir that lets busy frames borrow the bytes quiet frames leave over. */
+ * reservoir that lets busy frames borrow the bytes quiet frames leave over.
+ * The file starts with an Info frame in LAME's layout: the frame count, a seek
+ * table, and the encoder's delay and padding, for gapless playback. */
 
 typedef struct {
     uint8_t head[4], side[32];
@@ -26,6 +28,8 @@ typedef struct {
     float lowpass[576];
     float in[2][1152];
     int in_len, frac;
+    long samples;                /* taken in, per channel: the Info tag's padding depends on it */
+    int lowpass_hz;
     float target;                /* steady-quality gain the rate control steers */
     int ix[4][576];
     GranuleInfo gi[4];

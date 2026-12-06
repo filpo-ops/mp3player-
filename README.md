@@ -22,7 +22,8 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   stands in for the file it splits, so opening either gives the tracks.
 - **Converter:** convert the playing track or a batch of files to MP3, FLAC,
   WAV or AIFF. The output is saved next to the source and the original is never
-  changed.
+  changed. MP3s start with an Info frame giving the encoder delay and padding,
+  so they play back at exactly their length and join without gaps.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
   curve, ReplayGain, a 5-band equalizer with presets and a short fade-in after

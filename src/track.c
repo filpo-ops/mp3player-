@@ -546,7 +546,8 @@ static int is_info_frame(const uint8_t *frame, const Mp3FrameHeader *hdr, int *d
             uint32_t flags = be32(p + 4);
             size_t off = 8 + ((flags & 1) ? 4 : 0) + ((flags & 2) ? 4 : 0) + ((flags & 4) ? 100 : 0) + ((flags & 8) ? 4 : 0);
             const uint8_t *e = p + off, *end = frame + hdr->frame_size;
-            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4))) {
+            if (e + 24 <= end && (!memcmp(e, "LAME", 4) || !memcmp(e, "Lavf", 4) || !memcmp(e, "Lavc", 4) || !memcmp(e, "L3.9", 4) ||
+                                   !memcmp(e, "MP3Player", 9))) {   /* this player's own encoder */
                 *delay = (e[21] << 4) | (e[22] >> 4);
                 *padding = ((e[22] & 0x0F) << 8) | e[23];
             }

@@ -286,6 +286,7 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
     int pair_kbps = (channels == 1) ? kbps * 2 : kbps, k = 0;
     while (k < 11 && KBPS[k] < pair_kbps) k++;
     float line = CUT[k] * 1152.0f / sample_rate;
+    e->lowpass_hz = CUT[k];
     for (int i = 0; i < 576; i++) {
         float d = (float)i - (line - 8.0f);
         e->lowpass[i] = (d <= 0.0f) ? 1.0f : (d >= 8.0f) ? 0.0f : 0.5f + 0.5f * cosf((float)M_PI * d / 8.0f);
@@ -294,6 +295,7 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
 }
 
 void mp3enc_push(Mp3Enc *e, const float *pcm, int n) {
+    e->samples += n;
     for (int i = 0; i < n; i++) {
         for (int c = 0; c < e->channels; c++) e->in[c][e->in_len] = pcm[i * e->channels + c];
         if (++e->in_len == 1152) {
@@ -325,13 +327,77 @@ static void write_id3(FILE *f, const char *artist, const char *song) {
     fwrite(tag, 1, n, f);
 }
 
+/* Samples between an input sample going in and coming out of a decoder, less the
+ * decoder's own 529: what the analysis filterbank and MDCT hold back */
+#define MP3ENC_DELAY 528
+
+/* CRC-16 with the polynomial 0x8005, bits reflected (CRC-16/ARC), as LAME's tag uses */
+static uint16_t crc16_arc(uint16_t crc, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (crc & 1) ? (uint16_t)((crc >> 1) ^ 0xA001) : (uint16_t)(crc >> 1);
+    }
+    return crc;
+}
+
+/* The first frame holds no sound, but an Info tag in the layout LAME made common:
+ * the frame and byte counts, a seek table, and the samples the encoder added at
+ * the start (its delay) and at the end (its padding), so a decoder can cut them
+ * and tracks join without a gap. At bitrates whose frames are too small for the
+ * tag, this one frame uses a bigger bitrate; decoders skip it either way. */
+static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
+    int nch = e->channels, side_len = (nch == 1) ? 17 : 32, need = 4 + side_len + 120 + 36;
+    int br = e->br_index, size = 0;
+    for (; br < 15; br++)
+        if ((size = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate) >= need) break;
+    if (br == 15) return;
+    uint8_t fr[1500];
+    memset(fr, 0, (size_t)size);
+    fr[0] = 0xFF;
+    fr[1] = 0xFB;
+    fr[2] = (uint8_t)(br << 4 | e->sr_index << 2);
+    fr[3] = (uint8_t)((nch == 1 ? 3 : 1) << 6);
+    /* the side info stays zero: no main data */
+    uint16_t music_crc = 0;
+    long bytes = size, pos = 0;
+    for (int i = 0; i < e->n_frames; i++) {
+        const Mp3OutFrame *o = &e->frames[i];
+        music_crc = crc16_arc(music_crc, o->head, 4);
+        music_crc = crc16_arc(music_crc, o->side, (size_t)o->side_len);
+        music_crc = crc16_arc(music_crc, e->md + pos, (size_t)o->slot);
+        pos += o->slot;
+        bytes += 4 + o->side_len + o->slot;
+    }
+    long padding = (long)e->n_frames * 1152 - MP3ENC_DELAY - samples;
+    uint8_t *p = fr + 4 + side_len, *l = p + 120;
+    memcpy(p, "Info", 4);                 /* "Xing" would say the bitrate varies */
+    put_be32(p + 4, 0x0F);                /* frames, bytes, seek table, quality */
+    put_be32(p + 8, (uint32_t)e->n_frames);
+    put_be32(p + 12, (uint32_t)bytes);
+    for (int i = 0; i < 100; i++) p[16 + i] = (uint8_t)(i * 256 / 100); /* constant bitrate: a straight line */
+    put_be32(p + 116, 0);
+    memcpy(l, "MP3Player", 9);           /* the encoder */
+    l[9] = 0x01;                          /* tag revision 0, constant bitrate */
+    l[10] = (uint8_t)(e->lowpass_hz / 100 > 255 ? 255 : e->lowpass_hz / 100);
+    l[20] = (uint8_t)(e->kbps > 255 ? 255 : e->kbps);
+    l[21] = (uint8_t)(MP3ENC_DELAY >> 4);
+    l[22] = (uint8_t)((MP3ENC_DELAY & 15) << 4 | (padding >> 8 & 15));
+    l[23] = (uint8_t)(padding & 0xFF);
+    put_be32(l + 28, (uint32_t)bytes);
+    put_be16(l + 32, music_crc);
+    put_be16(l + 34, crc16_arc(0, fr, (size_t)(l + 34 - fr)));   /* all of the frame before it */
+    fwrite(fr, 1, (size_t)size, f);
+}
+
 /* Drain the encoder (padding with silence past the filterbank delay) and write the file */
 void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song) {
     float silence[1152 * 2];
     memset(silence, 0, sizeof(silence));
+    long samples = e->samples;
     mp3enc_push(e, silence, 1152 - e->in_len);
     mp3enc_push(e, silence, 1152);
     write_id3(f, artist, song);
+    write_info_frame(e, f, samples);
     long pos = 0;
     for (int i = 0; i < e->n_frames; i++) {
         const Mp3OutFrame *fr = &e->frames[i];
