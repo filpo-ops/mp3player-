@@ -4,6 +4,7 @@
 #include "test.h"
 #include "mp3dec.h"
 #include "track.h"
+#include "vorbis.h"
 
 static double source(int c, double t) {
     double click = (fmod(t, 0.1) < 0.002) ? 0.4 : 0.0;
@@ -70,11 +71,22 @@ int main(void) {
     CHECK(!strcmp(t.title, "Ogg Artist - Ogg Title"), "title '%s'", t.title);
     CHECK(t.tags.art && t.tags.art_len == 296 && !memcmp(t.tags.art, "\x89PNG", 4) && t.tags.art_front,
           "cover: %zu bytes", t.tags.art_len);
+
+    /* Lightweight vorbis_probe() matches full decode on rate, total samples, and comments */
+    int prate = 0;
+    long ptotal = 0;
+    uint8_t *pcomm = NULL;
+    size_t pcomm_len = 0;
+    CHECK(vorbis_probe(t.buf, t.size, &prate, &ptotal, &pcomm, &pcomm_len), "vorbis_probe tones_vorbis.ogg");
+    CHECK(prate == t.sample_rate && ptotal == t.total_samples && pcomm && pcomm_len > 0,
+          "vorbis_probe: %d Hz, %ld samples, %zu B comments", prate, ptotal, pcomm_len);
+    free(pcomm);
     track_free(&t);
 
     /* Not Ogg, or Ogg without Vorbis in it */
     uint8_t *junk = (uint8_t *)calloc(4096 + 16, 1);
     memcpy(junk, "OggS", 4);
+    CHECK(!vorbis_probe(junk, 4096, &prate, &ptotal, &pcomm, &pcomm_len), "vorbis_probe rejects empty Ogg page");
     CHECK(!track_from_memory("junk.ogg", junk, 4096, &t), "an empty Ogg page is not a track");
     return test_done("vorbis");
 }

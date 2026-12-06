@@ -1096,3 +1096,110 @@ fail:
     vorbis_close(v);
     return NULL;
 }
+
+int vorbis_probe(const uint8_t *buf, size_t size, int *rate, long *total_samples,
+                 uint8_t **comments, size_t *comments_len) {
+    if (comments) *comments = NULL;
+    if (comments_len) *comments_len = 0;
+    if (size < 58 || memcmp(buf, "OggS", 4) || buf[4] != 0) return 0;
+
+    uint32_t serial = le32(buf + 14);
+    size_t pos = 0;
+    uint8_t *pkt = NULL;
+    size_t pkt_len = 0, pkt_cap = 0;
+    int got_id = 0, got_comm = 0, sr = 0;
+
+    /* Walk only the opening pages until we have the identification and comment packets */
+    while (pos + 27 <= size && (!got_id || !got_comm)) {
+        const uint8_t *p = buf + pos;
+        if (memcmp(p, "OggS", 4) || p[4] != 0) break;
+        int nseg = p[26];
+        if (pos + 27 + (size_t)nseg > size) break;
+        size_t body_len = 0;
+        for (int i = 0; i < nseg; i++) body_len += p[27 + i];
+        size_t body_off = pos + 27 + (size_t)nseg;
+        if (body_off + body_len > size) break;
+        if (le32(p + 14) == serial) {
+            if (!(p[5] & 1)) pkt_len = 0;
+            size_t data = body_off;
+            for (int i = 0; i < nseg && (!got_id || !got_comm); i++) {
+                int lace = p[27 + i];
+                if (lace > 0) {
+                    if (pkt_len + (size_t)lace > pkt_cap) {
+                        size_t ncap = (pkt_len + (size_t)lace) * 2 + 256;
+                        if (ncap > (16u << 20)) { free(pkt); return 0; }
+                        uint8_t *grown = (uint8_t *)realloc(pkt, ncap);
+                        if (!grown) { free(pkt); return 0; }
+                        pkt = grown;
+                        pkt_cap = ncap;
+                    }
+                    memcpy(pkt + pkt_len, buf + data, (size_t)lace);
+                    pkt_len += (size_t)lace;
+                    data += (size_t)lace;
+                }
+                if (lace < 255) {
+                    if (!got_id) {
+                        int ch = (pkt_len >= 30) ? pkt[11] : 0;
+                        sr = (pkt_len >= 30) ? (int)le32(pkt + 12) : 0;
+                        int bs0 = (pkt_len >= 30) ? (1 << (pkt[28] & 15)) : 0;
+                        int bs1 = (pkt_len >= 30) ? (1 << (pkt[28] >> 4)) : 0;
+                        if (pkt_len < 30 || pkt[0] != 1 || memcmp(pkt + 1, "vorbis", 6) || le32(pkt + 7) != 0 ||
+                            ch < 1 || ch > MAX_CH || sr < 1000 || sr > 768000 ||
+                            bs0 < 64 || bs1 > 8192 || bs0 > bs1 || !(pkt[29] & 1)) {
+                            free(pkt);
+                            return 0;
+                        }
+                        got_id = 1;
+                    } else if (!got_comm) {
+                        if (pkt_len < 7 || pkt[0] != 3 || memcmp(pkt + 1, "vorbis", 6)) {
+                            free(pkt);
+                            return 0;
+                        }
+                        if (comments && comments_len) {
+                            *comments = (uint8_t *)malloc(pkt_len - 7 + 1);
+                            if (*comments) {
+                                memcpy(*comments, pkt + 7, pkt_len - 7);
+                                (*comments)[pkt_len - 7] = 0;
+                                *comments_len = pkt_len - 7;
+                            }
+                        }
+                        got_comm = 1;
+                    }
+                    pkt_len = 0;
+                }
+            }
+        }
+        if (p[5] & 4) break;
+        pos = body_off + body_len;
+    }
+    free(pkt);
+    if (!got_id || !got_comm) {
+        if (comments) { free(*comments); *comments = NULL; }
+        if (comments_len) *comments_len = 0;
+        return 0;
+    }
+
+    /* Scan backwards from EOF for the last valid Ogg page of this stream with a granule */
+    long total = 0;
+    size_t scan_end = size - 27;
+    for (size_t p = scan_end + 1; p > 0; ) {
+        p--;
+        if (buf[p] != 'O' || buf[p + 1] != 'g' || buf[p + 2] != 'g' || buf[p + 3] != 'S' || buf[p + 4] != 0) continue;
+        if (le32(buf + p + 14) != serial) continue;
+        int nseg = buf[p + 26];
+        if (p + 27 + (size_t)nseg > size) continue;
+        size_t body_len = 0;
+        for (int i = 0; i < nseg; i++) body_len += buf[p + 27 + i];
+        if (p + 27 + (size_t)nseg + body_len > size) continue;
+        int64_t g = (int64_t)((uint64_t)le32(buf + p + 6) | ((uint64_t)le32(buf + p + 10) << 32));
+        if (g > 0) { total = (long)g; break; }
+    }
+    if (total <= 0) {
+        if (comments) { free(*comments); *comments = NULL; }
+        if (comments_len) *comments_len = 0;
+        return 0;
+    }
+    *rate = sr;
+    *total_samples = total;
+    return 1;
+}

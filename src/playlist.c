@@ -760,15 +760,14 @@ void pl_probe(PlItem *it) {
             pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
         }
         if (pos == 0 && !memcmp(b, "OggS", 4)) {
-            int rate, channels;
-            long total;
-            const uint8_t *comments;
-            size_t comments_len;
-            VorbisDec *v = vorbis_open(b, size, &rate, &channels, &total, &comments, &comments_len);
-            if (v) {
+            int rate = 0;
+            long total = 0;
+            uint8_t *comments = NULL;
+            size_t comments_len = 0;
+            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len)) {
                 seconds = total / rate;
                 if (comments) flac_comments(&t, comments, comments_len);
-                vorbis_close(v);
+                free(comments);
             }
         } else if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
             pos += 4;
