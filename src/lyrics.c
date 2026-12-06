@@ -1,5 +1,6 @@
 /* Lyrics: LRC files and tags, synced to the second or plain text, and the line being sung */
 #include "lyrics.h"
+#include "tags.h"
 
 #define LYRICS_MAX_LINES 20000
 
@@ -209,6 +210,16 @@ int lyrics_load(Lyrics *out, const char *track_path, const char *embedded) {
         size_t len = 0;
         if (snprintf(path, sizeof(path), "%.*s%s", stem, track_path, EXT[i]) >= (int)sizeof(path)) break;
         char *text = lrc_read_file(path, &len);
+        if (text && !utf8_ok(text)) {   /* not UTF-8: then Latin-1, as older programs wrote */
+            char *conv = (char *)malloc(len * 2 + 1);
+            if (conv && latin1_utf8(text, conv, len * 2 + 1)) {
+                free(text);
+                text = conv;
+                len = strlen(text);
+            } else {
+                free(conv);
+            }
+        }
         if (text && lyrics_parse(&file, text, len)) {
             const char *name = strrchr(path, '/');
             snprintf(file.source, sizeof(file.source), "%.47s", name ? name + 1 : path);

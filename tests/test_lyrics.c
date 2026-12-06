@@ -27,6 +27,11 @@ static size_t comments(uint8_t *out, const char *const *c) {
     return n;
 }
 
+static void write_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
 static int comment_lyrics(const char *const *c, const char *want) {
     static uint8_t block[4096];
     Track t;
@@ -108,6 +113,25 @@ int main(void) {
     CHECK(comment_lyrics(synced_first, "[00:01.00]timed"), "comments: synced before plain");
     CHECK(comment_lyrics(two_plain, "first"), "comments: the first of two plain");
     CHECK(comment_lyrics(none, NULL), "comments: no lyrics");
+
+    /* Where lyrics come from: song.lrc beside song.mp3, or the tags */
+    const char *song = test_tmp("song.mp3"), *lrc = test_tmp("song.lrc"), *upper = test_tmp("other.LRC");
+    CHECK(!lyrics_load(&l, song, NULL) && l.n == 0, "load: nothing anywhere");
+    CHECK(lyrics_load(&l, song, "[00:01.00]tags") && !strcmp(l.source, "TAGS") && l.synced, "load: the tags alone");
+    write_file(lrc, "[00:02.00]file\n");
+    CHECK(lyrics_load(&l, song, "[00:01.00]tags") && !strcmp(l.source, "song.lrc") && line_is(&l, 0, 2.0, "file"),
+          "load: a synced file over synced tags ('%s')", l.source);
+    write_file(lrc, "plain file\n");
+    CHECK(lyrics_load(&l, song, "[00:01.00]tags") && !strcmp(l.source, "TAGS"), "load: synced tags over a plain file");
+    CHECK(lyrics_load(&l, song, "plain tags") && !strcmp(l.source, "song.lrc"), "load: a plain file over plain tags");
+    write_file(lrc, "[00:03.00]Caf\xE9 na\xEFve\n");
+    CHECK(lyrics_load(&l, song, NULL) && line_is(&l, 0, 3.0, "Caf\xC3\xA9 na\xC3\xAFve"), "load: a Latin-1 file ('%s')",
+          l.n ? l.line[0].text : "");
+    write_file(upper, "[00:04.00]upper\n");
+    CHECK(lyrics_load(&l, test_tmp("other.flac"), NULL) && !strcmp(l.source, "other.LRC"), "load: .LRC");
+    CHECK(lyrics_load(&l, test_tmp("other"), NULL) && !strcmp(l.source, "other.LRC"), "load: a file without an extension");
+    CHECK(!lyrics_load(&l, "", NULL), "load: no track");
+    lyrics_free(&l);
 
     /* An MP3 with lyrics in its ID3 tag, loaded as the player loads it */
     FILE *f = fopen("tests/data/tones_44.mp3", "rb");
