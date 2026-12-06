@@ -449,6 +449,7 @@ void handle_key(uint32_t key) {
         } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
         else if (g_eq_open && !bar) g_eq_open = 0;
         else if (g_lyrics_open && !bar) g_lyrics_open = 0;
+        else if (g_albumart.ok && g_albumart.show_big && !bar) g_albumart.show_big = 0;
         else g_gui_action = 5;
         break;
     case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */
