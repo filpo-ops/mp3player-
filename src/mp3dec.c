@@ -33,7 +33,7 @@ const int SFB_LONG[9][23] = {
     { 0, 6, 12, 18, 24, 30, 36, 44, 54, 66, 80, 96, 116, 140, 168, 200, 238, 284, 336, 396, 464, 522, 576 },
     { 0, 12, 24, 36, 48, 60, 72, 88, 108, 132, 160, 192, 232, 280, 336, 400, 476, 566, 568, 570, 572, 574, 576 }
 };
-static const int SFB_SHORT[9][14] = {
+const int SFB_SHORT[9][14] = {
     { 0, 4, 8, 12, 16, 22, 30, 40, 52, 66, 84, 106, 136, 192 },
     { 0, 4, 8, 12, 16, 22, 28, 38, 50, 64, 80, 100, 126, 192 },
     { 0, 4, 8, 12, 16, 22, 30, 42, 58, 78, 104, 138, 180, 192 },
@@ -448,6 +448,8 @@ static float g_is_ratio[7][2];
 float g_ana_win[512];
 float g_ana_cos[32][64];
 float g_mdct_cos[18][36];
+float g_mdct_cos_ss[2][18][36];
+float g_mdct_cos12[6][12];
 /* FLAC frame header (CRC-8, poly 0x07) and frame (CRC-16, poly 0x8005) checksums */
 uint8_t g_crc8[256];
 uint16_t g_crc16[256];
@@ -556,8 +558,16 @@ void init_dsp_tables(void) {
         for (int i = 0; i < 64; i++)
             g_ana_cos[k][i] = (float)cos((2 * k + 1) * (i - 16) * M_PI / 64.0);
     for (int m = 0; m < 18; m++)
-        for (int n = 0; n < 36; n++)
+        for (int n = 0; n < 36; n++) {
+            double c = cos(M_PI / 72.0 * (2 * n + 19) * (2 * m + 1)) / 9.0;
             g_mdct_cos[m][n] = g_imdct_win[0][n] * (float)cos(M_PI / 72.0 * (2 * n + 19) * (2 * m + 1)) / 9.0f;
+            g_mdct_cos_ss[0][m][n] = g_imdct_win[1][n] * (float)c;   /* start: long into short */
+            g_mdct_cos_ss[1][m][n] = g_imdct_win[3][n] * (float)c;   /* stop: short into long */
+        }
+    /* Short blocks: three 12-point MDCTs, 2/6 the factor this time */
+    for (int k = 0; k < 6; k++)
+        for (int n = 0; n < 12; n++)
+            g_mdct_cos12[k][n] = g_imdct_win[2][n] * (float)(cos(M_PI / 24.0 * (2 * n + 7) * (2 * k + 1)) / 3.0);
 
     for (int i = 0; i < 256; i++) {
         unsigned c8 = (unsigned)i, c16 = (unsigned)i << 8;

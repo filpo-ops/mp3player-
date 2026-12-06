@@ -59,6 +59,7 @@ typedef struct {
 
 extern const int BITRATE_TAB[16];
 extern const int SFB_LONG[9][23];
+extern const int SFB_SHORT[9][14];
 extern const int HUFF_LINBITS[32];
 extern const uint16_t HUFF32_CODE[16];
 extern const uint8_t HUFF32_LEN[16];
@@ -70,6 +71,8 @@ extern float g_alias_ca[8];
 extern float g_ana_win[512];
 extern float g_ana_cos[32][64];
 extern float g_mdct_cos[18][36];
+extern float g_mdct_cos_ss[2][18][36];   /* the start and stop windows' */
+extern float g_mdct_cos12[6][12];
 extern uint8_t g_crc8[256];
 extern uint16_t g_crc16[256];
 
