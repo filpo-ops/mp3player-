@@ -27,11 +27,13 @@ static void check_file(const char *file, int rate, int channels, const char *kin
     static int32_t blk[1152 * 2];
     double sig[2] = { 0, 0 }, err[2] = { 0, 0 };
     long n = 0;
+    int low_bits = 0;
     for (int f = 0; f < t.total_frames; f++) {
         int got = track_read_block(&t, dec, f, blk);
         for (int i = 0; i < got; i++, n++) {
             if (n >= want) continue;
             for (int c = 0; c < channels; c++) {
+                low_bits |= (blk[i * channels + c] & 0xFF) != 0;
                 /* a mono file was made from the two channels mixed */
                 double s = channels == 2 ? source(c, (double)n / rate) : 0.5 * (source(0, (double)n / rate) + source(1, (double)n / rate));
                 double d = blk[i * channels + c] / 8388608.0 - s;
@@ -40,6 +42,7 @@ static void check_file(const char *file, int rate, int channels, const char *kin
             }
         }
     }
+    CHECK(low_bits, "%s: track_read_block kept 24-bit precision", file);
     for (int c = 0; c < channels; c++) {
         double snr = 10 * log10(sig[c] / (err[c] + 1e-12));
         CHECK(snr > min_snr, "%s ch %d: %.1f dB from the source, wanted %.0f", file, c, snr, min_snr);

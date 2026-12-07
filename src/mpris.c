@@ -204,6 +204,7 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     PROP_B("CanRaise", 1)
     PROP_B("HasTrackList", 0)
     PROP_S("Identity", "MP3 Player")
+    PROP_S("DesktopEntry", "mp3_player")
     if (!strcmp(name, "SupportedUriSchemes") || !strcmp(name, "SupportedMimeTypes")) {
         static const char *const MIME[] = { "audio/mpeg", "audio/flac", "audio/x-flac", "audio/wav", "audio/x-wav", "audio/aiff", "audio/x-aiff",
                                              "audio/ogg", "audio/x-vorbis+ogg", "audio/x-mpegurl", "audio/x-scpls", "application/x-cue" };
@@ -237,7 +238,7 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     return 0;
 }
 
-static const char *const MPRIS_ROOT_PROPS[] = { "CanQuit", "CanRaise", "HasTrackList", "Identity", "SupportedUriSchemes", "SupportedMimeTypes", NULL };
+static const char *const MPRIS_ROOT_PROPS[] = { "CanQuit", "CanRaise", "HasTrackList", "Identity", "DesktopEntry", "SupportedUriSchemes", "SupportedMimeTypes", NULL };
 static const char *const MPRIS_PLAYER_PROPS[] = {
     "PlaybackStatus", "LoopStatus", "Rate", "MinimumRate", "MaximumRate", "Shuffle", "Volume", "CanGoNext", "CanGoPrevious",
     "CanPlay", "CanPause", "CanSeek", "CanControl", "Position", "Metadata", NULL
@@ -259,6 +260,7 @@ static const char MPRIS_XML[] =
     "<interface name=\"" MPRIS_ROOT "\"><method name=\"Raise\"/><method name=\"Quit\"/>"
     "<property name=\"CanQuit\" type=\"b\" access=\"read\"/><property name=\"CanRaise\" type=\"b\" access=\"read\"/>"
     "<property name=\"HasTrackList\" type=\"b\" access=\"read\"/><property name=\"Identity\" type=\"s\" access=\"read\"/>"
+    "<property name=\"DesktopEntry\" type=\"s\" access=\"read\"/>"
     "<property name=\"SupportedUriSchemes\" type=\"as\" access=\"read\"/><property name=\"SupportedMimeTypes\" type=\"as\" access=\"read\"/></interface>"
     "<interface name=\"" MPRIS_PLAYER "\"><method name=\"Next\"/><method name=\"Previous\"/><method name=\"Pause\"/>"
     "<method name=\"PlayPause\"/><method name=\"Stop\"/><method name=\"Play\"/>"
@@ -369,7 +371,7 @@ static void mpris_method(const char *member, const char *sig, const char *sender
         } else if (!strcmp(name, "Rate") && !strcmp(vs, "d")) {
             /* the nearest speed offered; 0 means pause, as the specification has it */
             double v = rd_f64(r);
-            if (!r->bad && v == 0.0 && !g_eng.paused) g_gui_action = 1;
+            if (!r->bad && v == 0.0 && !g_eng.paused) input_push(1);
             if (!r->bad && v > 0.0) {
                 int best = 0;
                 for (int i = 1; i < TEMPO_STEPS; i++)
@@ -380,21 +382,21 @@ static void mpris_method(const char *member, const char *sig, const char *sender
             err = "org.freedesktop.DBus.Error.PropertyReadOnly";
         }
     } else if (!strcmp(member, "Raise")) { g_mpris_raise = 1;
-    } else if (!strcmp(member, "Quit")) { g_gui_action = 5;
-    } else if (!strcmp(member, "Next")) { g_gui_action = 41;
-    } else if (!strcmp(member, "Previous")) { g_gui_action = 40;
-    } else if (!strcmp(member, "PlayPause")) { g_gui_action = 1;
-    } else if (!strcmp(member, "Play")) { if (g_eng.paused) g_gui_action = 1;
-    } else if (!strcmp(member, "Pause")) { if (!g_eng.paused) g_gui_action = 1;
+    } else if (!strcmp(member, "Quit")) { input_push(5);
+    } else if (!strcmp(member, "Next")) { input_push(41);
+    } else if (!strcmp(member, "Previous")) { input_push(40);
+    } else if (!strcmp(member, "PlayPause")) { input_push(1);
+    } else if (!strcmp(member, "Play")) { if (g_eng.paused) input_push(1);
+    } else if (!strcmp(member, "Pause")) { if (!g_eng.paused) input_push(1);
     } else if (!strcmp(member, "Stop")) {
-        if (!g_eng.paused) g_gui_action = 1;
+        if (!g_eng.paused) input_push(1);
         g_seek_to = 0.0;
     } else if (!strcmp(member, "Seek") && !strcmp(sig, "x")) {
         int64_t off = rd_i64(r);
         const Track *t = &g_eng.trk;
         if (!r->bad && t->path[0]) {
             double to = (mpris_position_us() + (double)off) / 1e6, len = (double)t->total_samples / t->sample_rate;
-            if (to >= len) g_gui_action = 41; /* the spec: past the end acts like Next */
+            if (to >= len) input_push(41); /* the spec: past the end acts like Next */
             else g_seek_to = (to < 0.0) ? 0.0 : to;
         }
     } else if (!strcmp(member, "SetPosition") && !strcmp(sig, "ox")) {

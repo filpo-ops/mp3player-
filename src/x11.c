@@ -4,6 +4,7 @@
 #include "gui.h"
 #include "input.h"
 #include "playlist.h"
+#include "screen.h"
 #include "sound.h"
 
 /* ============================================================================
@@ -13,7 +14,7 @@
 static int g_full_repaint = 1;   /* the next frame sends every pixel */
 int g_input_seen;         /* the user did something: draw the next frame soon */
 
-static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
+static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *data_out, int *data_len) {
     const char *auth_path = getenv("XAUTHORITY");
     char path_buf[512];
     if (!auth_path) {
@@ -25,31 +26,66 @@ static int read_xauthority(char *name_out, int *name_len, uint8_t *data_out, int
     FILE *f = fopen(auth_path, "rb");
     if (!f) return 0;
 
+    char host[256] = "", want_num[16];
+    if (gethostname(host, sizeof(host) - 1) != 0) host[0] = '\0';
+    size_t host_len = strlen(host);
+    size_t want_len = (size_t)snprintf(want_num, sizeof(want_num), "%d", dpy_num);
+    int best_score = 0;
+
     while (!feof(f)) {
         uint8_t hdr[4];
         if (fread(hdr, 1, 4, f) != 4) break;
+        uint16_t family = ((uint16_t)hdr[0] << 8) | hdr[1];
         uint16_t addr_len = ((uint16_t)hdr[2] << 8) | hdr[3];
-        fseek(f, addr_len, SEEK_CUR);
+        char abuf[256];
+        int addr_match = (family == 65535); /* FamilyWild */
+        if (addr_len < sizeof(abuf)) {
+            if (fread(abuf, 1, addr_len, f) != addr_len) break;
+            if (family == 256 && host_len && addr_len == host_len && !memcmp(abuf, host, host_len)) addr_match = 1;
+        } else {
+            fseek(f, addr_len, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t num_len = ((uint16_t)hdr[0] << 8) | hdr[1];
-        fseek(f, num_len, SEEK_CUR);
+        char numbuf[32];
+        int num_match = (num_len == 0); /* wildcard display */
+        if (num_len < sizeof(numbuf)) {
+            if (fread(numbuf, 1, num_len, f) != num_len) break;
+            if (num_len == want_len && !memcmp(numbuf, want_num, want_len)) num_match = 2;
+        } else {
+            fseek(f, num_len, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t nlen = ((uint16_t)hdr[0] << 8) | hdr[1];
         char nbuf[64];
-        if (nlen >= sizeof(nbuf) || fread(nbuf, 1, nlen, f) != nlen) break;
+        int name_ok = 0;
+        if (nlen < sizeof(nbuf)) {
+            if (fread(nbuf, 1, nlen, f) != nlen) break;
+            name_ok = (nlen == 18 && memcmp(nbuf, "MIT-MAGIC-COOKIE-1", 18) == 0);
+        } else {
+            fseek(f, nlen, SEEK_CUR);
+        }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t dlen = ((uint16_t)hdr[0] << 8) | hdr[1];
         uint8_t dbuf[64];
-        if (dlen >= sizeof(dbuf) || fread(dbuf, 1, dlen, f) != dlen) break;
-        if (nlen == 18 && memcmp(nbuf, "MIT-MAGIC-COOKIE-1", 18) == 0) {
-            memcpy(name_out, nbuf, nlen); *name_len = nlen;
-            memcpy(data_out, dbuf, dlen); *data_len = dlen;
-            fclose(f);
-            return 1;
+        if (dlen < sizeof(dbuf)) {
+            if (fread(dbuf, 1, dlen, f) != dlen) break;
+            if (name_ok) {
+                int score = (addr_match && num_match == 2) ? 4 : (num_match == 2) ? 3 :
+                            (addr_match && num_match == 1) ? 2 : 1;
+                if (score > best_score) {
+                    memcpy(name_out, nbuf, nlen); *name_len = nlen;
+                    memcpy(data_out, dbuf, dlen); *data_len = dlen;
+                    best_score = score;
+                    if (best_score == 4) break;
+                }
+            }
+        } else {
+            fseek(f, dlen, SEEK_CUR);
         }
     }
     fclose(f);
-    return 0;
+    return best_score > 0;
 }
 
 static int x11_send(int fd, const void *buf, size_t len) {
@@ -290,7 +326,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     char auth_name[64];
     uint8_t auth_data[64];
     int nlen = 0, dlen = 0;
-    if (use_cookie && !read_xauthority(auth_name, &nlen, auth_data, &dlen)) { close(fd); return 0; }
+    if (use_cookie && !read_xauthority(dpy_num, auth_name, &nlen, auth_data, &dlen)) { close(fd); return 0; }
 
     uint8_t req[256];
     memset(req, 0, sizeof(req));
@@ -379,7 +415,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
-    uint32_t events = 0x00008065; /* KeyPress | ButtonPress | LeaveWindow | PointerMotion | Exposure */
+    uint32_t events = 0x0000806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure */
     uint32_t colormap = res_base | 4;
     if (argb_visual) {
         uint32_t cm[4] = { 78 | (4u << 16), colormap, root_win, argb_visual }; /* CreateColormap, alloc None */
@@ -423,6 +459,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
     for (int k = 0; k < 2; k++) {
         uint32_t w = k ? win->bar_wid : win->wid;
         x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
+        x11_set_property(win, w, 67 /* WM_CLASS */, 31 /* STRING */, 8, "mp3_player\0MP3 Player", 22);
         x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s, 0, 0, 0);
         if (atom_protocols && win->atom_delete)
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
@@ -531,6 +568,14 @@ static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
         case 27: return 'r';
         case 39: return 's';
         case 24: return 'q';
+        case 26: return 'e';
+        case 29: return 'y';
+        case 34: return '[';
+        case 35: return ']';
+        case 52: return 'z';
+        case 53: return 'x';
+        case 56: return 'b';
+        case 61: return (state & 1) ? '?' : '/';
         default: break;
         }
     }
@@ -581,7 +626,7 @@ static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
         uint32_t req[6] = { 24 | (6u << 16), gui_active_wid(win), win->xdnd_selection, win->xdnd_uri_list, win->xdnd_prop, d[2] }; /* ConvertSelection */
         x11_send(win->x11_fd, req, sizeof(req));
     } else if (win->atom_delete && d[0] == win->atom_delete) {
-        g_gui_action = 5;
+        input_push(5);
     }
 }
 
@@ -847,7 +892,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
         req[7] = (uint32_t)win->depth | (2u << 8) | ((last ? 1u : 0u) << 16); /* ZPixmap; send a completion event */
         req[8] = win->shm_seg;
         req[9] = 0;
-        if (!x11_send(win->x11_fd, req, sizeof(req))) g_gui_action = 5; /* lost the X server */
+        if (!x11_send(win->x11_fd, req, sizeof(req))) input_push(5); /* lost the X server */
         return;
     }
     /* Through the socket: scaled, one drawn row (s window rows) per request, which
@@ -877,7 +922,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
             ok = x11_send(win->x11_fd, hdr, 24) && x11_send(win->x11_fd, rows, (size_t)w * s * s * 4);
         }
     }
-    if (!ok) g_gui_action = 5; /* lost the X server */
+    if (!ok) input_push(5); /* lost the X server */
 }
 
 void gui_present(GuiWindow *win) {
@@ -928,17 +973,10 @@ void gui_present(GuiWindow *win) {
             win->shm_sent = now_seconds();
         }
     } else if (win->mode == 3) {
-        printf("\033[H");
-        for (int ty = 0; ty < 20; ty++) {
-            for (int tx = 0; tx < 80; tx++) {
-                uint32_t c = g_fb[(PANEL_Y + ty * PANEL_H / 20) * GUI_W + PANEL_X + tx * PANEL_W / 80];
-                printf("\033[48;2;%d;%d;%dm ", (c >> 16) & 255, (c >> 8) & 255, c & 255);
-            }
-            printf("\033[0m\n");
+        if (g_tui_buf[0]) {
+            fwrite(g_tui_buf, 1, strlen(g_tui_buf), stdout);
+            fflush(stdout);
         }
-        printf(" [SPACE] Play/Pause  [O] Open  [A/D] Seek  [P/N] Prev/Next  [+/-] Volume  [R] Repeat  [S] Shuffle  [Q] Quit\n");
-        printf(" [Z] Sleep timer  [B] A-B loop  [ [ / ] ] Speed  [X] Crossfade\033[K\n");
-        fflush(stdout);
     }
 }
 
@@ -954,7 +992,7 @@ void gui_poll(GuiWindow *win) {
         for (;;) {
             ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen,
                              sizeof(win->inbuf) - win->inlen, MSG_DONTWAIT);
-            if (r == 0) { g_gui_action = 5; break; }
+            if (r == 0) { input_push(5); break; }
             if (r < 0) break;
             win->inlen += (int)r;
             int off = 0;
@@ -968,22 +1006,32 @@ void gui_poll(GuiWindow *win) {
         ssize_t r;
         while ((r = read(STDIN_FILENO, &ch, 1)) == 1) {
             g_input_seen = 1;
-            if (ch == ' ') g_gui_action = 1;
-            else if (ch == 'o' || ch == 'O') g_gui_action = 6;
-            else if (ch == 'a' || ch == 'A') g_gui_action = 3;
-            else if (ch == 'd' || ch == 'D') g_gui_action = 4;
-            else if (ch == 'p' || ch == 'P') g_gui_action = 40;
-            else if (ch == 'n' || ch == 'N') g_gui_action = 41;
+            if (ch == '\033') {
+                char seq[2];
+                if (read(STDIN_FILENO, &seq[0], 1) == 1 && seq[0] == '[' && read(STDIN_FILENO, &seq[1], 1) == 1) {
+                    if (seq[1] == 'A') set_volume(g_volume + 5);      /* Up */
+                    else if (seq[1] == 'B') set_volume(g_volume - 5); /* Down */
+                    else if (seq[1] == 'C') input_push(4);            /* Right */
+                    else if (seq[1] == 'D') input_push(3);            /* Left */
+                }
+                continue;
+            }
+            if (ch == ' ') input_push(1);
+            else if (ch == 'o' || ch == 'O') input_push(6);
+            else if (ch == 'a' || ch == 'A') input_push(3);
+            else if (ch == 'd' || ch == 'D') input_push(4);
+            else if (ch == 'p' || ch == 'P') input_push(40);
+            else if (ch == 'n' || ch == 'N') input_push(41);
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();
-            else if (ch == 'z' || ch == 'Z') g_gui_action = 60;
-            else if (ch == 'b' || ch == 'B') g_gui_action = 61;
-            else if (ch == '[') g_gui_action = 62;
-            else if (ch == ']') g_gui_action = 63;
-            else if (ch == 'x' || ch == 'X') g_gui_action = 64;
-            else if (ch == 'q' || ch == 'Q') g_gui_action = 5;
+            else if (ch == 'z' || ch == 'Z') input_push(60);
+            else if (ch == 'b' || ch == 'B') input_push(61);
+            else if (ch == '[') input_push(62);
+            else if (ch == ']') input_push(63);
+            else if (ch == 'x' || ch == 'X') input_push(64);
+            else if (ch == 'q' || ch == 'Q') input_push(5);
         }
         if (r == 0) win->stdin_eof = 1;
     }

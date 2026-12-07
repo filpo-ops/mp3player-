@@ -23,7 +23,8 @@ typedef struct {
     double started, seconds;
 } Converter;
 
-extern const int CONV_KBPS[7];
+#define CONV_QUALITIES 9
+extern const int CONV_KBPS[CONV_QUALITIES];
 extern Converter g_conv;
 
 int format_from_path(const char *path);

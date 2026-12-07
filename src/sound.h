@@ -20,6 +20,8 @@ typedef struct {
     int dirty;
 } EqState;
 
+enum { RG_OFF = 0, RG_TRACK = 1, RG_ALBUM = 2 };
+
 /* Volume 0-100, saved between runs */
 extern int g_volume;
 extern int g_muted;
@@ -28,6 +30,8 @@ extern const char *const EQ_LABELS[EQ_BANDS];
 extern EqState g_eq;
 
 void eq_reset(void);
+/* Linear gain factor for ReplayGain, capped at +6 dB and peak-limited against clipping */
+float replay_gain_factor(float gain_db, int has_peak, float peak);
 /* Both work on 24-bit samples, interleaved */
 void eq_process(int32_t *pcm, int samples, int channels, int sample_rate);
 void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade);

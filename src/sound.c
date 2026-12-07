@@ -83,6 +83,13 @@ void eq_process(int32_t *pcm, int samples, int channels, int sample_rate) {
 }
 
 /* Scale a block by volume and ReplayGain, with soft easing and seek fade-in */
+float replay_gain_factor(float gain_db, int has_peak, float peak) {
+    float g = powf(10.0f, gain_db / 20.0f);
+    if (g > 2.0f) g = 2.0f;
+    if (has_peak && peak > 0.0f && g * peak > 1.0f) g = 1.0f / peak;
+    return g;
+}
+
 void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
     static float last = 1.0f;
     float v = g_muted ? 0.0f : (float)g_volume / 100.0f;

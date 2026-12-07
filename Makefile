@@ -1,11 +1,17 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra
 LDLIBS = -lm
+PREFIX ?= /usr/local
 
 SRCS = $(wildcard src/*.c)
 OBJS = $(SRCS:src/%.c=build/%.o)
 LIB_OBJS = $(filter-out build/main.o,$(OBJS))
 TESTS = $(patsubst tests/%.c,build/tests/%,$(wildcard tests/test_*.c))
+
+SAN_FLAGS ?= -g -O1 -Wall -Wextra -Wshadow -fsanitize=address,undefined -fno-sanitize-recover=undefined
+SAN_OBJS = $(SRCS:src/%.c=build/san/%.o)
+SAN_LIB_OBJS = $(filter-out build/san/main.o,$(SAN_OBJS))
+SAN_TESTS = $(patsubst tests/%.c,build/san/tests/%,$(wildcard tests/test_*.c))
 
 mp3_player: $(OBJS)
 	$(CC) $(CFLAGS) -pthread -o $@ $(OBJS) $(LDLIBS)
@@ -22,6 +28,16 @@ test: $(TESTS)
 build/tests/%: tests/%.c tests/test.h $(LIB_OBJS) | build/tests
 	$(CC) $(CFLAGS) -pthread -Isrc -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
+# Sanitizer build of the test suite (ASan + UBSan) in its own object directory
+test-san: $(SAN_TESTS)
+	@for t in $(SAN_TESTS); do $$t || exit 1; done
+
+build/san/%.o: src/%.c | build/san
+	$(CC) $(SAN_FLAGS) -pthread -MMD -MP -c -o $@ $<
+
+build/san/tests/%: tests/%.c tests/test.h $(SAN_LIB_OBJS) | build/san/tests
+	$(CC) $(SAN_FLAGS) -pthread -Isrc -o $@ $< $(SAN_LIB_OBJS) $(LDLIBS)
+
 # Fuzzers for the parsers of untrusted files (tests/fuzz/fuzz_*.c), built with
 # clang's libFuzzer and the address and undefined-behaviour sanitizers. Run one
 # with its seeds, e.g.  build/fuzz/fuzz_track -jobs=8 tests/fuzz/seeds/track
@@ -34,11 +50,19 @@ fuzz: $(FUZZERS)
 build/fuzz/%: tests/fuzz/%.c $(filter-out src/main.c,$(SRCS)) $(wildcard src/*.h) | build/fuzz
 	$(FUZZ_CC) $(FUZZ_FLAGS) -pthread -Isrc -o $@ $< $(filter-out src/main.c,$(SRCS)) $(LDLIBS)
 
-build build/tests build/fuzz:
+install: mp3_player
+	install -Dm755 mp3_player "$(DESTDIR)$(PREFIX)/bin/mp3_player"
+	install -Dm644 mp3_player.desktop "$(DESTDIR)$(PREFIX)/share/applications/mp3_player.desktop"
+
+uninstall:
+	rm -f "$(DESTDIR)$(PREFIX)/bin/mp3_player" \
+	      "$(DESTDIR)$(PREFIX)/share/applications/mp3_player.desktop"
+
+build build/tests build/san build/san/tests build/fuzz:
 	mkdir -p $@
 
 clean:
 	rm -rf build mp3_player
 
-.PHONY: clean test fuzz
--include $(OBJS:.o=.d)
+.PHONY: clean test test-san fuzz install uninstall
+-include $(OBJS:.o=.d) $(SAN_OBJS:.o=.d)

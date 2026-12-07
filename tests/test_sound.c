@@ -18,7 +18,7 @@ static double rms(const int32_t *pcm, int from, int n) {
 }
 
 /* What audio_write sends, read back through a pipe standing in for the sink */
-static size_t through_sink(int bits, const int32_t *pcm, int n, void *out, size_t out_max) {
+static size_t through_sink(int bits, int channels, const int32_t *pcm, int n, void *out, size_t out_max) {
     int fds[2];
     if (pipe(fds) < 0) return 0;
     RawAudioOut ao;
@@ -26,7 +26,7 @@ static size_t through_sink(int bits, const int32_t *pcm, int n, void *out, size_
     ao.oss_fd = fds[1];
     ao.bits = bits;
     ao.dither = 12345;
-    CHECK(audio_write(&ao, pcm, n, 1), "audio_write to a pipe");
+    CHECK(audio_write(&ao, pcm, n, channels), "audio_write to a pipe");
     close(fds[1]);
     size_t got = 0;
     ssize_t r;
@@ -62,6 +62,13 @@ int main(void) {
     g_volume = 100;
     volume_apply_block(pcm, n, 1, 1.0f, NULL);
 
+    /* ReplayGain factor: +6 dB cap, and peak-based anti-clipping */
+    CHECK(fabsf(replay_gain_factor(-6.0f, 0, 0.0f) - 0.50119f) < 0.001f, "RG -6 dB");
+    CHECK(fabsf(replay_gain_factor(12.0f, 0, 0.0f) - 2.0f) < 0.001f, "RG +12 dB capped at 2.0");
+    CHECK(fabsf(replay_gain_factor(4.0f, 1, 0.95f) - 1.0f / 0.95f) < 0.001f, "RG +4 dB clamped by 0.95 peak");
+    CHECK(fabsf(replay_gain_factor(0.0f, 1, 1.10f) - 1.0f / 1.10f) < 0.001f, "RG 0 dB pulled down for >1.0 peak");
+    CHECK(fabsf(replay_gain_factor(-6.0f, 1, 0.95f) - 0.50119f) < 0.001f, "RG attenuation unaffected by peak");
+
     /* A 1 kHz band at +6 dB lifts a 1 kHz tone by about that much, and leaves 60 Hz alone */
     for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
     g_eq.gain_db[2] = 6;
@@ -86,14 +93,22 @@ int main(void) {
     ref[0] = 8388607;
     ref[1] = -8388608;
     static int32_t w32[2048];
-    size_t got = through_sink(32, ref, n, w32, sizeof(w32));
+    size_t got = through_sink(32, 1, ref, n, w32, sizeof(w32));
     int exact = got == sizeof(int32_t) * n;
     for (int i = 0; exact && i < n; i++) exact = (w32[i] == ref[i] * 256);
     CHECK(exact, "32-bit words carry the 24 bits exactly (%zu bytes)", got);
 
+    /* ... and blocks bigger than one 1152-sample frame (as time-stretching emits) are not cut short */
+    static int32_t stereo_in[2048 * 2], stereo_w32[2048 * 2];
+    for (int i = 0; i < n * 2; i++) stereo_in[i] = (i & 1 ? -1 : 1) * (i * 1024);
+    got = through_sink(32, 2, stereo_in, n, stereo_w32, sizeof(stereo_w32));
+    exact = got == sizeof(int32_t) * n * 2;
+    for (int i = 0; exact && i < n * 2; i++) exact = (stereo_w32[i] == (int32_t)((uint32_t)stereo_in[i] << 8));
+    CHECK(exact, "32-bit stereo block > 1152 samples written in full (%zu bytes)", got);
+
     /* ... or, to a 16-bit sink, dithered: within one step, and right on average */
     static int16_t w16[2048];
-    got = through_sink(16, ref, n, w16, sizeof(w16));
+    got = through_sink(16, 1, ref, n, w16, sizeof(w16));
     CHECK(got == sizeof(int16_t) * n, "16-bit sink: %zu bytes", got);
     double worst = 0, mean = 0;
     for (int i = 2; i < n; i++) {

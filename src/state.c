@@ -128,7 +128,7 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
         else if (!strcmp(line, "muted"))    g_muted = atoi(val) != 0;
         else if (!strcmp(line, "shuffle"))  g_shuffle = atoi(val) != 0;
         else if (!strcmp(line, "eq_on"))    g_eq.enabled = atoi(val) != 0;
-        else if (!strcmp(line, "replaygain")) g_replay_gain = atoi(val) != 0;
+        else if (!strcmp(line, "replaygain")) { int v = atoi(val); g_replay_gain = (v < 0) ? 0 : (v > 2) ? 2 : v; }
         else if (!strcmp(line, "crossfade")) g_eng.xfade = (atoi(val) / 2 * 2 < 0) ? 0 : (atoi(val) / 2 * 2 > 8) ? 8 : atoi(val) / 2 * 2;
         else if (!strcmp(line, "eq_bands")) {
             sscanf(val, "%d,%d,%d,%d,%d", &g_eq.gain_db[0], &g_eq.gain_db[1], &g_eq.gain_db[2], &g_eq.gain_db[3], &g_eq.gain_db[4]);

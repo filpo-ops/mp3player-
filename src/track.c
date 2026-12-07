@@ -37,8 +37,20 @@ int wav_open(Track *t) {
             for (size_t p = body + 4; p + 8 <= body + len; ) {
                 size_t sl = le32(b + p + 4);
                 if (sl > body + len - p - 8) break;
-                if (!memcmp(b + p, "INAM", 4)) text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
-                if (!memcmp(b + p, "IART", 4)) text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                if (!memcmp(b + p, "INAM", 4)) {
+                    text_utf8(b + p + 8, sl, t->song, sizeof(t->song));
+                    utf8_copy(b + p + 8, sl, t->tags.title, sizeof(t->tags.title));
+                }
+                if (!memcmp(b + p, "IART", 4)) {
+                    text_utf8(b + p + 8, sl, t->artist, sizeof(t->artist));
+                    utf8_copy(b + p + 8, sl, t->tags.artist, sizeof(t->tags.artist));
+                }
+                if (!memcmp(b + p, "IPRD", 4)) utf8_copy(b + p + 8, sl, t->tags.album, sizeof(t->tags.album));
+                if (!memcmp(b + p, "ITRK", 4)) {
+                    char num[16];
+                    text_utf8(b + p + 8, sl, num, sizeof(num));
+                    t->tags.track_no = atoi(num);
+                }
                 p += 8 + sl + (sl & 1);
             }
         }
@@ -88,8 +100,10 @@ int aiff_open(Track *t) {
             data_len = len - (t->data_off - body);
         } else if (!memcmp(c, "NAME", 4)) {
             text_utf8(c + 8, len, t->song, sizeof(t->song));
+            utf8_copy(c + 8, len, t->tags.title, sizeof(t->tags.title));
         } else if (!memcmp(c, "AUTH", 4)) {
             text_utf8(c + 8, len, t->artist, sizeof(t->artist));
+            utf8_copy(c + 8, len, t->tags.artist, sizeof(t->tags.artist));
         }
         pos = body + len + (len & 1);
     }
@@ -367,11 +381,17 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
             text_utf8(d + p + 12, cl - 12, num, sizeof(num));
             t->tags.track_no = atoi(num);
         }
-        if (cl > 22 && !strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22)) {
-            char num[32];
+        if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
+                        !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
+            char num[32], *endp = NULL;
             text_utf8(d + p + 22, cl - 22, num, sizeof(num));
-            t->tags.replay_gain = (float)atof(num);
-            t->tags.has_replay_gain = 1;
+            float v = strtof(num, &endp);
+            if (endp != num && isfinite(v)) {
+                if (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22))       { t->tags.replay_gain = v; t->tags.has_replay_gain = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) && v > 0) { t->tags.replay_peak = v; t->tags.has_replay_peak = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22))  { t->tags.album_gain = v;  t->tags.has_album_gain = 1; }
+                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22) && v > 0) { t->tags.album_peak = v;  t->tags.has_album_peak = 1; }
+            }
         }
         /* Lyrics, synced (LRC) or not; synced ones win */
         size_t key = (cl > 7 && !strncasecmp(c, "LYRICS=", 7)) ? 7 : (cl > 15 && !strncasecmp(c, "UNSYNCEDLYRICS=", 15)) ? 15 : 0;
@@ -563,6 +583,7 @@ static int mp3_open(Track *t) {
     size_t file_size = t->size;
     if (file_size < 128) return 0;
     size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags);
+    if (parse_id3v1(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags)) file_size -= 128;
     size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
     if (!offs) return 0;
     int count = 0, in_sync = 0, delay = -1, padding = -1;
@@ -839,7 +860,7 @@ int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) 
     decode_track_frame(dec, t, idx, &hdr);
     int from, n = track_block_span(t, idx, &from);
     for (int i = 0; i < n; i++)
-        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm_out[(from + i) * t->channels + c] * 256;
+        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm24[(from + i) * t->channels + c];
     return n;
 }
 

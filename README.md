@@ -58,7 +58,7 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player song.flac                # that file, with its folder as the playlist
 ./mp3_player a.mp3 b.flac some/folder # a playlist of exactly these
 ./mp3_player album.m3u8               # the tracks a playlist file lists
-./mp3_player --convert in.flac out.mp3 [kbps]   # output format from the extension
+./mp3_player --convert in.flac out.mp3 [kbps|vbr|V0..V9]  # output format from the extension
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
 ```
 
@@ -128,5 +128,5 @@ is shown in the title bar too, and the desktop's media controls can set it.
   converter reads Ogg Vorbis but does not write it.
 - Lyrics are drawn in the player's pixel fonts: accented letters lose their
   accents, and other scripts show as `?`.
-- The MP3 encoder writes constant bitrate only, and its psychoacoustic model
-  is simpler than LAME's.
+- The MP3 encoder supports CBR and VBR (`V0` to `V9`), though its
+  psychoacoustic model is simpler than LAME's.

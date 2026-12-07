@@ -34,6 +34,7 @@
 #include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
+#include "panels.h"
 #include "picker.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -68,13 +69,23 @@ static int decode_to_file(const char *in_path, const char *out_path) {
     return 0;
 }
 
+/* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
+static int parse_mp3_quality(const char *s) {
+    if (!strcasecmp(s, "vbr")) return MP3_VBR(2);
+    if ((s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' && !s[2]) return MP3_VBR(s[1] - '0');
+    return atoi(s);
+}
+
 /* Headless conversion: the output format follows the output file's extension */
 static int convert_cli(const char *in_path, const char *out_path, int kbps) {
     int format = format_from_path(out_path);
     if (format < 0 || format >= FMT_COUNT) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
-    int valid = 0;
+    int valid = MP3_IS_VBR(kbps);
     for (int b = 1; b < 15; b++) valid |= (BITRATE_TAB[b] == kbps);
-    if (format == FMT_MP3 && !valid) { fprintf(stderr, "MP3 bitrates: 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n"); return 1; }
+    if (format == FMT_MP3 && !valid) {
+        fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
+        return 1;
+    }
     char err[96] = "";
     double t0 = now_seconds();
     if (!convert_file(in_path, out_path, format, kbps, -1, err, sizeof(err))) {
@@ -162,7 +173,7 @@ int main(int argc, char *argv[]) {
     signal(SIGPIPE, SIG_IGN);
 
     if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
-    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 192);
+    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -271,12 +282,9 @@ int main(int argc, char *argv[]) {
         }
 
         const char *to_load = NULL;   /* a file to open, its folder becoming the list */
-        int step = 0;                 /* -1 / 1: to the previous / next list item */
-        int did_seek = 0;
-        int act = g_gui_action;
-        g_gui_action = 0;
-        if (act == 5) break;
-        if (act != 0) {
+        int did_seek = 0, quit = 0;
+        for (int act; (act = input_pop()) != 0; ) {
+            if (act == 5) { quit = 1; break; }
             int rate = trk->sample_rate > 0 ? trk->sample_rate : 44100;
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             int skip = (int)(5.0 * rate / 1152.0 + 0.5);
@@ -289,7 +297,10 @@ int main(int argc, char *argv[]) {
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
             else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
-            else if (act == 8) { g_conv.open = !g_conv.open; g_pl_open = g_lyrics_open = 0; }
+            else if (act == 8) {
+                g_conv.open = !g_conv.open;
+                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+            }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
                 else if (g_conv.state == CONV_DONE) to_load = g_conv.first_out; /* hear the (first) result */
@@ -297,7 +308,7 @@ int main(int argc, char *argv[]) {
             } else if (act >= 10 && act < 10 + FMT_COUNT && g_conv.state != CONV_RUNNING) {
                 g_conv.format = act - 10;
                 g_conv.state = CONV_IDLE;
-            } else if (act >= 20 && act < 27 && g_conv.state != CONV_RUNNING) {
+            } else if (act >= 20 && act < 20 + CONV_QUALITIES && g_conv.state != CONV_RUNNING) {
                 g_conv.kbps_i = act - 20;
                 g_conv.state = CONV_IDLE;
             } else if (act >= 30 && act <= 32 && g_conv.state != CONV_RUNNING) {
@@ -308,11 +319,18 @@ int main(int argc, char *argv[]) {
                 /* Like a CD player, PREV first goes back to the start of a track
                  * that has been playing for more than three seconds */
                 if (act == 40 && g_eng.cur_frame * 1152.0 / rate > 3.0) do_seek = 1;
-                else step = (act == 40) ? -1 : 1;
+                else {
+                    int dir = (act == 40) ? -1 : 1;
+                    engine_jump(pl_walk(dir, 0, 1), dir);
+                }
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
-                g_conv.open = g_lyrics_open = 0;
-                pl_show_current();
+                if (g_pl_open) {
+                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+                    pl_update_filter();
+                    pl_select_current();
+                    pl_show_current();
+                }
             } else if (act == 51) {
                 pl_clear();
             } else if (act == 52) {
@@ -394,6 +412,7 @@ int main(int argc, char *argv[]) {
                 did_seek = 1;
             }
         }
+        if (quit) break;
         if (g_seek_to >= 0.0 && trk->total_frames > 0) {
             int target = (int)((g_seek_to * trk->sample_rate + (double)trk->skip_start) / 1152.0);
             g_eng.cur_frame = seek_track(dec, trk, target);
@@ -483,8 +502,6 @@ int main(int argc, char *argv[]) {
             else osd_show("CANNOT READ THAT FILE");
             g_open_uri_path[0] = '\0';
         }
-
-        if (step) engine_jump(pl_walk(step, 0, 1), step);
 
         /* The sleep timer: as it goes off the sound fades out over 8 s, then pauses */
         if (g_eng.sleep_at > 0 && now >= g_eng.sleep_at) {
@@ -589,8 +606,9 @@ int main(int argc, char *argv[]) {
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             Mp3FrameHeader hdr = g_eng.hdr;
             memcpy(&view, dec, sizeof(view));
-            if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
-            else            render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
+            if (gui.mode == 3) render_tui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused);
+            else if (g_bar_mode) render_bar_frame(&view, trk, g_eng.cur_frame, total, trk->sample_rate, g_eng.paused);
+            else                 render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
             last_frame = now;
             next_frame = now + (g_eng.paused ? 0.1 : 0.05);
             pthread_mutex_unlock(&g_lock);

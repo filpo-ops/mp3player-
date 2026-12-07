@@ -6,6 +6,7 @@
 #include "bitwriter.h"
 #include "filterbank.h"
 #include "mp3dec.h"
+#include "tags.h"
 
 /* ---- MP3: the decoder's stages run backwards ----
  * PCM goes through the analysis filterbank and MDCT. A psychoacoustic model
@@ -29,8 +30,13 @@ typedef struct {
     int side_len, slot;          /* slot: main data bytes this frame carries */
 } Mp3OutFrame;
 
+/* Pass MP3_VBR(q) (q = 0 best .. 9 smallest) as kbps for variable bitrate encoding */
+#define MP3_VBR(q) (-(1 + (q)))
+#define MP3_IS_VBR(kbps) ((kbps) < 0 && (kbps) >= -10)
+
 typedef struct {
     int channels, sample_rate, kbps, sr_index, br_index, res_max;
+    int vbr_q, vbr_qi;           /* VBR quality 0..9 (-1 for CBR), and its half-dB NMT target */
     Analysis ana[2];
     float lowpass[576];
     float in[2][1152 + 576];     /* a frame, and the next granule to look for attacks in */
@@ -61,5 +67,6 @@ typedef struct {
 int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps);
 void mp3enc_push(Mp3Enc *e, const float *pcm, int n);
 void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song);
+void mp3enc_finish_meta(Mp3Enc *e, FILE *f, const WriterMeta *meta);
 
 #endif

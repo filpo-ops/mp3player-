@@ -5,6 +5,7 @@
 #include "cover.h"
 #include "gui.h"
 #include "lyrics.h"
+#include "mp3enc.h"
 #include "sound.h"
 #include "tags.h"
 
@@ -139,10 +140,14 @@ void gui_cover_panel(const Track *trk) {
     }
 }
 
-/* Rough output size: exact for PCM and CBR MP3, a typical ratio for FLAC */
+/* Rough output size: exact for PCM and CBR MP3, typical ratio for VBR MP3 and FLAC */
 static double conv_estimate(const Track *t, int format, int kbps) {
+    static const int VBR_EST[10] = { 245, 225, 190, 175, 165, 145, 130, 115, 100, 80 };
     double pcm = (double)t->total_samples * t->channels * (t->bits > 16 ? 3 : 2);
-    if (format == FMT_MP3)  return (double)t->total_samples / t->sample_rate * kbps * 125.0;
+    if (format == FMT_MP3) {
+        int rate_k = MP3_IS_VBR(kbps) ? VBR_EST[-1 - kbps] : kbps;
+        return (double)t->total_samples / t->sample_rate * rate_k * 125.0;
+    }
     if (format == FMT_FLAC) return (t->format == FMT_FLAC) ? (double)t->size : pcm * 0.6;
     return pcm + 64.0;
 }
@@ -153,7 +158,9 @@ void gui_converter(const Track *trk, unsigned tick) {
     static const char *const FMT_INFO[FMT_COUNT] = {
         "LOSSY: MUCH SMALLER FILES", "UNCOMPRESSED PCM", "UNCOMPRESSED PCM (APPLE)", "LOSSLESS: SMALLER, BIT-EXACT"
     };
-    static const char *const KBPS_INFO[7] = { "SPEECH", "FAIR", "GOOD", "GOOD", "VERY GOOD", "EXCELLENT", "MAXIMUM" };
+    static const char *const KBPS_INFO[CONV_QUALITIES] = {
+        "SPEECH", "FAIR", "GOOD", "GOOD", "VERY GOOD", "EXCELLENT", "MAXIMUM", "TRANSPARENT", "BEST"
+    };
     const Converter *cv = &g_conv;
     const int ox = PANEL_X, oy = PANEL_Y, lx = ox + 26, cx = ox + 116, right = ox + 696;
     int busy = (cv->state == CONV_RUNNING), files = cv->use_files;
@@ -221,12 +228,14 @@ void gui_converter(const Track *trk, unsigned tick) {
 
     gui_small(lx, oy + 220, "QUALITY", C_MUTED);
     if (cv->format == FMT_MP3) {
-        for (int i = 0; i < 7; i++) {
-            snprintf(buf, sizeof(buf), "%d", CONV_KBPS[i]);
+        for (int i = 0; i < CONV_QUALITIES; i++) {
+            if (MP3_IS_VBR(CONV_KBPS[i])) snprintf(buf, sizeof(buf), "V%d", -1 - CONV_KBPS[i]);
+            else                          snprintf(buf, sizeof(buf), "%d", CONV_KBPS[i]);
             gui_toggle(&R_CV_KBPS[i], buf, cv->kbps_i == i);
         }
-        gui_small(ox + 526, oy + 220, "KBPS", C_MUTED);
-        gui_small(ox + 556, oy + 220, KBPS_INFO[cv->kbps_i], C_DIM);
+        int is_vbr = MP3_IS_VBR(CONV_KBPS[cv->kbps_i]);
+        gui_small(ox + 534, oy + 220, is_vbr ? "VBR" : "KBPS", is_vbr ? C_YELLOW : C_MUTED);
+        gui_small(ox + (is_vbr ? 560 : 564), oy + 220, KBPS_INFO[cv->kbps_i], C_DIM);
     } else if (cv->format == FMT_FLAC) {
         gui_small(cx, oy + 220, "LOSSLESS: DECODES TO EXACTLY THE SAME SAMPLES, 16 OR 24-BIT AS THE SOURCE", C_DIM);
     } else {
@@ -258,9 +267,9 @@ void gui_converter(const Track *trk, unsigned tick) {
     int info_x = right - SMALL_W(buf);
     gui_small(info_x, oy + 246, buf, cv->state == CONV_DONE ? C_LIME : C_WHITE);
     if (out_path[0]) {
-        const char *base = strrchr(out_path, '/');
+        const char *base = strrchr(out_path, '/'), *fname = base ? base + 1 : out_path;
         char name[100];
-        text_utf8((const uint8_t *)(base ? base + 1 : out_path), 1024, name, sizeof(name));
+        text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
         if (cv->state == CONV_DONE && cv->n_files > 1) {
             char first[110];
             snprintf(first, sizeof(first), "%s, ...", name);

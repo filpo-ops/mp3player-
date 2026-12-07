@@ -73,6 +73,51 @@ int main(void) {
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
 
+    /* TXXX ReplayGain in UTF-16 (with BOMs), and an unterminated frame right at EOF */
+    f.n = 0;
+    static const uint8_t rg16[] = {
+        0xFF, 0xFE, 'r', 0, 'e', 0, 'p', 0, 'l', 0, 'a', 0, 'y', 0, 'g', 0, 'a', 0, 'i', 0, 'n', 0,
+        '_', 0, 't', 0, 'r', 0, 'a', 0, 'c', 0, 'k', 0, '_', 0, 'g', 0, 'a', 0, 'i', 0, 'n', 0, 0, 0,
+        0xFF, 0xFE, '+', 0, '2', 0, '.', 0, '2', 0, '5', 0, ' ', 0, 'd', 0, 'B', 0
+    };
+    text(&f, 3, "TXXX", 1, rg16, sizeof(rg16));
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain - 2.25f) < 0.01f, "UTF-16 TXXX ReplayGain: %d %.2f", x.has_replay_gain, x.replay_gain);
+
+    /* Unterminated TXXX followed by digits right past the frame must not read past fsize */
+    f.n = 0;
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0-3", 24);
+    finish(&t, 3, 0, &f);
+    uint8_t *exact_buf = (uint8_t *)malloc(t.n);
+    memcpy(exact_buf, t.b, t.n);
+    memset(&x, 0, sizeof(x));
+    parse_id3v2(exact_buf, t.n, artist, 64, title, 64, &x);
+    free(exact_buf);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain + 3.0f) < 0.01f, "unterminated TXXX ReplayGain: %d %.2f", x.has_replay_gain, x.replay_gain);
+
+    /* Album gain and track/album peak in TXXX, plus RVA2 with peak */
+    f.n = 0;
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0+4.00 dB", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_PEAK\0" "0.950000", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_ALBUM_GAIN\0-2.50 dB", 30);
+    text(&f, 3, "TXXX", 0, "REPLAYGAIN_ALBUM_PEAK\0" "0.980000", 30);
+    finish(&t, 3, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_replay_gain && fabsf(x.replay_gain - 4.0f) < 0.01f, "track gain %.2f", x.replay_gain);
+    CHECK(x.has_replay_peak && fabsf(x.replay_peak - 0.95f) < 0.001f, "track peak %.4f", x.replay_peak);
+    CHECK(x.has_album_gain && fabsf(x.album_gain + 2.5f) < 0.01f, "album gain %.2f", x.album_gain);
+    CHECK(x.has_album_peak && fabsf(x.album_peak - 0.98f) < 0.001f, "album peak %.4f", x.album_peak);
+
+    f.n = 0;
+    /* RVA2 "album\0", master (1), -1.5 dB (-768 = 0xFD00), 16-bit peak 0.75 (24576 = 0x6000) */
+    static const uint8_t rva2[] = { 'a', 'l', 'b', 'u', 'm', 0, 1, 0xFD, 0x00, 16, 0x60, 0x00 };
+    frame(&f, 4, "RVA2", rva2, sizeof(rva2));
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(x.has_album_gain && fabsf(x.album_gain + 1.5f) < 0.01f && x.has_album_peak && fabsf(x.album_peak - 0.75f) < 0.01f,
+          "RVA2 album: gain %d %.2f, peak %d %.3f", x.has_album_gain, x.album_gain, x.has_album_peak, x.album_peak);
+
     /* v2.4: syncsafe frame sizes, UTF-8 and big-endian UTF-16 without a BOM */
     f.n = 0;
     text(&f, 4, "TIT2", 3, "\xE2\x99\xAA Song", 8);
@@ -192,6 +237,53 @@ int main(void) {
     memcpy(t.b, "ID2", 3);
     parse(&t, artist, title, &x, &end);
     CHECK(end == 0, "not a tag: end %zu", end);
+
+    /* ID3v1.1 fallback at the end of a file, without overwriting ID3v2 fields */
+    uint8_t v1[128];
+    memset(v1, ' ', sizeof(v1));
+    memcpy(v1, "TAG", 3);
+    memcpy(v1 + 3, "Caf\xE9", 4);
+    memcpy(v1 + 33, "Bj\xF6rk", 5);
+    memcpy(v1 + 63, "Debut", 5);
+    v1[125] = 0;
+    v1[126] = 7;
+    memset(&x, 0, sizeof(x));
+    artist[0] = title[0] = '\0';
+    CHECK(parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x), "ID3v1.1 recognized");
+    CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "ID3v1 ASCII: '%s' / '%s'", title, artist);
+    CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk") && !strcmp(x.album, "Debut") && x.track_no == 7,
+          "ID3v1 UTF-8: '%s' / '%s' / '%s' #%d", x.title, x.artist, x.album, x.track_no);
+    snprintf(title, sizeof(title), "Keep V2");
+    snprintf(x.title, sizeof(x.title), "Keep V2");
+    parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
+    CHECK(!strcmp(title, "Keep V2") && !strcmp(x.title, "Keep V2"), "ID3v1 does not overwrite ID3v2");
+
+    /* ID3v2.3 tag-level unsynchronisation (0xFF 0x00 inserted after 0xFF in UTF-16 BOM) */
+    f.n = 0;
+    static const uint8_t cafe_raw[] = { 1, 0xFF, 0xFE, 'C', 0, 'a', 0, 'f', 0, 0xE9, 0 };
+    frame(&f, 3, "TIT2", cafe_raw, sizeof(cafe_raw));
+    Buf unsynced;
+    unsynced.n = 0;
+    for (size_t i = 0; i < f.n; i++) {
+        put_byte(&unsynced, f.b[i]);
+        if (f.b[i] == 0xFF && i + 1 < f.n && (f.b[i + 1] == 0x00 || (f.b[i + 1] & 0xE0) == 0xE0)) put_byte(&unsynced, 0x00);
+    }
+    finish(&t, 3, 0x80, &unsynced);
+    parse(&t, artist, title, &x, &end);
+    CHECK(end == t.n && !strcmp(title, "Cafe") && !strcmp(x.title, "Caf\xC3\xA9"),
+          "v2.3 unsync: '%s' / '%s'", title, x.title);
+
+    /* ID3v2.4 per-frame unsynchronisation + Data Length Indicator (flags 0x03) */
+    f.n = 0;
+    static const uint8_t dli_unsync[] = { 0, 0, 0, 11, 1, 0xFF, 0x00, 0xFE, 'O', 0, 'k', 0 };
+    put(&f, "TIT2", 4);
+    put_size(&f, sizeof(dli_unsync), 1);
+    put_byte(&f, 0);
+    put_byte(&f, 0x03); /* unsync + DLI */
+    put(&f, dli_unsync, sizeof(dli_unsync));
+    finish(&t, 4, 0, &f);
+    parse(&t, artist, title, &x, &end);
+    CHECK(!strcmp(title, "Ok") && !strcmp(x.title, "Ok"), "v2.4 frame unsync+DLI: '%s' / '%s'", title, x.title);
 
     /* The text helpers on their own */
     char out[16];

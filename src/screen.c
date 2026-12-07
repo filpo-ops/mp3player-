@@ -143,9 +143,10 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, mode, C_PINK, 0);
-    if (trk->has_replay_gain && g_replay_gain) {
-        char rg_buf[16];
-        snprintf(rg_buf, sizeof(rg_buf), "RG %+.1fDB", trk->replay_gain);
+    if (g_replay_gain && (trk->has_replay_gain || trk->tags.has_album_gain)) {
+        int album = (g_replay_gain == RG_ALBUM && trk->tags.has_album_gain) || (!trk->has_replay_gain && trk->tags.has_album_gain);
+        char rg_buf[20];
+        snprintf(rg_buf, sizeof(rg_buf), "%s %+.1fDB", album ? "RGA" : "RG", album ? trk->tags.album_gain : trk->replay_gain);
         chip_x = gui_chip(chip_x, oy + 96, rg_buf, C_CYAN, 0);
     }
 
@@ -366,5 +367,116 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
         gui_rect(2, 2, BAR_W - 4, 2, C_YELLOW);
         gui_rect(2, BAR_H - 4, BAR_W - 4, 2, C_YELLOW);
     }
+}
+
+char g_tui_buf[8192];
+
+/* Readable ANSI terminal view for headless / SSH fallback (mode 3) */
+void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
+                      int cur_frame, int total_frames, int paused) {
+    spectrum_update(dec);
+    double now = now_seconds();
+    int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
+    int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
+    float progress = (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f;
+    if (progress < 0.0f) progress = 0.0f;
+    if (progress > 1.0f) progress = 1.0f;
+
+    char modes[64], ctime[16], ttime[16], khz[16];
+    modes_text(modes, sizeof(modes));
+    fmt_time(ctime, sizeof(ctime), cur_sec);
+    fmt_time(ttime, sizeof(ttime), tot_sec);
+    if (rate % 1000) snprintf(khz, sizeof(khz), "%d.%d kHz", rate / 1000, rate % 1000 / 100);
+    else             snprintf(khz, sizeof(khz), "%d kHz", rate / 1000);
+
+    const char *title = trk->tags.title[0] ? trk->tags.title : trk->title;
+    const char *artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
+    const char *album = trk->tags.album;
+    const char *status = (now < g_osd_until) ? g_osd : paused ? "PAUSED" : "PLAYING";
+    const char *status_col = (now < g_osd_until) ? "36" : paused ? "33" : "32";
+
+    size_t n = 0, cap = sizeof(g_tui_buf);
+#define TUI(...) do { \
+        if (n < cap) { \
+            int w_ = snprintf(g_tui_buf + n, cap - n, __VA_ARGS__); \
+            if (w_ > 0) n = (n + (size_t)w_ < cap) ? n + (size_t)w_ : cap - 1; \
+        } \
+    } while (0)
+    TUI("\033[H");
+    TUI("\033[1;36m MP3 PLAYER\033[0m  \033[1;%sm[%s]\033[0m", status_col, status);
+    if (modes[0]) TUI("  \033[33m%s\033[0m", modes);
+    TUI("\033[K\n");
+    TUI("\033[90m ──────────────────────────────────────────────────────────────────────────────\033[0m\033[K\n");
+
+    TUI(" \033[1;97m%.76s\033[0m\033[K\n", title[0] ? title : "NO TRACK LOADED");
+    if (artist[0] && album[0]) TUI(" \033[36m%.36s\033[0m \033[90m—\033[0m \033[33m%.36s\033[0m\033[K\n", artist, album);
+    else if (artist[0])        TUI(" \033[36m%.76s\033[0m\033[K\n", artist);
+    else                       TUI(" \033[90mUnknown Artist\033[0m\033[K\n");
+
+    int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
+    TUI(" \033[90m%s  •  %d kbps  •  %s  •  %s", trk->kind, kbps, khz, hdr->channels == 1 ? "MONO" : "STEREO");
+    if (g_pl.n > 0 && g_pl.cur >= 0) TUI("  •  Track %d / %d", g_pl.cur + 1, g_pl.n);
+    if (g_replay_gain && (trk->has_replay_gain || trk->tags.has_album_gain)) {
+        int alb = (g_replay_gain == RG_ALBUM && trk->tags.has_album_gain) || (!trk->has_replay_gain && trk->tags.has_album_gain);
+        TUI("  •  %s %+.1f dB", alb ? "RGA" : "RG", alb ? trk->tags.album_gain : trk->replay_gain);
+    }
+    TUI("\033[0m\033[K\n\033[K\n");
+
+    /* 32-band spectrum, 4 rows tall using Unicode block eighths */
+    static const char *const BLK[9] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+    for (int row = 3; row >= 0; row--) {
+        TUI("  ");
+        for (int sb = 0; sb < 32; sb++) {
+            float h = g_spec_bar[sb] * (32.0f / SPEC_SEGS);
+            int level = (int)(h - row * 8.0f + 0.5f);
+            if (level < 0) level = 0;
+            if (level > 8) level = 8;
+            const char *col = (row == 3) ? "95" : (row == 2) ? "96" : (row == 1) ? "36" : "34";
+            TUI("\033[%sm%s%s", col, BLK[level], BLK[level]);
+        }
+        TUI("\033[0m\033[K\n");
+    }
+    TUI("\033[K\n");
+
+    /* Progress bar with optional A-B loop markers */
+    const int bar_w = 52;
+    int pos = (int)(progress * bar_w);
+    if (pos > bar_w) pos = bar_w;
+    float la, lb;
+    loop_ends(total_frames, &la, &lb);
+    int ma = (la >= 0.0f) ? (int)(la * bar_w) : -1;
+    int mb = (lb >= 0.0f) ? (int)(lb * bar_w) : -1;
+    TUI(" \033[1;33m%s\033[0m [", ctime);
+    for (int i = 0; i < bar_w; i++) {
+        if (i == pos)                TUI("\033[1;33m●\033[0m");
+        else if (i == ma || i == mb) TUI("\033[1;35m│\033[0m");
+        else if (i < pos)            TUI("\033[36m━\033[0m");
+        else                         TUI("\033[90m─\033[0m");
+    }
+    TUI("] \033[37m%s\033[0m\033[K\n", ttime);
+
+    /* Volume, Repeat, Shuffle */
+    int vfill = g_muted ? 0 : (g_volume * 14 + 50) / 100;
+    TUI(" VOL [");
+    for (int i = 0; i < 14; i++) TUI("%s", i < vfill ? "\033[36m█\033[0m" : "\033[90m░\033[0m");
+    if (g_muted) TUI("] \033[35mMUTED\033[0m");
+    else         TUI("] \033[37m%3d%%\033[0m", g_volume);
+    TUI("   REPEAT: \033[%sm%-3s\033[0m   SHUFFLE: \033[%sm%-3s\033[0m\033[K\n",
+        g_repeat ? "36" : "90", g_repeat == REPEAT_ONE ? "ONE" : g_repeat == REPEAT_ALL ? "ALL" : "OFF",
+        g_shuffle ? "36" : "90", g_shuffle ? "ON" : "OFF");
+
+    /* Synced lyric line when available */
+    if (g_lyrics.n > 0 && g_lyrics.synced) {
+        int li = lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate));
+        if (li >= 0) TUI("\033[K\n \033[3;97m♪ %.74s\033[0m\033[K\n", g_lyrics.line[li].text);
+        else         TUI("\033[K\n\033[K\n");
+    } else {
+        TUI("\033[K\n\033[K\n");
+    }
+
+    TUI("\033[90m ──────────────────────────────────────────────────────────────────────────────\033[0m\033[K\n");
+    TUI(" [SPACE] Play/Pause  [A/D, ←/→] Seek  [P/N] Prev/Next  [+/-, ↑/↓] Vol  [O] Open\033[K\n");
+    TUI(" [R] Repeat  [S] Shuffle  [Z] Sleep  [B] A-B Loop  [ [ / ] ] Speed  [X] Fade  [Q] Quit\033[K\n\033[J");
+#undef TUI
 }
 

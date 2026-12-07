@@ -41,9 +41,21 @@ int convert_file(const char *in_path, const char *out_path, int format, int kbps
         return 0;
     }
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    WriterMeta meta = {
+        .title = t.tags.title[0] ? t.tags.title : t.song,
+        .artist = t.tags.artist[0] ? t.tags.artist : t.artist,
+        .album = t.tags.album,
+        .track_no = t.tags.track_no,
+        .has_replay_gain = t.tags.has_replay_gain, .replay_gain = t.tags.replay_gain,
+        .has_replay_peak = t.tags.has_replay_peak, .replay_peak = t.tags.replay_peak,
+        .has_album_gain = t.tags.has_album_gain,   .album_gain = t.tags.album_gain,
+        .has_album_peak = t.tags.has_album_peak,   .album_peak = t.tags.album_peak,
+        .lyrics = t.lyrics,
+        .art = t.tags.art, .art_len = t.tags.art_len
+    };
     Writer w;
-    if (!dec || !writer_open(&w, out_path, format, t.channels, t.sample_rate, t.bits > 16 ? 24 : 16,
-                             kbps, t.artist, t.song)) {
+    if (!dec || !writer_open_meta(&w, out_path, format, t.channels, t.sample_rate, t.bits > 16 ? 24 : 16,
+                                  kbps, &meta)) {
         snprintf(err, err_max, "CANNOT WRITE %s", strerror(errno));
         free(dec);
         track_free(&t);
@@ -62,7 +74,7 @@ int convert_file(const char *in_path, const char *out_path, int format, int kbps
     track_free(&t);
     return ok;
 }
-const int CONV_KBPS[7] = { 64, 96, 128, 160, 192, 256, 320 };
+const int CONV_KBPS[CONV_QUALITIES] = { 64, 96, 128, 160, 192, 256, 320, MP3_VBR(2), MP3_VBR(0) };
 
 Converter g_conv = { .format = FMT_MP3, .kbps_i = 2, .fd = -1 };
 
@@ -147,9 +159,9 @@ void conv_start(Converter *cv, const Track *t) {
                 dprintf(fds[1], "O %ld\n", stat(out, &st) == 0 ? (long)st.st_size : 0L);
             } else {
                 unlink(out);
-                const char *base = strrchr(in, '/');
+                const char *base = strrchr(in, '/'), *fname = base ? base + 1 : in;
                 char name[64];
-                text_utf8((const uint8_t *)(base ? base + 1 : in), sizeof(in), name, sizeof(name));
+                text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
                 dprintf(fds[1], "X %s: %s\n", name, err);
             }
         }
