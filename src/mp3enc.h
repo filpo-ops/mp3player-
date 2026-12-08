@@ -59,12 +59,20 @@ typedef struct {
     BitWriter bw;
     Mp3OutFrame *frames;
     int n_frames, cap_frames;
-    uint8_t *md;                 /* main data stream, cut into the frames' slots on output */
+    uint8_t *md;                 /* main data sliding window (or full buffer if non-streaming) */
     size_t md_cap;
     long slots_end, data_end;
+    /* Streaming output state: frames older than res_max flush straight to out */
+    FILE *out;
+    long info_pos, stream_pos, total_bytes;
+    int info_size, info_br, flushed_frames;
+    uint16_t music_crc;
+    long *frame_offs;
+    int offs_n, offs_cap;
 } Mp3Enc;
 
 int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps);
+void mp3enc_begin(Mp3Enc *e, FILE *f, const WriterMeta *meta);
 void mp3enc_push(Mp3Enc *e, const float *pcm, int n);
 void mp3enc_finish(Mp3Enc *e, FILE *f, const char *artist, const char *song);
 void mp3enc_finish_meta(Mp3Enc *e, FILE *f, const WriterMeta *meta);

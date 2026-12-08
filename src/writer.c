@@ -252,8 +252,20 @@ int writer_open_meta(Writer *w, const char *path, int format, int channels, int 
             rs_init(w->rs, channels, rate, to);
         }
     }
+    if (format == FMT_FLAC && (rate < 1 || rate > 655350)) { writer_free_meta(w); return 0; }
     w->f = fopen(path, "wb");
     if (!w->f) { free(w->mp3); free(w->rs); writer_free_meta(w); return 0; }
+    if (format == FMT_MP3) {
+        WriterMeta m = {
+            .title = w->song, .artist = w->artist, .album = w->album, .track_no = w->track_no,
+            .has_replay_gain = w->has_replay_gain, .has_replay_peak = w->has_replay_peak,
+            .replay_gain = w->replay_gain, .replay_peak = w->replay_peak,
+            .has_album_gain = w->has_album_gain, .has_album_peak = w->has_album_peak,
+            .album_gain = w->album_gain, .album_peak = w->album_peak,
+            .lyrics = w->lyrics, .art = w->art, .art_len = w->art_len
+        };
+        mp3enc_begin(w->mp3, w->f, &m);
+    }
     if (format == FMT_WAV || format == FMT_AIFF) pcm_header(w);
     if (format == FMT_FLAC) {
         w->flac = (FlacEnc *)calloc(1, sizeof(FlacEnc));

@@ -329,7 +329,7 @@ static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34
     if (e->block_type[s] == 2) return granule_quantize_short(e, s, xr, xr34, thr, floor, q);
     const int *sfb = SFB_LONG[e->sr_index];
     int want[22], best = -1;
-    static int ix[576];
+    int ix[576];
     for (int b = 0; b < 22; b++) want[b] = band_gain(xr, xr34, sfb[b], sfb[b + 1], thr[b] * q, floor[b]);
     for (int scale = 0; scale < 2; scale++) {
         int m = scale ? 4 : 2, gain = want[21], sf[22] = { 0 }, maxed = 0;
@@ -382,7 +382,7 @@ static int granule_quantize_short(Mp3Enc *e, int s, const float *xr, const float
                                   const int floor[39], float q) {
     const int *sfs = SFB_SHORT[e->sr_index];
     int want[13][3], best = -1;
-    static int ix[576];
+    int ix[576];
     for (int b = 0; b < 13; b++) {
         int width = sfs[b + 1] - sfs[b];
         for (int w = 0; w < 3; w++) {
@@ -498,9 +498,64 @@ static int frame_bits(Mp3Enc *e, int slots, float xr[4][576], float xr34[4][576]
     return total;
 }
 
+static uint16_t crc16_arc(uint16_t crc, const uint8_t *p, size_t n);
+
+/* Flush pending frames whose slots can no longer be referenced by future frames'
+ * bit reservoir (or all pending frames when flush_all != 0). */
+static void mp3enc_flush_ready(Mp3Enc *e, int flush_all) {
+    if (!e->out || e->n_frames == 0) return;
+    int count = 0;
+    long drop = 0;
+    while (count < e->n_frames) {
+        int slot = e->frames[count].slot;
+        if (!flush_all && e->slots_end - (e->stream_pos + drop + slot) <= e->res_max) break;
+        const Mp3OutFrame *fr = &e->frames[count];
+        if (e->offs_n == e->offs_cap) {
+            int cap = e->offs_cap ? e->offs_cap * 2 : 1024;
+            long *grown = (long *)realloc(e->frame_offs, sizeof(long) * (size_t)cap);
+            if (grown) { e->frame_offs = grown; e->offs_cap = cap; }
+        }
+        if (e->offs_n < e->offs_cap) e->frame_offs[e->offs_n++] = e->total_bytes;
+        const uint8_t *mp = e->md + drop;
+        fwrite(fr->head, 1, 4, e->out);
+        fwrite(fr->side, 1, (size_t)fr->side_len, e->out);
+        fwrite(mp, 1, (size_t)slot, e->out);
+        e->music_crc = crc16_arc(e->music_crc, fr->head, 4);
+        e->music_crc = crc16_arc(e->music_crc, fr->side, (size_t)fr->side_len);
+        e->music_crc = crc16_arc(e->music_crc, mp, (size_t)slot);
+        e->total_bytes += 4 + fr->side_len + slot;
+        e->flushed_frames++;
+        drop += slot;
+        count++;
+    }
+    if (count > 0) {
+        int rem_frames = e->n_frames - count;
+        if (rem_frames > 0) memmove(e->frames, e->frames + count, sizeof(Mp3OutFrame) * (size_t)rem_frames);
+        e->n_frames = rem_frames;
+        long win_used = e->slots_end - e->stream_pos;
+        long rem_bytes = win_used - drop;
+        if (rem_bytes < 0) rem_bytes = 0;
+        if (rem_bytes > 0) memmove(e->md, e->md + drop, (size_t)rem_bytes);
+        if ((size_t)rem_bytes < e->md_cap) memset(e->md + rem_bytes, 0, e->md_cap - (size_t)rem_bytes);
+        e->stream_pos += drop;
+    }
+}
+
+/* Stack-only bit packer for the 17/32-byte side info (avoids per-frame malloc) */
+typedef struct { uint8_t *buf; size_t len; uint64_t acc; int nacc; } SidePack;
+static void sp_put(SidePack *p, uint32_t v, int n) {
+    if (n == 0) return;
+    p->acc = (p->acc << n) | (v & (uint32_t)((1ull << n) - 1));
+    p->nacc += n;
+    while (p->nacc >= 8) {
+        p->nacc -= 8;
+        p->buf[p->len++] = (uint8_t)(p->acc >> p->nacc);
+    }
+}
+
 static void mp3enc_frame(Mp3Enc *e) {
     int nch = e->channels, slots = 2 * nch;
-    static float xr[4][576], xr34[4][576]; /* slot = granule * channels + channel */
+    float xr[4][576], xr34[4][576]; /* slot = granule * channels + channel */
     /* A granule's window spans its own subband samples and the last granule's,
      * which come out of the filterbank about 240 samples after their input: so a
      * granule is short when an attack falls from 240 samples before its input to
@@ -551,7 +606,7 @@ static void mp3enc_frame(Mp3Enc *e) {
     /* What each band can hide, from left and right as heard; mid / side noise
      * reaches both, so either gets the lower of the two. After a short granule
      * the next long one starts its thresholds afresh. */
-    static float thr[4][39];
+    float thr[4][39];
     int nbands = (types[0] == 2 || types[1] == 2) ? 39 : 22;
     for (int s = 0; s < slots; s++) {
         if (e->block_type[s] == 2) {
@@ -585,7 +640,7 @@ static void mp3enc_frame(Mp3Enc *e) {
     }
     /* |xr|^(3/4), and per band the finest gain that keeps its biggest value codable
      * with four gains to spare for the scalefactors */
-    static int floor_gain[4][39];
+    int floor_gain[4][39];
     const int *sfb = SFB_LONG[e->sr_index];
     for (int s = 0; s < slots; s++) {
         for (int i = 0; i < 576; i++) {
@@ -695,9 +750,10 @@ static void mp3enc_frame(Mp3Enc *e) {
             }
         }
     }
-    size_t need = (size_t)(e->slots_end + slot) + 16;
+    size_t local_start = (size_t)(start - e->stream_pos);
+    size_t need = (size_t)(e->slots_end - e->stream_pos + slot) + 16;
     if (need > e->md_cap) {
-        size_t cap = e->md_cap ? e->md_cap : 65536;
+        size_t cap = e->md_cap ? e->md_cap : 8192;
         while (cap < need) cap *= 2;
         uint8_t *grown = (uint8_t *)realloc(e->md, cap);
         if (!grown) return;
@@ -705,11 +761,11 @@ static void mp3enc_frame(Mp3Enc *e) {
         e->md = grown;
         e->md_cap = cap;
     }
-    if (w->len) memcpy(e->md + start, w->buf, w->len);   /* a silent frame has no bits, and no buffer yet */
+    if (w->len) memcpy(e->md + local_start, w->buf, w->len);   /* a silent frame has no bits, and no buffer yet */
     e->data_end = start + (long)w->len;
 
     if (e->n_frames == e->cap_frames) {
-        int cap = e->cap_frames ? e->cap_frames * 2 : 1024;
+        int cap = e->cap_frames ? e->cap_frames * 2 : 64;
         Mp3OutFrame *grown = (Mp3OutFrame *)realloc(e->frames, sizeof(Mp3OutFrame) * (size_t)cap);
         if (!grown) return;
         e->frames = grown;
@@ -722,35 +778,34 @@ static void mp3enc_frame(Mp3Enc *e) {
     f->head[3] = (uint8_t)((nch == 1 ? 3 : 1) << 6 | (ms ? 2 : 0) << 4);
     f->side_len = side_len;
     f->slot = slot;
-    BitWriter sw = { 0 };
-    bw_put(&sw, (uint32_t)(e->slots_end - start), 9);
-    bw_put(&sw, 0, (nch == 1) ? 5 : 3);
-    bw_put(&sw, 0, 4 * nch); /* scfsi */
+    memset(f->side, 0, sizeof(f->side));
+    SidePack sw = { f->side, 0, 0, 0 };
+    sp_put(&sw, (uint32_t)(e->slots_end - start), 9);
+    sp_put(&sw, 0, (nch == 1) ? 5 : 3);
+    sp_put(&sw, 0, 4 * nch); /* scfsi */
     for (int s = 0; s < slots; s++) {
         const GranuleInfo *g = &e->gi[s];
-        bw_put(&sw, (uint32_t)g->part2_3_length, 12);
-        bw_put(&sw, (uint32_t)g->big_values, 9);
-        bw_put(&sw, (uint32_t)g->global_gain, 8);
-        bw_put(&sw, (uint32_t)g->scalefac_compress, 4);
-        bw_put(&sw, (uint32_t)g->window_switching, 1);
+        sp_put(&sw, (uint32_t)g->part2_3_length, 12);
+        sp_put(&sw, (uint32_t)g->big_values, 9);
+        sp_put(&sw, (uint32_t)g->global_gain, 8);
+        sp_put(&sw, (uint32_t)g->scalefac_compress, 4);
+        sp_put(&sw, (uint32_t)g->window_switching, 1);
         if (g->window_switching) {
-            bw_put(&sw, (uint32_t)g->block_type, 2);
-            bw_put(&sw, 0, 1); /* mixed_block */
-            for (int r = 0; r < 2; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
-            for (int win = 0; win < 3; win++) bw_put(&sw, (uint32_t)g->subblock_gain[win], 3);
+            sp_put(&sw, (uint32_t)g->block_type, 2);
+            sp_put(&sw, 0, 1); /* mixed_block */
+            for (int r = 0; r < 2; r++) sp_put(&sw, (uint32_t)g->table_select[r], 5);
+            for (int win = 0; win < 3; win++) sp_put(&sw, (uint32_t)g->subblock_gain[win], 3);
         } else {
-            for (int r = 0; r < 3; r++) bw_put(&sw, (uint32_t)g->table_select[r], 5);
-            bw_put(&sw, (uint32_t)g->region0_count, 4);
-            bw_put(&sw, (uint32_t)g->region1_count, 3);
+            for (int r = 0; r < 3; r++) sp_put(&sw, (uint32_t)g->table_select[r], 5);
+            sp_put(&sw, (uint32_t)g->region0_count, 4);
+            sp_put(&sw, (uint32_t)g->region1_count, 3);
         }
-        bw_put(&sw, 0, 1);     /* preflag */
-        bw_put(&sw, (uint32_t)g->scalefac_scale, 1);
-        bw_put(&sw, (uint32_t)g->count1table_select, 1);
+        sp_put(&sw, 0, 1);     /* preflag */
+        sp_put(&sw, (uint32_t)g->scalefac_scale, 1);
+        sp_put(&sw, (uint32_t)g->count1table_select, 1);
     }
-    if (!sw.oom && sw.buf && sw.len >= (size_t)side_len) memcpy(f->side, sw.buf, (size_t)side_len);
-    else memset(f->side, 0, (size_t)side_len);
-    free(sw.buf);
     e->slots_end += slot;
+    mp3enc_flush_ready(e, 0);
 
     if (e->res_max > 0) {
         float fill = (float)(e->slots_end - e->data_end) / (float)e->res_max;
@@ -941,12 +996,41 @@ static uint16_t crc16_arc(uint16_t crc, const uint8_t *p, size_t n) {
  * the start (its delay) and at the end (its padding), so a decoder can cut them
  * and tracks join without a gap. At bitrates whose frames are too small for the
  * tag, this one frame uses a bigger bitrate; decoders skip it either way. */
-static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
+static int info_frame_dims(const Mp3Enc *e, int *br_out) {
     int nch = e->channels, side_len = (nch == 1) ? 17 : 32, need = 4 + side_len + 120 + 36;
     int br = (e->br_index > 0) ? e->br_index : 1, size = 0;
     for (; br < 15; br++)
         if ((size = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate) >= need) break;
-    if (br == 15) return;
+    if (br == 15) return 0;
+    *br_out = br;
+    return size;
+}
+
+/* Attach an output file so frames stream straight to disk (O(1) RAM): writes the
+ * ID3v2.4 header and reserves space for the Info/Xing frame patched on finish. */
+void mp3enc_begin(Mp3Enc *e, FILE *f, const WriterMeta *meta) {
+    if (!f) return;
+    write_id3_meta(f, meta);
+    int br = 0, size = info_frame_dims(e, &br);
+    e->out = f;
+    e->info_pos = ftell(f);
+    e->info_size = size;
+    e->info_br = br;
+    e->total_bytes = size;
+    e->music_crc = 0;
+    e->flushed_frames = 0;
+    e->stream_pos = 0;
+    if (size > 0) {
+        uint8_t zero[1500];
+        memset(zero, 0, (size_t)size);
+        fwrite(zero, 1, (size_t)size, f);
+    }
+}
+
+static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
+    int nch = e->channels, side_len = (nch == 1) ? 17 : 32;
+    int br = 0, size = info_frame_dims(e, &br);
+    if (size == 0) return;
     uint8_t fr[1500];
     memset(fr, 0, (size_t)size);
     fr[0] = 0xFF;
@@ -955,33 +1039,47 @@ static void write_info_frame(Mp3Enc *e, FILE *f, long samples) {
     fr[3] = (uint8_t)((nch == 1 ? 3 : 1) << 6);
     /* the side info stays zero: no main data */
     uint16_t music_crc = 0;
-    long bytes = size, pos = 0;
-    long *offs = (e->n_frames > 0) ? (long *)malloc(sizeof(long) * (size_t)e->n_frames) : NULL;
-    for (int i = 0; i < e->n_frames; i++) {
-        const Mp3OutFrame *o = &e->frames[i];
-        if (offs) offs[i] = bytes;
-        music_crc = crc16_arc(music_crc, o->head, 4);
-        music_crc = crc16_arc(music_crc, o->side, (size_t)o->side_len);
-        music_crc = crc16_arc(music_crc, e->md + pos, (size_t)o->slot);
-        pos += o->slot;
-        bytes += 4 + o->side_len + o->slot;
+    long bytes = size;
+    int total_frames = 0;
+    long *offs = NULL;
+    int free_offs = 0;
+    if (e->out) {
+        music_crc = e->music_crc;
+        bytes = e->total_bytes;
+        total_frames = e->flushed_frames;
+        offs = e->frame_offs;
+    } else {
+        total_frames = e->n_frames;
+        long pos = 0;
+        offs = (e->n_frames > 0) ? (long *)malloc(sizeof(long) * (size_t)e->n_frames) : NULL;
+        free_offs = 1;
+        for (int i = 0; i < e->n_frames; i++) {
+            const Mp3OutFrame *o = &e->frames[i];
+            if (offs) offs[i] = bytes;
+            music_crc = crc16_arc(music_crc, o->head, 4);
+            music_crc = crc16_arc(music_crc, o->side, (size_t)o->side_len);
+            music_crc = crc16_arc(music_crc, e->md + pos, (size_t)o->slot);
+            pos += o->slot;
+            bytes += 4 + o->side_len + o->slot;
+        }
     }
-    long padding = (long)e->n_frames * 1152 - MP3ENC_DELAY - samples;
+    long padding = (long)total_frames * 1152 - MP3ENC_DELAY - samples;
     uint8_t *p = fr + 4 + side_len, *l = p + 120;
     memcpy(p, e->vbr_q >= 0 ? "Xing" : "Info", 4);
     put_be32(p + 4, 0x0F);                /* frames, bytes, seek table, quality */
-    put_be32(p + 8, (uint32_t)e->n_frames);
+    put_be32(p + 8, (uint32_t)total_frames);
     put_be32(p + 12, (uint32_t)bytes);
     for (int i = 0; i < 100; i++) {
-        if (offs && e->n_frames > 0 && bytes > 0) {
-            int fi = (int)((long)i * e->n_frames / 100);
-            long v = offs[fi] * 256 / bytes;
+        if (offs && total_frames > 0 && bytes > 0) {
+            int fi = (int)((long)i * total_frames / 100);
+            if (e->out && fi >= e->offs_n) fi = e->offs_n - 1;
+            long v = (fi >= 0) ? offs[fi] * 256 / bytes : 0;
             p[16 + i] = (uint8_t)(v > 255 ? 255 : v);
         } else {
             p[16 + i] = (uint8_t)(i * 256 / 100);
         }
     }
-    free(offs);
+    if (free_offs) free(offs);
     put_be32(p + 116, e->vbr_q >= 0 ? (uint32_t)(100 - e->vbr_q * 10) : 0);
     memcpy(l, "MP3Player", 9);           /* the encoder */
     l[9] = (uint8_t)(e->vbr_q >= 0 ? 0x03 : 0x01); /* tag revision 0, VBR / CBR */
@@ -1005,16 +1103,25 @@ void mp3enc_finish_meta(Mp3Enc *e, FILE *f, const WriterMeta *meta) {
     mp3enc_push(e, silence, 1152 - e->in_len % 1152);
     mp3enc_push(e, silence, 1152);
     mp3enc_push(e, silence, 576);
-    write_id3_meta(f, meta);
-    write_info_frame(e, f, samples);
-    long pos = 0;
-    for (int i = 0; i < e->n_frames; i++) {
-        const Mp3OutFrame *fr = &e->frames[i];
-        fwrite(fr->head, 1, 4, f);
-        fwrite(fr->side, 1, (size_t)fr->side_len, f);
-        fwrite(e->md + pos, 1, (size_t)fr->slot, f);
-        pos += fr->slot;
+    if (e->out) {
+        mp3enc_flush_ready(e, 1);
+        if (e->info_size > 0 && e->info_pos >= 0 && fseek(e->out, e->info_pos, SEEK_SET) == 0) {
+            write_info_frame(e, e->out, samples);
+            fseek(e->out, 0, SEEK_END);
+        }
+    } else {
+        write_id3_meta(f, meta);
+        write_info_frame(e, f, samples);
+        long pos = 0;
+        for (int i = 0; i < e->n_frames; i++) {
+            const Mp3OutFrame *fr = &e->frames[i];
+            fwrite(fr->head, 1, 4, f);
+            fwrite(fr->side, 1, (size_t)fr->side_len, f);
+            fwrite(e->md + pos, 1, (size_t)fr->slot, f);
+            pos += fr->slot;
+        }
     }
+    free(e->frame_offs);
     free(e->frames);
     free(e->md);
     free(e->bw.buf);

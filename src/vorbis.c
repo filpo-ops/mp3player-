@@ -1229,10 +1229,11 @@ int vorbis_probe(const uint8_t *buf, size_t size, int *rate, long *total_samples
         return 0;
     }
 
-    /* Scan backwards from EOF for the last valid Ogg page of this stream with a granule */
+    /* Scan backwards from EOF (bounded to the last 128 KB) for the last valid Ogg page with a granule */
     long total = 0;
     size_t scan_end = size - 27;
-    for (size_t p = scan_end + 1; p > 0; ) {
+    size_t scan_min = (scan_end > (128u << 10)) ? scan_end - (128u << 10) : 0;
+    for (size_t p = scan_end + 1; p > scan_min; ) {
         p--;
         if (buf[p] != 'O' || buf[p + 1] != 'g' || buf[p + 2] != 'g' || buf[p + 3] != 'S' || buf[p + 4] != 0) continue;
         if (le32(buf + p + 14) != serial) continue;

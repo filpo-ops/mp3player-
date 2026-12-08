@@ -317,8 +317,9 @@ void flac_frame(FlacEnc *e, FILE *f) {
 
 void flac_streaminfo(const FlacEnc *e, uint8_t d[34]) {
     BitWriter w = { 0 };
-    bw_put(&w, FLAC_BLOCK, 16);
-    bw_put(&w, FLAC_BLOCK, 16);
+    uint32_t bs = (e->total > 0 && e->total < FLAC_BLOCK) ? (uint32_t)e->total : FLAC_BLOCK;
+    bw_put(&w, bs, 16);
+    bw_put(&w, bs, 16);
     bw_put(&w, (uint32_t)e->min_frame, 24);
     bw_put(&w, (uint32_t)e->max_frame, 24);
     bw_put(&w, (uint32_t)e->sample_rate, 20);
