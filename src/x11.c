@@ -416,7 +416,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
-    uint32_t events = 0x0000806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure */
+    uint32_t events = 0x0003806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure | VisibilityChange | StructureNotify */
     uint32_t colormap = res_base | 4;
     if (argb_visual) {
         uint32_t cm[4] = { 78 | (4u << 16), colormap, root_win, argb_visual }; /* CreateColormap, alloc None */
@@ -696,7 +696,21 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
         uint32_t sym = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
         if (sym) handle_key(sym);
     } else if (code == 12) {      /* Expose */
+        win->obscured = 0;
         g_full_repaint = 1;
+    } else if (code == 15) {      /* VisibilityNotify */
+        uint32_t w = *(const uint32_t *)&ev[4];
+        if (w == gui_active_wid(win)) {
+            int was = win->obscured;
+            win->obscured = (ev[8] == 2); /* VisibilityFullyObscured */
+            if (was && !win->obscured) g_full_repaint = 1;
+        }
+    } else if (code == 18) {      /* UnmapNotify */
+        uint32_t w = *(const uint32_t *)&ev[8];
+        if (w == gui_active_wid(win)) win->obscured = 1;
+    } else if (code == 19) {      /* MapNotify */
+        uint32_t w = *(const uint32_t *)&ev[8];
+        if (w == gui_active_wid(win)) { win->obscured = 0; g_full_repaint = 1; }
     } else if (code == 31) {      /* SelectionNotify: the dropped data, as promised */
         if (*(const uint32_t *)&ev[20] == win->xdnd_prop) win->dnd_fetch = 1;
         else x11_dnd_finish(win, 0);
@@ -902,7 +916,13 @@ void gui_set_bar(GuiWindow *win, int on) {
         x11_send(fd, map, sizeof(map));
     }
     g_bar_mode = on;
+    win->obscured = 0;
     g_full_repaint = 1;
+}
+
+int gui_is_visible(const GuiWindow *win) {
+    if (win->mode != 1) return 1;
+    return !win->mapped || !win->obscured;
 }
 
 /* The rectangles of the window that changed since the last frame: a 64 x 16 grid,
@@ -1025,9 +1045,13 @@ void gui_present(GuiWindow *win) {
             win->shm_sent = now_seconds();
         }
     } else if (win->mode == 3) {
-        if (g_tui_buf[0]) {
-            fwrite(g_tui_buf, 1, strlen(g_tui_buf), stdout);
+        static char last_tui[8192];
+        if (g_tui_buf[0] && strcmp(g_tui_buf, last_tui) != 0) {
+            size_t len = strlen(g_tui_buf);
+            fwrite(g_tui_buf, 1, len, stdout);
             fflush(stdout);
+            if (len < sizeof(last_tui)) memcpy(last_tui, g_tui_buf, len + 1);
+            else last_tui[0] = '\0';
         }
     }
 }

@@ -17,6 +17,7 @@ typedef struct {
     uint8_t shape_opcode;      /* SHAPE extension major opcode, 0 if absent */
     uint8_t depth;
     int mapped;
+    int obscured;       /* hidden/minimized or fully occluded by another window */
     int screen_w, screen_h;
     int scale;                 /* window pixels per drawn pixel, 1 to 4 */
     int main_x, main_y;        /* where the full player was, to put it back there */
@@ -58,6 +59,7 @@ void gui_sync(GuiWindow *win);
 char *x11_dnd_fetch(GuiWindow *win);
 void gui_set_bar(GuiWindow *win, int on);
 void gui_present(GuiWindow *win);
+int gui_is_visible(const GuiWindow *win);
 int gui_fd(const GuiWindow *win);
 void gui_poll(GuiWindow *win);
 void gui_tui_suspend(GuiWindow *win);

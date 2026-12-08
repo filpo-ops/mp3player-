@@ -287,19 +287,37 @@ int main(int argc, char *argv[]) {
     static Mp3Decoder view;       /* what the window draws: the decoder as of this frame */
     static FilePicker picker = { .fd = -1 };
     unsigned seen_serial = g_eng.serial;
-    int first_pass = 1, probe_at = 0;
+    int first_pass = 1, probe_at = 0, need_draw = 1;
     double next_frame = 0.0, last_frame = 0.0;
 
     pthread_mutex_lock(&g_lock);
     while (!g_quit) {
-        /* Sleep until the next frame, or until something happens */
+        /* Sleep until the next frame, or indefinitely when paused & completely idle */
         double now = now_seconds();
-        int timeout = (next_frame > now) ? (int)((next_frame - now) * 1000.0) + 1 : 0;
-        struct pollfd fds[3] = {
-            { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 }
+        int has_unprobed = 0;
+        for (int i = 0; i < g_pl.n; i++) if (!g_pl.it[i].probed) { has_unprobed = 1; break; }
+        int active_ui = !g_eng.paused || need_draw || g_pressed_frames > 0 || g_dnd_over ||
+                        g_conv.running || g_pl_filtering || g_eng.sleep_at > 0 || has_unprobed ||
+                        (now < g_osd_until);
+        int timeout;
+        if (!active_ui) {
+            timeout = -1; /* fully idle: sleep until X11 / stdin / MPRIS / picker / engine wakes us */
+        } else if (!gui_is_visible(&gui) && !has_unprobed && !g_conv.running) {
+            /* Minimized or occluded while playing: wake at 4 Hz for sleep timer / gapless / MPRIS */
+            timeout = 250;
+        } else {
+            timeout = (next_frame > now) ? (int)((next_frame - now) * 1000.0) + 1 : 0;
+            if (g_eng.paused && !need_draw && now < g_osd_until) {
+                int osd_ms = (int)((g_osd_until - now) * 1000.0) + 5;
+                if (osd_ms > timeout) timeout = osd_ms;
+            }
+        }
+        struct pollfd fds[5] = {
+            { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 },
+            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }
         };
         pthread_mutex_unlock(&g_lock);
-        poll(fds, 3, timeout);
+        poll(fds, 5, timeout);
         if (g_suspend) {
             g_suspend = 0;
             gui_tui_suspend(&gui);
@@ -308,17 +326,24 @@ int main(int argc, char *argv[]) {
             signal(SIGTSTP, on_tstp);
             gui_tui_resume(&gui);
             next_frame = 0.0;
+            need_draw = 1;
         }
         if (g_quit) { pthread_mutex_lock(&g_lock); break; }
         pthread_mutex_lock(&g_lock);
         if (fds[1].revents & POLLIN) {
             char drain[64];
             while (read(g_eng.wake_fd[0], drain, sizeof(drain)) > 0) { }
+            need_draw = 1;
         }
+        if (fds[2].revents & POLLIN || fds[3].revents & (POLLIN | POLLHUP) || fds[4].revents & (POLLIN | POLLHUP))
+            need_draw = 1;
 
         gui_poll(&gui);
         bus_poll();
-        if (g_input_seen && last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
+        if (g_input_seen) {
+            need_draw = 1;
+            if (last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
+        }
         g_input_seen = 0;
         pthread_mutex_unlock(&g_lock);
         gui_sync(&gui);
@@ -674,7 +699,12 @@ int main(int argc, char *argv[]) {
         pthread_cond_signal(&g_cond);
 
         now = now_seconds();
-        if (now >= next_frame) {
+        int should_draw = gui_is_visible(&gui) && (need_draw || (!g_eng.paused && now >= next_frame) ||
+                          (g_pressed_frames > 0 && now >= next_frame) ||
+                          (g_pl_filtering && now >= next_frame) ||
+                          (g_conv.running && now >= next_frame) ||
+                          (g_osd_until > 0.0 && now >= g_osd_until && last_frame < g_osd_until));
+        if (should_draw) {
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             Mp3FrameHeader hdr = g_eng.hdr;
             memcpy(&view, dec, sizeof(view));
@@ -683,6 +713,7 @@ int main(int argc, char *argv[]) {
             else                 render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
             last_frame = now;
             next_frame = now + (g_eng.paused ? 0.1 : 0.05);
+            need_draw = 0;
             pthread_mutex_unlock(&g_lock);
             gui_present(&gui);
             pthread_mutex_lock(&g_lock);
