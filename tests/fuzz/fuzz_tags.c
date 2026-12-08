@@ -24,13 +24,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (words) lyrics_parse(&l, words, strlen(words));
     free(words);
     tags_free(&x);
-    lyrics_parse(&l, (const char *)buf, size);   /* the input as an LRC file */
+    /* Fuzz lyrics_parse directly on exact-sized data (no trailing zero padding) */
+    lyrics_parse(&l, (const char *)data, size);   /* the input as an LRC file */
     for (int i = 0; i < l.n; i++)
         if (l.synced && (!isfinite(l.line[i].t) || (i > 0 && l.line[i].t < l.line[i - 1].t))) __builtin_trap();
     lyrics_at(&l, 12.5);
     lyrics_free(&l);
-    text_utf8(buf, size, text, sizeof(text));
-    utf8_copy(buf, size, text, sizeof(text));
+    text_utf8(data, size, text, sizeof(text));
+    utf8_copy(data, size, text, sizeof(text));
     free(buf);
     return 0;
 }

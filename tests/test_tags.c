@@ -301,6 +301,50 @@ int main(void) {
     CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
     utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
     CHECK(!strcmp(out, "\xE2\x99\xAA\xE2\x99\xAA"), "utf8_copy does not split a character: %zu bytes", strlen(out));
+
+    /* Malformed UTF-8 must not eat subsequent ASCII, and utf8_ok rejects overlong/surrogates/>U+10FFFF */
+    text_utf8((const uint8_t *)"\xC3" "abc", 4, out, sizeof(out));
+    CHECK(!strcmp(out, "?abc"), "malformed lead byte preserves following ASCII: '%s'", out);
+    CHECK(!utf8_ok("\xE0\x80\xAF"), "utf8_ok rejects overlong 3-byte");
+    CHECK(!utf8_ok("\xED\xA0\x80"), "utf8_ok rejects UTF-16 surrogate");
+    CHECK(!utf8_ok("\xF4\x90\x80\x80"), "utf8_ok rejects >U+10FFFF");
+    CHECK(utf8_ok("Caf\xC3\xA9 \xE2\x99\xAA"), "utf8_ok accepts valid UTF-8");
+
+    /* Unsynchronised ID3v2.3 tag with APIC JPEG (0xFF 0x00 0xD8...) and USLT UTF-16 BOM */
+    {
+        f.n = 0;
+        static const uint8_t apic_raw[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'j', 'p', 'e', 'g', 0, 3, 0,
+                                            0xFF, 0xD8, 0xFF, 0xE0 };
+        static const uint8_t uslt_raw[] = { 1, 'e', 'n', 'g', 0, 0, 0xFF, 0xFE, 'H', 0, 'i', 0 };
+        frame(&f, 3, "APIC", apic_raw, sizeof(apic_raw));
+        frame(&f, 3, "USLT", uslt_raw, sizeof(uslt_raw));
+        Buf uf;
+        uf.n = 0;
+        for (size_t i = 0; i < f.n; i++) {
+            put_byte(&uf, f.b[i]);
+            if (f.b[i] == 0xFF && i + 1 < f.n && (f.b[i + 1] == 0x00 || (f.b[i + 1] & 0xE0) == 0xE0))
+                put_byte(&uf, 0x00);
+        }
+        finish(&t, 3, 0x80, &uf);
+        parse(&t, artist, title, &x, &end);
+        CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art[2] == 0xFF && x.art[3] == 0xE0,
+              "unsynced v2.3 preserves APIC JPEG (%zu bytes)", x.art_len);
+        char *lyr = id3_lyrics(&x, 44100);
+        CHECK(lyr && !strcmp(lyr, "Hi"), "unsynced v2.3 preserves USLT ('%s')", lyr ? lyr : "(null)");
+        free(lyr);
+    }
+
+    /* ID3v2.3 extended header size wraparound (0xFFFFFFFC) must not wrap to 0 */
+    {
+        static const uint8_t bad_ext[] = { 'I', 'D', '3', 3, 0, 0x40, 0, 0, 0, 16,
+                                           0xFF, 0xFF, 0xFF, 0xFC, 'T', 'I', 'T', '2', 0, 0, 0, 4, 0, 0, 0, 'X' };
+        tags_free(&x);
+        memset(&x, 0, sizeof(x));
+        artist[0] = title[0] = '\0';
+        parse_id3v2(bad_ext, sizeof(bad_ext), artist, 64, title, 64, &x);
+        CHECK(title[0] == '\0', "v2.3 ext header wraparound does not misparse frames ('%s')", title);
+    }
+
     tags_free(&x);
     return test_done("tags");
 }

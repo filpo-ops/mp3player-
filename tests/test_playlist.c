@@ -2,6 +2,7 @@
 #include "test.h"
 #include "engine.h"
 #include "playlist.h"
+#include "plpanel.h"
 
 static void touch(const char *path) {
     FILE *f = fopen(path, "wb");
@@ -208,6 +209,47 @@ int main(void) {
     int steps = 0;
     while (pl_walk(1, 1, 1) >= 0 && steps < 10) steps++;
     CHECK(steps < 4, "shuffle with repeat off stops at the end of a round (%d steps)", steps);
+
+    /* pl_walk(..., commit=0) at end of shuffle round must NOT mutate g_pl.order or g_pl.pos */
+    g_shuffle = 1;
+    g_repeat = REPEAT_ALL;
+    g_pl.cur = 0;
+    g_pl.order_n = 0;
+    (void)pl_walk(1, 1, 1); /* initialize order */
+    g_pl.pos = g_pl.n - 1;
+    int saved_order[4];
+    memcpy(saved_order, g_pl.order, sizeof(saved_order));
+    int peek = pl_walk(1, 1, 0);
+    CHECK(peek == -1 && g_pl.pos == g_pl.n - 1 && !memcmp(saved_order, g_pl.order, sizeof(saved_order)),
+          "shuffle peek at round end does not reshuffle (peek=%d, pos=%d)", peek, g_pl.pos);
+
+    /* pl_show_current() clamps scroll >= 0 when cur < 4 */
+    g_pl.scroll = 10;
+    g_pl.cur = 1;
+    pl_show_current();
+    CHECK(g_pl.scroll == 0, "pl_show_current clamps scroll >= 0 (%d)", g_pl.scroll);
+
+    /* Search filtering in pl_update_filter() */
+    snprintf(g_pl_filter, sizeof(g_pl_filter), "3.mp3");
+    pl_update_filter();
+    CHECK(g_pl_matched_n == 1 && !strcmp(g_pl.it[g_pl_matches[0]].path, "/m/3.mp3"),
+          "pl_update_filter matches '3.mp3' (%d matches)", g_pl_matched_n);
+    g_pl_filter[0] = '\0';
+    pl_update_filter();
+
+    /* url_to_path edge cases */
+    {
+        char out[32];
+        CHECK(url_to_path("FILE:///a%20b.mp3", 17, out, sizeof(out)) && !strcmp(out, "/a b.mp3"),
+              "FILE:// uppercase accepted ('%s')", out);
+        CHECK(!url_to_path("file://remotehost/a.mp3", 23, out, sizeof(out)),
+              "file:// remote host rejected");
+        CHECK(url_to_path("file:///a%+5b.mp3", 17, out, sizeof(out)) && !strcmp(out, "/a%+5b.mp3"),
+              "non-hex %%+5 stays literal ('%s')", out);
+        CHECK(!url_to_path("file:///abcdefghijklmnopqrstuvwxyz0123456789.mp3", 46, out, 16),
+              "url_to_path fails cleanly on truncation");
+    }
+
     pl_clear();
     return test_done("playlist");
 }
