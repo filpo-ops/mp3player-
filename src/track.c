@@ -95,7 +95,7 @@ int aiff_open(Track *t) {
             if (aifc && len >= 22) memcpy(comp, c + 26, 4);
             have_comm = 1;
         } else if (!memcmp(c, "SSND", 4) && len >= 8) {
-            size_t skip = 8 + be32(c + 8);
+            size_t skip = (size_t)8 + (size_t)be32(c + 8);
             t->data_off = body + (skip < len ? skip : len);
             data_len = len - (t->data_off - body);
         } else if (!memcmp(c, "NAME", 4)) {
@@ -134,6 +134,7 @@ static int32_t pcm_fetch(const Track *t, const uint8_t *p) {
             for (int k = 0; k < 8; k++) u = (u << 8) | p[t->big_endian ? k : 7 - k];
             memcpy(&v, &u, 8);
         }
+        if (!isfinite(v)) return 0;
         v *= 8388608.0;
         return (int32_t)(v > 8388607.0 ? 8388607.0 : v < -8388608.0 ? -8388608.0 : v);
     }
@@ -365,7 +366,7 @@ static size_t base64_decode(const uint8_t *in, size_t len, uint8_t *out) {
 
 void flac_comments(Track *t, const uint8_t *d, size_t len) {
     if (len < 8) return;
-    size_t p = 4 + le32(d);
+    size_t p = (size_t)4 + (size_t)le32(d);
     if (p + 4 > len) return;
     uint32_t count = le32(d + p);
     p += 4;
@@ -406,10 +407,16 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
                 t->lyrics = text;
             }
         }
-        /* Ogg keeps its cover here: a FLAC picture block in base64 */
-        if (cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->art_buf) {
-            t->art_buf = (uint8_t *)malloc((cl - 23) * 3 / 4 + 16);
-            if (t->art_buf) flac_picture(t, t->art_buf, base64_decode(d + p + 23, cl - 23, t->art_buf));
+        /* Ogg keeps its cover here: a FLAC picture block in base64.
+         * Keep decoding until a front cover is found, replacing any earlier non-front picture. */
+        if (cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->tags.art_front) {
+            uint8_t *pic = (uint8_t *)malloc((cl - 23) * 3 / 4 + 16);
+            if (pic) {
+                const uint8_t *prev = t->tags.art;
+                flac_picture(t, pic, base64_decode(d + p + 23, cl - 23, pic));
+                if (t->tags.art != prev) { free(t->art_buf); t->art_buf = pic; }
+                else free(pic);
+            }
         }
         p += cl;
     }
@@ -442,7 +449,7 @@ static int flac_open(Track *t) {
     if (t->size > 10 && !memcmp(b, "ID3", 3)) pos = 10 + id3_size(b + 6, 1) + ((b[5] & 0x10) ? 10 : 0);
     if (pos + 8 > t->size || memcmp(b + pos, "fLaC", 4)) return 0;
     pos += 4;
-    int have_info = 0, last = 0, max_block = 0;
+    int have_info = 0, last = 0, min_block = 0, max_block = 0;
     while (!last && pos + 4 <= t->size) {
         const uint8_t *m = b + pos;
         size_t len = be24(m + 1);
@@ -450,6 +457,7 @@ static int flac_open(Track *t) {
         if (len > t->size - pos - 4) return 0;
         if ((m[0] & 0x7F) == 0 && len >= 34) {
             const uint8_t *d = m + 4;
+            min_block = (int)be16(d);
             max_block = (int)be16(d + 2);
             t->sample_rate = (int)(be24(d + 10) >> 4);
             t->file_channels = ((d[12] >> 1) & 7) + 1;
@@ -469,6 +477,7 @@ static int flac_open(Track *t) {
      * no match (a damaged stream) the next header that checks out is accepted. */
     size_t cap = 1024, last_hit = pos;
     uint64_t expect = 0;
+    int fixed_block = (min_block > 0 && min_block == max_block) ? min_block : 0;
     t->seek = (FlacSeek *)malloc(cap * sizeof(FlacSeek));
     if (!t->seek) return 0;
     while (pos + 6 <= t->size) {
@@ -477,8 +486,10 @@ static int flac_open(Track *t) {
         pos = (size_t)(p - b);
         FlacFrame f;
         if (!flac_header(p, t->size - pos, t, &f) || f.channels != t->file_channels) { pos++; continue; }
-        uint64_t first = f.variable ? f.number : f.number * (uint64_t)max_block;
+        int fb = fixed_block ? fixed_block : (f.block > 0 ? f.block : max_block);
+        uint64_t first = f.variable ? f.number : f.number * (uint64_t)fb;
         if (first != expect && pos - last_hit < (1u << 20)) { pos++; continue; }
+        if (!f.variable && !fixed_block && f.block > 0) fixed_block = f.block;
         if ((size_t)t->flac_frames == cap) {
             FlacSeek *grown = (FlacSeek *)realloc(t->seek, (cap *= 2) * sizeof(FlacSeek));
             if (!grown) return 0;
@@ -589,14 +600,16 @@ static int mp3_open(Track *t) {
     if (file_size < 128) return 0;
     size_t offset = parse_id3v2(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags);
     if (parse_id3v1(buf, file_size, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags)) file_size -= 128;
-    size_t *offs = (size_t *)malloc(sizeof(size_t) * (file_size / 96 + 1));
+    size_t cap = file_size / 96 + 16;
+    size_t *offs = (size_t *)malloc(sizeof(size_t) * cap);
     if (!offs) return 0;
     int count = 0, in_sync = 0, delay = -1, padding = -1;
     double audio_bytes = 0.0;
     Mp3FrameHeader first = { 0 };
     while (offset + 4 <= file_size) {
         Mp3FrameHeader hdr, next;
-        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size) {
+        if (!parse_frame_header(&buf[offset], &hdr) || offset + hdr.frame_size > file_size ||
+            (count > 0 && (hdr.sample_rate != first.sample_rate || hdr.channels != first.channels || hdr.lsf != first.lsf))) {
             offset++;
             in_sync = 0;
             continue;
@@ -614,6 +627,13 @@ static int mp3_open(Track *t) {
             continue;
         }
         if (count == 0) first = hdr;
+        if ((size_t)count == cap) {
+            size_t new_cap = cap * 2;
+            size_t *grown = (size_t *)realloc(offs, sizeof(size_t) * new_cap);
+            if (!grown) { free(offs); return 0; }
+            offs = grown;
+            cap = new_cap;
+        }
         audio_bytes += hdr.frame_size;
         offs[count++] = offset;
         offset = next_off;
@@ -800,6 +820,7 @@ static int decode_track_frame(Mp3Decoder *dec, const Track *trk, int idx, Mp3Fra
     idx += (int)(trk->base / 1152);
     if (idx < 0) return 0;
     if (!trk->first_hdr.lsf) {
+        if (idx >= trk->mp3_frames) return 0;
         const uint8_t *frame = &trk->buf[trk->offsets[idx]];
         if (!parse_frame_header(frame, hdr)) return 0;
         return decode_mp3_frame(dec, frame, hdr, 0);
@@ -826,9 +847,10 @@ int seek_track(Mp3Decoder *dec, const Track *trk, int target) {
     if (target < 0) target = 0;
     if (target >= trk->total_frames) target = trk->total_frames - 1;
     if (trk->format != FMT_MP3) return target;
-    dec->res_len = 0;
+    memset(dec, 0, sizeof(*dec));
     long before = target + trk->base / 1152;   /* blocks of the file before the target */
-    for (int f = target - (before < 2 ? (int)before : 2); f < target; f++) {
+    int prime = before < 10 ? (int)before : 10;
+    for (int f = target - prime; f < target; f++) {
         Mp3FrameHeader hdr;
         decode_track_frame(dec, trk, f, &hdr);
     }

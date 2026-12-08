@@ -351,7 +351,11 @@ static int granule_quantize(Mp3Enc *e, int s, const float *xr, const float *xr34
                 part2 = 11 * ENC_SLEN[c][0] + 10 * ENC_SLEN[c][1];
             }
         int ok = 1;
-        for (int b = 0; b < 22 && ok; b++) ok = band_quantize(xr, xr34, sfb[b], sfb[b + 1], gain - m * sf[b], ix) >= 0.0f;
+        for (int b = 0; b < 22 && ok; b++) {
+            int qg = gain - m * sf[b];
+            if (qg < 0) qg = 0;
+            ok = band_quantize(xr, xr34, sfb[b], sfb[b + 1], qg, ix) >= 0.0f;
+        }
         GranuleInfo g;
         int bits = ok ? granule_bits(ix, e->sr_index, e->block_type[s] != 0, &g) : -1;
         if (bits >= 0 && bits + part2 <= 4095 && (best < 0 || bits + part2 < best)) {
@@ -418,7 +422,9 @@ static int granule_quantize_short(Mp3Enc *e, int s, const float *xr, const float
             int width = sfs[b + 1] - sfs[b];
             for (int w = 0; w < 3 && ok; w++) {
                 int lo = 3 * sfs[b] + w * width;
-                ok = band_quantize(xr, xr34, lo, lo + width, v[w] - (b < 12 ? m * sf[b * 3 + w] : 0), ix) >= 0.0f;
+                int qg = v[w] - (b < 12 ? m * sf[b * 3 + w] : 0);
+                if (qg < 0) qg = 0;
+                ok = band_quantize(xr, xr34, lo, lo + width, qg, ix) >= 0.0f;
             }
         }
         GranuleInfo g;
@@ -607,6 +613,7 @@ static void mp3enc_frame(Mp3Enc *e) {
     /* Choose bitrate (VBR) or fixed frame size with padding (CBR) */
     int side_len = (nch == 1) ? 17 : 32, br = e->br_index, pad = 0, slot;
     long start;
+    int coded_bits = 0;
     if (e->vbr_q >= 0) {
         /* VBR: quantize to the quality target, then pick the smallest frame that holds it */
         int need = frame_bits(e, slots, xr, xr34, thr, floor_gain, e->vbr_qi);
@@ -616,13 +623,14 @@ static void mp3enc_frame(Mp3Enc *e) {
             if (s * 8 >= need) break;
         }
         slot = 144 * BITRATE_TAB[br] * 1000 / e->sample_rate - 4 - side_len;
+        coded_bits = need;
         if (need > slot * 8) {
             int lo = e->vbr_qi, hi = 160;
             while (lo < hi) {
                 int mid = lo + (hi - lo) / 2;
                 if (frame_bits(e, slots, xr, xr34, thr, floor_gain, mid) <= slot * 8) hi = mid; else lo = mid + 1;
             }
-            frame_bits(e, slots, xr, xr34, thr, floor_gain, lo);
+            coded_bits = frame_bits(e, slots, xr, xr34, thr, floor_gain, lo);
         }
         start = e->slots_end; /* no cross-frame reservoir in VBR: every frame stands alone */
     } else {
@@ -651,25 +659,42 @@ static void mp3enc_frame(Mp3Enc *e) {
             int t = (int)lroundf(e->target);
             if (t > level && frame_bits(e, slots, xr, xr34, thr, floor_gain, t) <= avail) level = t;
         }
-        frame_bits(e, slots, xr, xr34, thr, floor_gain, level);
+        coded_bits = frame_bits(e, slots, xr, xr34, thr, floor_gain, level);
     }
 
     /* Main data: each granule's scalefactors, then its Huffman codes */
     BitWriter *w = &e->bw;
     w->len = 0;
     w->nacc = 0;
-    for (int s = 0; s < slots; s++) {
-        const uint8_t *slen = ENC_SLEN[e->gi[s].scalefac_compress];
-        if (e->block_type[s] == 2) {
-            for (int b = 0; b < 12; b++)
-                for (int win = 0; win < 3; win++)
-                    if (slen[b >= 6]) bw_put(w, (uint32_t)e->sf[s][b * 3 + win], slen[b >= 6]);
-        } else {
-            for (int b = 0; b < 21; b++) if (slen[b > 10]) bw_put(w, (uint32_t)e->sf[s][b], slen[b > 10]);
+    w->oom = 0;
+    size_t max_bytes = (size_t)(e->slots_end + slot - start);
+    if (coded_bits == INT32_MAX || (size_t)((coded_bits + 7) / 8) > max_bytes) {
+        /* Saturated rate control: emit a valid zero-bit frame rather than overflowing e->md */
+        for (int s = 0; s < slots; s++) {
+            memset(&e->gi[s], 0, sizeof(e->gi[s]));
+            e->gi[s].global_gain = 210;
         }
-        granule_write(w, e->ix[s], e->sr_index, &e->gi[s]);
+    } else {
+        for (int s = 0; s < slots; s++) {
+            const uint8_t *slen = ENC_SLEN[e->gi[s].scalefac_compress];
+            if (e->block_type[s] == 2) {
+                for (int b = 0; b < 12; b++)
+                    for (int win = 0; win < 3; win++)
+                        if (slen[b >= 6]) bw_put(w, (uint32_t)e->sf[s][b * 3 + win], slen[b >= 6]);
+            } else {
+                for (int b = 0; b < 21; b++) if (slen[b > 10]) bw_put(w, (uint32_t)e->sf[s][b], slen[b > 10]);
+            }
+            granule_write(w, e->ix[s], e->sr_index, &e->gi[s]);
+        }
+        bw_align(w);
+        if (w->oom || w->len > max_bytes) {
+            w->len = 0;
+            for (int s = 0; s < slots; s++) {
+                memset(&e->gi[s], 0, sizeof(e->gi[s]));
+                e->gi[s].global_gain = 210;
+            }
+        }
     }
-    bw_align(w);
     size_t need = (size_t)(e->slots_end + slot) + 16;
     if (need > e->md_cap) {
         size_t cap = e->md_cap ? e->md_cap : 65536;
@@ -722,7 +747,8 @@ static void mp3enc_frame(Mp3Enc *e) {
         bw_put(&sw, (uint32_t)g->scalefac_scale, 1);
         bw_put(&sw, (uint32_t)g->count1table_select, 1);
     }
-    memcpy(f->side, sw.buf, (size_t)side_len);
+    if (!sw.oom && sw.buf && sw.len >= (size_t)side_len) memcpy(f->side, sw.buf, (size_t)side_len);
+    else memset(f->side, 0, (size_t)side_len);
     free(sw.buf);
     e->slots_end += slot;
 
@@ -741,7 +767,7 @@ int mp3enc_init(Mp3Enc *e, int channels, int sample_rate, int kbps) {
     } else {
         for (int b = 1; b < 15; b++) if (BITRATE_TAB[b] == kbps) e->br_index = b;
     }
-    if (e->sr_index < 0 || (e->vbr_q < 0 && !e->br_index)) return 0;
+    if (channels < 1 || channels > 2 || e->sr_index < 0 || (e->vbr_q < 0 && !e->br_index)) return 0;
     e->channels = channels;
     e->sample_rate = sample_rate;
     e->kbps = (e->vbr_q >= 0) ? 0 : kbps;

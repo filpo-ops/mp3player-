@@ -50,8 +50,11 @@ static int tempo_setup(Tempo *t, int rate, int ch) {
     t->rate = rate;
     t->ch = ch;
     t->hop = rate * 15 / 1000;
+    if (t->hop < 1) t->hop = 1;
+    if (t->hop > 2048) t->hop = 2048;
     t->win = t->hop * 2;
     t->tol = rate * 7 / 1000;
+    if (t->tol > t->hop) t->tol = t->hop;
     t->ola = (float *)calloc((size_t)t->win * (size_t)ch, sizeof(float));
     t->window = (float *)malloc(sizeof(float) * (size_t)t->win);
     t->mono = (float *)malloc(sizeof(float) * (size_t)(t->win + 2 * t->tol + t->hop));
@@ -79,8 +82,8 @@ static long best_match(Tempo *t, long lo, long hi, long want) {
     int len = t->hop < 4096 ? t->hop : 4096;
     for (int i = 0; i < len; i++) ref[i] = mono_at(t, want + i);
     long best = lo;
-    double best_score = -1e300;
     for (int pass = 0; pass < 2; pass++) {
+        double best_score = -1e300;
         long from = pass ? best - 2 : lo, to = pass ? best + 2 : hi;
         int step = pass ? 1 : 2;
         if (from < lo) from = lo;
@@ -101,6 +104,7 @@ static long best_match(Tempo *t, long lo, long hi, long want) {
 
 int tempo_process(Tempo *t, const int32_t *in, int n, int channels, int rate, double speed, int32_t *out, int out_max) {
     if ((rate != t->rate || channels != t->ch) && !tempo_setup(t, rate, channels)) return 0;
+    if (out_max < t->hop) return 0;
     int ch = t->ch;
     if (t->in_len + n > t->in_cap) {
         int cap = (t->in_len + n) * 2;
@@ -125,7 +129,7 @@ int tempo_process(Tempo *t, const int32_t *in, int n, int channels, int rate, do
             for (int c = 0; c < ch; c++) t->ola[i * ch + c] += t->window[i] * seg[i * ch + c];
         for (int i = 0; i < t->hop * ch; i++) {
             float v = t->ola[i];
-            out[(size_t)made * ch + i] = (v >= 8388607.0f) ? 8388607 : (v <= -8388608.0f) ? -8388608 : (int32_t)lrintf(v);
+            out[(size_t)made * ch + i] = !isfinite(v) ? 0 : (v >= 8388607.0f) ? 8388607 : (v <= -8388608.0f) ? -8388608 : (int32_t)lrintf(v);
         }
         memmove(t->ola, t->ola + t->hop * ch, sizeof(float) * (size_t)(t->win - t->hop) * ch);
         memset(t->ola + (t->win - t->hop) * ch, 0, sizeof(float) * (size_t)t->hop * ch);

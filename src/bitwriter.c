@@ -2,14 +2,14 @@
 #include "bitwriter.h"
 
 void bw_put(BitWriter *w, uint32_t v, int n) {
-    if (n == 0) return;
+    if (n == 0 || w->oom) return;
     w->acc = (w->acc << n) | (v & (uint32_t)((1ull << n) - 1));
     w->nacc += n;
     while (w->nacc >= 8) {
         if (w->len == w->cap) {
             size_t cap = w->cap ? w->cap * 2 : 4096;
             uint8_t *grown = (uint8_t *)realloc(w->buf, cap);
-            if (!grown) { w->nacc = 0; return; }
+            if (!grown) { w->nacc = 0; w->oom = 1; return; }
             w->buf = grown;
             w->cap = cap;
         }

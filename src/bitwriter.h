@@ -10,6 +10,7 @@ typedef struct {
     size_t len, cap;
     uint64_t acc;
     int nacc;
+    int oom;
 } BitWriter;
 
 void bw_put(BitWriter *w, uint32_t v, int n);

@@ -164,6 +164,7 @@ static int book_read(Codebook *c, VBits *b) {
     int lookup = (int)vb_read(b, 4);
     if (lookup == 1 || lookup == 2) {
         float minimum = float32_unpack(vb_read(b, 32)), delta = float32_unpack(vb_read(b, 32));
+        if (!isfinite(minimum) || !isfinite(delta)) return 0;
         int value_bits = (int)vb_read(b, 4) + 1, seq = (int)vb_read(b, 1);
         long values = (lookup == 1) ? lookup1_values(c->entries, c->dims) : (long)c->entries * c->dims;
         if (values < 1 || values > (1 << 22) || (long)c->entries * c->dims > (1 << 22)) return 0;
@@ -177,6 +178,7 @@ static int book_read(Codebook *c, VBits *b) {
             for (int i = 0; i < c->dims; i++) {
                 long k = (lookup == 1) ? (e / divisor) % values : (long)e * c->dims + i;
                 float val = (float)mult[k] * delta + minimum + last;
+                if (!isfinite(val)) { free(mult); return 0; }
                 if (seq) last = val;
                 c->vq[(size_t)e * c->dims + i] = val;
                 if (lookup == 1) divisor *= values;
@@ -238,7 +240,8 @@ static int floor_read(Floor *f, VBits *b, int nbooks, const Codebook *books) {
             f->books[i] = (uint8_t)vb_read(b, 8);
             if (f->books[i] >= nbooks || !books[f->books[i]].vq) return 0;
         }
-        return !b->eop && f->order > 0 && f->bark_size > 0 && f->rate > 0;
+        return !b->eop && f->order > 0 && f->bark_size > 0 && f->rate > 0 &&
+               f->amp_bits > 0 && f->amp_bits <= 31;
     }
     if (f->type != 1) return 0;
     f->partitions = (int)vb_read(b, 5);
@@ -448,6 +451,7 @@ static int page_index(VorbisDec *v) {
 
 static int pkt_append(VorbisDec *v, const uint8_t *d, size_t n) {
     if (n == 0) return 1;   /* a 0 lacing value: nothing to add, and v->pkt may not be there yet */
+    if (n > (16u << 20) || v->pkt_len > (16u << 20) - n) return 0;
     if (v->pkt_len + n > v->pkt_cap) {
         size_t cap = (v->pkt_len + n) * 2 + 4096;
         uint8_t *grown = (uint8_t *)realloc(v->pkt, cap);
@@ -654,8 +658,11 @@ static int floor_decode(VorbisDec *v, const Floor *f, VBits *b, int ch) {
 }
 
 static int render_point(int x0, int y0, int x1, int y1, int x) {
-    int dy = y1 - y0, adx = x1 - x0, ady = abs(dy), off = ady * (x - x0) / adx;
-    return dy < 0 ? y0 - off : y0 + off;
+    int64_t dy = (int64_t)y1 - y0, adx = (int64_t)x1 - x0;
+    if (adx <= 0) return y0;
+    int64_t ady = dy < 0 ? -dy : dy;
+    int64_t off = ady * ((int64_t)x - x0) / adx;
+    return (int)(dy < 0 ? y0 - off : y0 + off);
 }
 
 static void render_line(int x0, int y0, int x1, int y1, float *out, int n) {
@@ -677,7 +684,7 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
     if (f->type == 0) {
         /* LSP: the curve's value at each line, mapped onto the Bark scale */
         double bark_nyq = 13.1 * atan(0.00074 * (f->rate / 2.0)) + 2.24 * atan(0.0000000185 * (f->rate / 2.0) * (f->rate / 2.0)) + 0.0001 * (f->rate / 2.0);
-        double max_amp = (double)((1 << f->amp_bits) - 1);
+        double max_amp = (double)((1ULL << f->amp_bits) - 1);
         float *coscoef = v->curve[ch];
         for (int j = 0; j < f->order; j++) coscoef[j] = 2.0f * cosf(v->coef[ch][j]);
         for (int i = 0; i < n; ) {
@@ -698,7 +705,11 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
                 p *= p * (2.0 - cw);
                 q *= q * (2.0 + cw);
             }
-            double val = exp(0.11512925 * (v->amp[ch] * f->amp_offset / (max_amp * sqrt(p + q)) - f->amp_offset));
+            double pq = p + q;
+            double val = (pq > 0.0 && isfinite(pq))
+                ? exp(0.11512925 * (v->amp[ch] * f->amp_offset / (max_amp * sqrt(pq)) - f->amp_offset))
+                : 0.0;
+            if (!isfinite(val)) val = 0.0;
             /* the same value for every line with this Bark position */
             do { out[i++] *= (float)val; } while (i < n && (int)floor((13.1 * atan(0.00074 * ((double)f->rate * i / (2.0 * n))) + 2.24 * atan(0.0000000185 * ((double)f->rate * i / (2.0 * n)) * ((double)f->rate * i / (2.0 * n))) + 0.0001 * ((double)f->rate * i / (2.0 * n))) * f->bark_size / bark_nyq) == map);
         }
@@ -719,6 +730,8 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
             step2[lo] = step2[hi] = step2[i] = 1;
             if (val >= room) fy[i] = (highroom > lowroom) ? val - lowroom + pred : pred - val + highroom - 1;
             else fy[i] = (val & 1) ? pred - (val + 1) / 2 : pred + val / 2;
+            if (fy[i] < 0) fy[i] = 0;
+            else if (fy[i] >= range) fy[i] = range - 1;
         } else {
             step2[i] = 0;
             fy[i] = pred;
@@ -972,9 +985,13 @@ int vorbis_read(VorbisDec *v, long first, int n, int32_t *out) {
         }
     }
     int got = 0;
-    if (v->out_len && v->out_pos == first) {
-        got = v->out_len < n ? v->out_len : n;
-        memcpy(out, v->out, sizeof(int32_t) * (size_t)got * v->out_ch);
+    if (v->out_len && v->out_pos >= first && v->out_pos < first + n) {
+        int lead = (int)(v->out_pos - first);
+        if (lead > 0) memset(out, 0, sizeof(int32_t) * (size_t)lead * v->out_ch);
+        int avail = n - lead;
+        int copy = v->out_len < avail ? v->out_len : avail;
+        memcpy(out + (size_t)lead * v->out_ch, v->out, sizeof(int32_t) * (size_t)copy * v->out_ch);
+        got = lead + copy;
     }
     if (got < n) memset(out + (size_t)got * v->out_ch, 0, sizeof(int32_t) * (size_t)(n - got) * v->out_ch);
     return n;
