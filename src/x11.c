@@ -1104,22 +1104,24 @@ void gui_poll(GuiWindow *win) {
                 }
                 continue;
             }
-            if (ch == ' ') input_push(1);
-            else if (ch == 'o' || ch == 'O') input_push(6);
-            else if (ch == 'a' || ch == 'A') input_push(3);
-            else if (ch == 'd' || ch == 'D') input_push(4);
-            else if (ch == 'p' || ch == 'P') input_push(40);
-            else if (ch == 'n' || ch == 'N') input_push(41);
+            if (ch == ' ') input_push(ACT_PLAY_PAUSE);
+            else if (ch == 'o' || ch == 'O') input_push(ACT_OPEN_FILE);
+            else if (ch == 'a' || ch == 'A') input_push(ACT_SEEK_BACK);
+            else if (ch == 'd' || ch == 'D') input_push(ACT_SEEK_FWD);
+            else if (ch == 'p' || ch == 'P') input_push(ACT_PREV);
+            else if (ch == 'n' || ch == 'N') input_push(ACT_NEXT);
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
+            else if (ch == 'v' || ch == 'V') toggle_mute();
+            else if (ch == 'g' || ch == 'G') input_push(ACT_REPLAYGAIN);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();
-            else if (ch == 'z' || ch == 'Z') input_push(60);
-            else if (ch == 'b' || ch == 'B') input_push(61);
-            else if (ch == '[') input_push(62);
-            else if (ch == ']') input_push(63);
-            else if (ch == 'x' || ch == 'X') input_push(64);
-            else if (ch == 'q' || ch == 'Q') input_push(5);
+            else if (ch == 'z' || ch == 'Z') input_push(ACT_SLEEP);
+            else if (ch == 'b' || ch == 'B') input_push(ACT_AB_LOOP);
+            else if (ch == '[') input_push(ACT_SLOWER);
+            else if (ch == ']') input_push(ACT_FASTER);
+            else if (ch == 'x' || ch == 'X') input_push(ACT_XFADE);
+            else if (ch == 'q' || ch == 'Q') input_push(ACT_QUIT);
         }
         if (r == 0) win->stdin_eof = 1;
     }

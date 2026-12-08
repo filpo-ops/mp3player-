@@ -60,6 +60,7 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player album.m3u8               # the tracks a playlist file lists
 ./mp3_player --convert in.flac out.mp3 [kbps|vbr|V0..V9]  # output format from the extension
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
+./mp3_player --help                             # usage summary
 ```
 
 At run time the player needs:
@@ -90,6 +91,8 @@ The volume, modes, equalizer, last track and playlist are saved in
 | Left / Right | Seek 5 s back / forward |
 | P / N | Previous / next track (P first goes back to the start of the track) |
 | Up / Down, + / - | Volume |
+| V | Mute / unmute |
+| G | ReplayGain mode: off, track, album |
 | R / S | Repeat mode / shuffle |
 | Z | Sleep timer: 15, 30, 45, 60, 90 or 120 minutes, or the end of the track, then off |
 | B | A-B loop: mark A, then B (it loops between them), then off |
@@ -113,8 +116,7 @@ M3U8 file: the tracks in that file's folder are named from it, so the folder
 can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
 
-In the terminal view the keys are Space, O, A / D (seek), P / N, + / -, R, S, Z,
-B, [ / ], X and Q.
+In the terminal view the keys are Space, A / D or Left / Right (seek), P / N, + / - or Up / Down, V (mute), G (ReplayGain), R, S, Z, B, [ / ], X and Q.
 
 The sleep timer shows in the title bar with the minutes left. When it goes off the
 sound fades out over 8 seconds and pauses; set to the end of the track, it

@@ -46,6 +46,15 @@
 #include "writer.h"
 #include "x11.h"
 
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage:\n"
+            "  mp3_player [file|folder|playlist ...]\n"
+            "  mp3_player --convert <in> <out> [kbps|vbr|V0..V9]\n"
+            "  mp3_player --decode <in> <out.raw>\n"
+            "  mp3_player --help | --version\n");
+}
+
 /* Headless decode of any supported file to raw s16le PCM */
 static int decode_to_file(const char *in_path, const char *out_path) {
     Track trk;
@@ -54,26 +63,36 @@ static int decode_to_file(const char *in_path, const char *out_path) {
     FILE *out = fopen(out_path, "wb");
     if (!out) { fprintf(stderr, "cannot write %s\n", out_path); track_free(&trk); return 1; }
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
-    static int32_t blk[1152 * 2];
+    if (!dec) { fclose(out); track_free(&trk); return 1; }
+    int32_t blk[1152 * 2];
     int16_t pcm[1152 * 2];
-    for (int i = 0; i < trk.total_frames; i++) {
+    int ok = 1;
+    for (int i = 0; i < trk.total_frames && ok; i++) {
         int n = track_read_block(&trk, dec, i, blk);
+        if (n < 0) break;
         for (int k = 0; k < n * trk.channels; k++) pcm[k] = (int16_t)to16(blk[k]);
-        fwrite(pcm, sizeof(int16_t), (size_t)n * trk.channels, out);
+        if (n > 0 && fwrite(pcm, sizeof(int16_t), (size_t)n * (size_t)trk.channels, out) != (size_t)n * (size_t)trk.channels)
+            ok = 0;
     }
-    fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
-            trk.sample_rate, trk.channels);
-    fclose(out);
+    if (fclose(out) != 0) ok = 0;
+    if (ok)
+        fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
+                trk.sample_rate, trk.channels);
+    else
+        fprintf(stderr, "write failed: %s\n", out_path);
     free(dec);
     track_free(&trk);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 /* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
 static int parse_mp3_quality(const char *s) {
     if (!strcasecmp(s, "vbr")) return MP3_VBR(2);
     if ((s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' && !s[2]) return MP3_VBR(s[1] - '0');
-    return atoi(s);
+    char *endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (endp == s || *endp != '\0' || v <= 0 || v > 1000) return 0;
+    return (int)v;
 }
 
 /* Headless conversion: the output format follows the output file's extension */
@@ -116,6 +135,7 @@ static void on_tstp(int sig) {
 
 /* Find the lyrics for the track. The lock is let go while a .lrc file is read. */
 static void lyrics_track_changed(void) {
+    g_lyrics_scroll = 0;
     char path[1024];
     snprintf(path, sizeof(path), "%s", g_eng.trk.path);
     char *embedded = g_eng.trk.lyrics ? strdup(g_eng.trk.lyrics) : NULL;
@@ -208,8 +228,21 @@ int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
 
-    if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
-    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
+    if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) { print_usage(stdout); return 0; }
+    if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))) { printf("mp3_player 1.0\n"); return 0; }
+    if (argc >= 2 && !strcmp(argv[1], "--decode")) {
+        if (argc < 4) { print_usage(stderr); return 2; }
+        return decode_to_file(argv[2], argv[3]);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--convert")) {
+        if (argc < 4) { print_usage(stderr); return 2; }
+        return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
+    }
+    if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] != '\0') {
+        fprintf(stderr, "Unknown option '%s'\n", argv[1]);
+        print_usage(stderr);
+        return 2;
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -233,9 +266,18 @@ int main(int argc, char *argv[]) {
     int resumed = 0;
     struct stat arg_st;
     if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
-        /* One file: it, with its folder as the list */
+        /* One file: it, with its folder as the list (or, for a playlist file, its first playable entry) */
         pl_set_folder(argv[1]);
-        if (g_pl.cur < 0 || !pl_load(g_pl.cur, trk, NULL))
+        int loaded = 0;
+        if (g_pl.cur >= 0 && pl_load(g_pl.cur, trk, NULL)) {
+            loaded = 1;
+        } else if (pl_is_list(argv[1])) {
+            for (int i = 0; i < g_pl.n; i++) {
+                if (pl_load(i, trk, NULL)) { g_pl.cur = i; loaded = 1; break; }
+                g_pl.it[i].bad = 1;
+            }
+        }
+        if (!loaded)
             fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", argv[1]);
     } else if (argc >= 2) {
         /* Several, or a folder: a list of exactly these */
@@ -425,14 +467,16 @@ int main(int argc, char *argv[]) {
                     pl_select_current();
                     pl_show_current();
                 }
-            } else if (act == 51) {
+            } else if (act == ACT_PL_CLEAR) {
                 pl_clear();
                 pl_update_filter();
-            } else if (act == 52) {
-                picker_open(&picker, 1, PICK_ADD);
-            } else if (act == 53) {
+            } else if (act == ACT_BIG_COVER) {
                 g_albumart.show_big = !g_albumart.show_big;
-            } else if (act == 61 && trk->total_frames > 0) {
+            } else if (act == ACT_REPLAYGAIN) {
+                static const char *const RG_OSD[3] = { "REPLAYGAIN: OFF", "REPLAYGAIN: TRACK", "REPLAYGAIN: ALBUM" };
+                g_replay_gain = (g_replay_gain + 1) % 3;
+                osd_show(RG_OSD[g_replay_gain]);
+            } else if (act == ACT_AB_LOOP && trk->total_frames > 0) {
                 /* The A-B loop: a press marks A, the next B and loops, the next ends it */
                 char note[40], a[16], b[16];
                 int here = g_eng.cur_frame;

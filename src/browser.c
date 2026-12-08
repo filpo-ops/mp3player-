@@ -55,20 +55,23 @@ static int fb_entry_cmp(const void *a, const void *b) {
     return name_cmp(ea->name, eb->name);
 }
 
+static int g_fb_err;
+
 void fbrowse_scan(const char *dir) {
     fbrowse_free();
+    g_fb_err = 0;
     char resolved[1024];
     if (realpath(dir, resolved)) snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", resolved);
     else snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", dir);
-
-    DIR *d = opendir(g_fbrowse.dir);
-    if (!d) return;
 
     if (strcmp(g_fbrowse.dir, "/") != 0) {
         char parent[1024];
         fb_parent_of(g_fbrowse.dir, parent, sizeof(parent));
         fbrowse_add("..", parent, 1, 0, 0);
     }
+
+    DIR *d = opendir(g_fbrowse.dir);
+    if (!d) { g_fb_err = 1; return; }
 
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
@@ -124,6 +127,7 @@ void fbrowse_activate(int idx) {
             g_fbrowse.open = 0;
             pl_set_folder(chosen);
             if (g_pl.cur >= 0 && engine_jump(g_pl.cur, 0)) g_eng.paused = 0;
+            else osd_show("CANNOT READ THAT FILE");
         } else if (g_fbrowse.purpose == 1) {
             int added = pl_add_path(e->path, 1, 0, 0);
             pl_update_filter();
@@ -135,8 +139,12 @@ void fbrowse_activate(int idx) {
 }
 
 void fbrowse_all(void) {
-    int added = 0;
-    int first_added = -1;
+    int count = 0;
+    for (int i = 0; i < g_fbrowse.n; i++)
+        if (!g_fbrowse.entries[i].is_dir && g_fbrowse.entries[i].format != FB_LIST) count++;
+    if (count == 0) return;
+    if (g_fbrowse.purpose == 0) pl_clear();
+    int added = 0, first_added = -1;
     for (int i = 0; i < g_fbrowse.n; i++) {
         if (!g_fbrowse.entries[i].is_dir && g_fbrowse.entries[i].format != FB_LIST) {
             if (first_added < 0) first_added = g_pl.n;
@@ -146,7 +154,7 @@ void fbrowse_all(void) {
     pl_update_filter();
     if (added > 0) {
         char note[64];
-        snprintf(note, sizeof(note), "%d ADDED", added);
+        snprintf(note, sizeof(note), g_fbrowse.purpose == 0 ? "PLAYING %d TRACKS" : "%d ADDED", added);
         osd_show(note);
         if (g_fbrowse.purpose == 0 && first_added >= 0) {
             g_fbrowse.open = 0;
@@ -167,10 +175,11 @@ void gui_file_browser(void) {
     fb_clamp_scroll();
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
 
-    char heading[128];
-    size_t dlen = strlen(g_fbrowse.dir);
-    if (dlen > 42) snprintf(heading, sizeof(heading), "...%.39s", g_fbrowse.dir + dlen - 39);
-    else snprintf(heading, sizeof(heading), "%.42s", g_fbrowse.dir);
+    char dir_ascii[256], heading[128];
+    text_utf8((const uint8_t *)g_fbrowse.dir, strlen(g_fbrowse.dir), dir_ascii, sizeof(dir_ascii));
+    size_t dlen = strlen(dir_ascii);
+    if (dlen > 42) snprintf(heading, sizeof(heading), "...%.39s", dir_ascii + dlen - 39);
+    else snprintf(heading, sizeof(heading), "%.42s", dir_ascii);
     gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
 
     int push = gui_button(&R_FB_UP, &BTN_DARK);
@@ -188,10 +197,13 @@ void gui_file_browser(void) {
 
     gui_screen(ox + 22, oy + 156, 676, 148);
 
-    if (g_fbrowse.n == 0) {
-        const char *empty_msg = "NO AUDIO FILES FOUND IN THIS DIRECTORY";
-        gui_text(R_FB_LIST.x + (R_FB_LIST.w - TEXT_W(empty_msg, 1)) / 2, R_FB_LIST.y + 64, empty_msg, C_MUTED, 1);
-        return;
+    if (g_fbrowse.n == 0 || (g_fb_err && g_fbrowse.n <= 1)) {
+        const char *empty_msg = g_fb_err ? "CANNOT OPEN DIRECTORY (PERMISSION DENIED)" : "NO AUDIO FILES FOUND IN THIS DIRECTORY";
+        if (g_fbrowse.n == 0) {
+            gui_text(R_FB_LIST.x + (R_FB_LIST.w - TEXT_W(empty_msg, 1)) / 2, R_FB_LIST.y + 64, empty_msg, g_fb_err ? C_PINK : C_MUTED, 1);
+            return;
+        }
+        gui_text(R_FB_LIST.x + (R_FB_LIST.w - TEXT_W(empty_msg, 1)) / 2, R_FB_LIST.y + 64, empty_msg, C_PINK, 1);
     }
 
     for (int r = 0; r < PL_ROWS && g_fbrowse.scroll + r < g_fbrowse.n; r++) {
@@ -226,9 +238,11 @@ void gui_file_browser(void) {
         }
 
         int name_x = chip_x + 44;
+        char name_ascii[128];
+        text_utf8((const uint8_t *)e->name, strlen(e->name), name_ascii, sizeof(name_ascii));
         g_clip = (GuiRect){ name_x, y, right - name_x, PL_ROW_H };
         uint32_t name_col = e->is_dir ? (sel ? C_YELLOW : here ? C_WHITE : C_CYAN) : (sel ? C_YELLOW : here ? C_WHITE : C_ICE);
-        gui_text(name_x, y + 3, e->name, name_col, 1);
+        gui_text(name_x, y + 3, name_ascii, name_col, 1);
         g_clip = FULL_CLIP;
     }
 

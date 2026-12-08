@@ -3,6 +3,7 @@
 #define PANELS_H
 
 #include "common.h"
+#include "gui.h"
 #include "track.h"
 
 /* The equalizer panel is open; its selected band; the band being dragged (-1: none) */
@@ -21,6 +22,8 @@ void gui_help(void);
 
 /* The lyrics panel: synced lines are timed in sec from the start of the file,
  * plain text scrolls with progress through the track, 0 to 1 */
+extern int g_lyrics_scroll;
+extern const GuiRect R_LYRICS_PANEL, R_LYRICS_CLOSE;
 void gui_lyrics(double sec, double progress);
 
 #endif

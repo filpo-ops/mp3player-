@@ -192,6 +192,7 @@ void gui_converter(const Track *trk, unsigned tick) {
         int size_x = send - SMALL_W(size), nx = sx + TEXT_W(buf, 1) + 10;
         gui_small(size_x, oy + 164, size, C_DIM);
         char names[200];
+        names[0] = '\0';
         size_t n = 0;
         for (const char *p = cv->chosen; *p && n + 4 < sizeof(names); ) {
             size_t len = strcspn(p, "\n");
@@ -202,7 +203,8 @@ void gui_converter(const Track *trk, unsigned tick) {
             if (end - dot <= 5) end = dot; /* drop the extension */
             char name[80];
             text_utf8((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
-            n += (size_t)snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
+            int w = snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
+            if (w > 0) n += ((size_t)w < sizeof(names) - n) ? (size_t)w : (sizeof(names) - n - 1);
             p += len + (p[len] == '\n');
         }
         g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 14 };
@@ -334,6 +336,7 @@ void gui_help(void) {
           { "<- ->", "SEEK 5 S BACK / FORWARD" },
           { "P N", "PREVIOUS / NEXT TRACK" },
           { "+ -", "VOLUME, ALSO UP / DOWN" },
+          { "V G", "MUTE / REPLAYGAIN" },
           { "R", "REPEAT: OFF, ALL, ONE" },
           { "S", "SHUFFLE" },
           { "Z", "SLEEP TIMER" },
@@ -396,6 +399,10 @@ static void lyric_row(const char *utf8, int y, int big, uint32_t col) {
     }
 }
 
+int g_lyrics_scroll;
+const GuiRect R_LYRICS_PANEL = PANEL_RECT(12, 132, 696, 178);
+const GuiRect R_LYRICS_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
 /* The lyrics, over the visualizers. Synced ones scroll the line being sung to the
  * middle as its time comes; plain ones scroll through the song at an even pace. */
 void gui_lyrics(double sec, double progress) {
@@ -405,7 +412,9 @@ void gui_lyrics(double sec, double progress) {
     if (!g_lyrics.n) snprintf(sub, sizeof(sub), "NONE FOUND");
     else snprintf(sub, sizeof(sub), "%s, FROM %.40s", g_lyrics.synced ? "SYNCED" : "NOT SYNCED", g_lyrics.source);
     for (char *c = sub; *c; c++) if (*c >= 'a' && *c <= 'z') *c -= 32;
-    gui_heading(ox + 24, oy + 140, 672, "LYRICS", sub);
+    gui_heading(ox + 24, oy + 140, 640, "LYRICS", sub);
+    int push = gui_button(&R_LYRICS_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_LYRICS_CLOSE.x + 7 + push, R_LYRICS_CLOSE.y + 3 + push, C_ICE, 2);
     gui_screen(ox + 22, oy + 156, 676, 148);
     if (!g_lyrics.n) {
         lyric_row("NO LYRICS FOR THIS TRACK", oy + 214, 1, C_MUTED);   /* (g_lyrics.synced is 0) */
@@ -416,8 +425,11 @@ void gui_lyrics(double sec, double progress) {
     if (g_lyrics.synced) {
         /* where the list stands, in lines: the line being sung, sliding in over 0.2 s */
         int cur = lyrics_at(&g_lyrics, sec);
-        double at = cur;
-        if (cur >= 0 && sec - g_lyrics.line[cur].t < 0.2) at = cur - 1 + (sec - g_lyrics.line[cur].t) / 0.2;
+        double at = cur + g_lyrics_scroll;
+        if (cur >= 0 && g_lyrics_scroll == 0 && sec - g_lyrics.line[cur].t < 0.2)
+            at = cur - 1 + (sec - g_lyrics.line[cur].t) / 0.2;
+        if (at < 0.0) at = 0.0;
+        if (at > g_lyrics.n - 1) at = g_lyrics.n - 1;
         const int mid = oy + 226, step = 16;
         for (int i = (int)at - 6; i <= (int)at + 6; i++) {
             if (i < 0 || i >= g_lyrics.n) continue;
@@ -427,10 +439,13 @@ void gui_lyrics(double sec, double progress) {
             lyric_row(g_lyrics.line[i].text, y & ~1, i == cur, col);
         }
     } else {
-        /* the whole text passes once over the length of the song */
+        /* the whole text passes once over the length of the song, plus any manual wheel offset */
         const int rows = 12, step = 12;
         double frac = progress < 0 ? 0 : progress > 1 ? 1 : progress;
-        double top = (g_lyrics.n > rows) ? frac * (g_lyrics.n - rows) : 0.0;
+        double max_top = (g_lyrics.n > rows) ? (double)(g_lyrics.n - rows) : 0.0;
+        double top = frac * max_top + g_lyrics_scroll;
+        if (top < 0.0) top = 0.0;
+        if (top > max_top) top = max_top;
         for (int i = (int)top; i <= (int)top + rows && i < g_lyrics.n; i++) {
             int y = oy + 162 + (int)lround((i - top) * step);
             lyric_row(g_lyrics.line[i].text, y & ~1, 0, C_ICE);
