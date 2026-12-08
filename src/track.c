@@ -307,6 +307,44 @@ static int flac_subframe(FlacBits *b, int bps, int n, int32_t *out) {
     return 1;
 }
 
+/* Clamp a double sample to 24-bit signed PCM */
+static int32_t clamp24d(double v) {
+    if (!isfinite(v)) return 0;
+    if (v >= 8388607.0) return 8388607;
+    if (v <= -8388608.0) return -8388608;
+    return (int32_t)lrint(v);
+}
+
+/* ITU-R BS.775 stereo downmix for SMPTE channel order (FL, FR, FC, LFE, BL/SL, BR/SR, ...) */
+static void downmix_smpte(const int32_t *in, int nch, int32_t out[2]) {
+    double l = (double)in[0], r = (double)in[1], norm = 1.0;
+    if (nch >= 3) {
+        double c = (double)in[2] * 0.70710678;
+        l += c; r += c; norm += 0.70710678;
+    }
+    if (nch >= 6) {
+        l += (double)in[4] * 0.70710678;
+        r += (double)in[5] * 0.70710678;
+        norm += 0.70710678;
+        if (nch >= 8) {
+            l += (double)in[6] * 0.70710678;
+            r += (double)in[7] * 0.70710678;
+            norm += 0.70710678;
+        }
+    } else if (nch == 5) {
+        l += (double)in[3] * 0.70710678;
+        r += (double)in[4] * 0.70710678;
+        norm += 0.70710678;
+    }
+    out[0] = clamp24d(l / norm);
+    out[1] = clamp24d(r / norm);
+}
+
+/* Scale to 24 bits; a damaged frame can decode out of range, so clamp first */
+static int32_t flac_clamp_scale(int32_t v, int32_t hi, int32_t scale) {
+    return (v > hi ? hi : v < -hi - 1 ? -hi - 1 : v) * scale;
+}
+
 /* Decode index entry fi into t->cache */
 static int flac_decode(Track *t, int fi) {
     if (t->cached_frame == fi) return 1;
@@ -330,13 +368,19 @@ static int flac_decode(Track *t, int fi) {
             r[i] = wrap32((mid - side) >> 1);
         }
     }
-    /* Scale to 24 bits; a damaged frame can decode out of range, so clamp first */
     int32_t scale = 1 << (24 - f.bits), hi = (1 << (f.bits - 1)) - 1;
-    for (int i = 0; i < n; i++)
-        for (int c = 0; c < t->channels; c++) {
-            int32_t v = t->work[(size_t)c * n + i];
-            t->cache[i * t->channels + c] = (v > hi ? hi : v < -hi - 1 ? -hi - 1 : v) * scale;
+    if (t->file_channels <= 2) {
+        for (int i = 0; i < n; i++)
+            for (int c = 0; c < t->channels; c++)
+                t->cache[i * t->channels + c] = flac_clamp_scale(t->work[(size_t)c * n + i], hi, scale);
+    } else {
+        for (int i = 0; i < n; i++) {
+            int32_t tmp[8];
+            int mc = t->file_channels < 8 ? t->file_channels : 8;
+            for (int c = 0; c < mc; c++) tmp[c] = flac_clamp_scale(t->work[(size_t)c * n + i], hi, scale);
+            downmix_smpte(tmp, mc, &t->cache[i * 2]);
         }
+    }
     t->cached_frame = fi;
     t->cached_len = n;
     return 1;
@@ -560,8 +604,17 @@ static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     if (t->format == FMT_OGG) return vorbis_read(t->vorbis, first, n, out);
     size_t stride = (size_t)t->sample_bytes * t->file_channels;
     const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
-    for (int i = 0; i < n; i++, p += stride)
-        for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = pcm_fetch(t, p + (size_t)c * t->sample_bytes);
+    if (t->file_channels <= 2) {
+        for (int i = 0; i < n; i++, p += stride)
+            for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = pcm_fetch(t, p + (size_t)c * t->sample_bytes);
+    } else {
+        int mc = t->file_channels < 8 ? t->file_channels : 8;
+        for (int i = 0; i < n; i++, p += stride) {
+            int32_t tmp[8];
+            for (int c = 0; c < mc; c++) tmp[c] = pcm_fetch(t, p + (size_t)c * t->sample_bytes);
+            downmix_smpte(tmp, mc, &out[i * 2]);
+        }
+    }
     return n;
 }
 
@@ -936,7 +989,13 @@ int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, in
             dec->pcm24[i * ch + c] = raw;
             dec->pcm_out[i * ch + c] = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
         }
-        mono[i] = (i < n) ? (float)blk[i * ch] / 8388608.0f : 0.0f;
+        if (i < n) {
+            mono[i] = (ch == 2)
+                ? ((float)blk[i * 2] + (float)blk[i * 2 + 1]) * (0.5f / 8388608.0f)
+                : (float)blk[i * ch] / 8388608.0f;
+        } else {
+            mono[i] = 0.0f;
+        }
     }
     for (int gr = 0; gr < 2; gr++) {
         float xr[576];

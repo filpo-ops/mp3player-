@@ -887,6 +887,16 @@ static void decode_packet(VorbisDec *v) {
     const float *lslope = v->slope[ln == half ? big : 0], *rslope = v->slope[rn == half ? big : 0];
     int p = v->prev_n, d = 3 * p / 4 - n / 4, count = p ? p / 4 + n / 4 : 0;
     float *cur = v->block, outs[2][4096];
+    if (count > 0) {
+        int lim = count < 4096 ? count : 4096;
+        memset(outs[0], 0, sizeof(float) * (size_t)lim);
+        memset(outs[1], 0, sizeof(float) * (size_t)lim);
+    }
+    /* Vorbis channel layouts (3..8 ch) downmixed to stereo per ITU-R BS.775 */
+    float norm = 1.0f;
+    if (v->channels == 3 || v->channels == 5 || v->channels == 6) norm = 1.0f + 0.70710678f + (v->channels >= 5 ? 0.70710678f : 0.0f);
+    else if (v->channels == 4) norm = 1.0f + 0.70710678f;
+    else if (v->channels >= 7) norm = 1.0f + 3.0f * 0.70710678f;
     for (int c = 0; c < v->channels; c++) {
         if (!used[c]) memset(v->spec[c], 0, sizeof(float) * (size_t)half);
         else floor_apply(v, &v->floors[map->floor[map->mux[c]]], c, v->spec[c], half);
@@ -897,12 +907,33 @@ static void decode_packet(VorbisDec *v) {
             cur[i] *= w;
         }
         /* from the last block's centre to this one's: the two overlapped */
-        int k = (c == v->ch_left) ? 0 : (c == v->ch_right && v->out_ch == 2) ? 1 : -1;
-        if (k >= 0)
+        float gl = 0.0f, gr = 0.0f;
+        if (v->channels == 1) { gl = 1.0f; }
+        else if (v->channels == 2) { gl = (c == 0) ? 1.0f : 0.0f; gr = (c == 1) ? 1.0f : 0.0f; }
+        else if (v->channels == 3) { gl = (c == 0) ? 1.0f : (c == 1) ? 0.70710678f : 0.0f; gr = (c == 2) ? 1.0f : (c == 1) ? 0.70710678f : 0.0f; }
+        else if (v->channels == 4) { gl = (c == 0) ? 1.0f : (c == 2) ? 0.70710678f : 0.0f; gr = (c == 1) ? 1.0f : (c == 3) ? 0.70710678f : 0.0f; }
+        else if (v->channels == 5 || v->channels == 6) {
+            if (c == 0) gl = 1.0f;
+            else if (c == 1) gl = gr = 0.70710678f;
+            else if (c == 2) gr = 1.0f;
+            else if (c == 3) gl = 0.70710678f;
+            else if (c == 4) gr = 0.70710678f;
+        } else { /* 7 / 8 ch: L C R SL SR RL RR [LFE] */
+            if (c == 0) gl = 1.0f;
+            else if (c == 1) gl = gr = 0.70710678f;
+            else if (c == 2) gr = 1.0f;
+            else if (c == 3 || c == 5) gl = 0.70710678f;
+            else if (c == 4 || c == 6) gr = 0.70710678f;
+        }
+        gl /= norm; gr /= norm;
+        if (gl != 0.0f || gr != 0.0f) {
             for (int i = 0; i < count && i < 4096; i++) {
                 int x = p / 2 + i;
-                outs[k][i] = (x < p ? v->prev[c][x - p / 2] : 0.0f) + (x - d >= 0 && x - d < n ? cur[x - d] : 0.0f);
+                float s = (x < p ? v->prev[c][x - p / 2] : 0.0f) + (x - d >= 0 && x - d < n ? cur[x - d] : 0.0f);
+                if (gl != 0.0f) outs[0][i] += s * gl;
+                if (gr != 0.0f) outs[1][i] += s * gr;
             }
+        }
         memcpy(v->prev[c], cur + half, sizeof(float) * (size_t)half);
     }
     v->prev_n = n;

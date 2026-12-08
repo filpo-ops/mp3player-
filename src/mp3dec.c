@@ -1105,7 +1105,13 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
             reorder_short(&si.gr[gr][ch], sfb_s, xr[ch]);
             antialias(&si.gr[gr][ch], xr[ch]);
         }
-        subband_meter(dec, xr[0]);
+        if (hdr->channels == 2) {
+            float mix[576];
+            for (int i = 0; i < 576; i++) mix[i] = (fabsf(xr[0][i]) + fabsf(xr[1][i])) * 0.5f;
+            subband_meter(dec, mix);
+        } else {
+            subband_meter(dec, xr[0]);
+        }
         for (int ch = 0; ch < hdr->channels; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &si.gr[gr][ch], xr[ch], sb_samples);
