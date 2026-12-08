@@ -39,11 +39,12 @@ void pl_update_filter(void) {
         }
     }
     g_pl_matched_n = 0;
-    if (!g_pl_matches) return;
+    if (!g_pl_matches || g_pl_matches_cap <= 0) return;
+    int lim = g_pl.n < g_pl_matches_cap ? g_pl.n : g_pl_matches_cap;
     if (!g_pl_filter[0]) {
-        for (int i = 0; i < g_pl.n; i++) g_pl_matches[g_pl_matched_n++] = i;
+        for (int i = 0; i < lim; i++) g_pl_matches[g_pl_matched_n++] = i;
     } else {
-        for (int i = 0; i < g_pl.n; i++) {
+        for (int i = 0; i < lim; i++) {
             if (strcasestr(g_pl.it[i].label, g_pl_filter) || strcasestr(g_pl.it[i].path, g_pl_filter)) {
                 g_pl_matches[g_pl_matched_n++] = i;
             }
@@ -74,8 +75,12 @@ void gui_playlist(int cur_sec) {
         else unknown = 1;
     }
     fmt_time(len, sizeof(len), (int)total);
-    if (!g_pl_matches || g_pl.rev != g_pl_last_rev || strcmp(g_pl_filter, g_pl_last_filter) != 0)
-        pl_update_filter();
+    int filter_changed = strcmp(g_pl_filter, g_pl_last_filter) != 0;
+    int need_refilter = !g_pl_matches || filter_changed ||
+        (g_pl.rev != g_pl_last_rev && (g_pl_filter[0] || g_pl_matched_n != g_pl.n));
+    if (need_refilter) pl_update_filter();
+    else if (g_pl.rev != g_pl_last_rev) g_pl_last_rev = g_pl.rev;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
 
     if (g_pl_filtering || g_pl_filter[0]) {
         double now = now_seconds();

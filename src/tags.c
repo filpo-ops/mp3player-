@@ -31,14 +31,32 @@ static void ascii_end(char *out, size_t n) {
     out[n] = '\0';
 }
 
+void tags_free(ExtraTags *x) {
+    if (!x) return;
+    free(x->owned_art);
+    free(x->owned_uslt);
+    free(x->owned_sylt);
+    x->owned_art = x->owned_uslt = x->owned_sylt = NULL;
+    x->art = x->uslt = x->sylt = NULL;
+    x->art_len = x->uslt_len = x->sylt_len = 0;
+}
+
 /* UTF-8 text (tags, file names) to ASCII, stopping at a NUL */
 void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max) {
     size_t n = 0;
     for (size_t i = 0; i < len && p[i]; ) {
-        uint32_t cp = p[i++];
-        int extra = (cp >= 0xF0) ? 3 : (cp >= 0xE0) ? 2 : (cp >= 0xC0) ? 1 : 0;
-        if (extra) cp &= 0x3Fu >> extra;
-        while (extra-- > 0 && i < len) cp = (cp << 6) | (p[i++] & 0x3F);
+        uint8_t c = p[i];
+        int extra = (c < 0x80) ? 0 : (c >= 0xC2 && c < 0xE0) ? 1 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xF0 && c < 0xF5) ? 3 : -1;
+        int ok = extra >= 0 && i + (size_t)extra < len;
+        for (int k = 1; ok && k <= extra; k++) ok = (p[i + k] & 0xC0) == 0x80;
+        if (ok && extra >= 2) {
+            uint8_t d = p[i + 1];
+            ok = !((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90));
+        }
+        if (!ok) { ascii_put(out, &n, out_max, '?'); i++; continue; }
+        uint32_t cp = extra ? (uint32_t)(c & (0x3Fu >> extra)) : (uint32_t)c;
+        for (int k = 1; k <= extra; k++) cp = (cp << 6) | (p[i + k] & 0x3F);
+        i += (size_t)extra + 1;
         ascii_put(out, &n, out_max, cp);
     }
     ascii_end(out, n);
@@ -89,9 +107,16 @@ void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
 /* Whether the NUL-terminated text s is UTF-8 */
 int utf8_ok(const char *s) {
     for (const uint8_t *p = (const uint8_t *)s; *p; ) {
-        int extra = (*p < 0x80) ? 0 : (*p >= 0xC2 && *p < 0xE0) ? 1 : (*p >= 0xE0 && *p < 0xF0) ? 2 : (*p >= 0xF0 && *p < 0xF5) ? 3 : -1;
+        uint8_t c = *p;
+        int extra = (c < 0x80) ? 0 : (c >= 0xC2 && c < 0xE0) ? 1 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xF0 && c < 0xF5) ? 3 : -1;
         if (extra < 0) return 0;
-        for (p++; extra > 0; extra--, p++) if ((*p & 0xC0) != 0x80) return 0;
+        for (int k = 1; k <= extra; k++) if ((p[k] & 0xC0) != 0x80) return 0;
+        if (extra >= 2) {
+            uint8_t d = p[1];
+            if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90))
+                return 0;
+        }
+        p += extra + 1;
     }
     return 1;
 }
@@ -151,8 +176,9 @@ static void id3_text_utf8(const uint8_t *p, size_t len, char *out, size_t out_ma
     out[n] = '\0';
 }
 
-/* ID3 APIC ("PIC" in v2.2): keep the picture, a front cover over anything else */
-static void id3_picture(const uint8_t *p, size_t len, int v22, ExtraTags *x) {
+/* ID3 APIC ("PIC" in v2.2): keep the picture, a front cover over anything else.
+ * When !borrows, copies the picture bytes into x->owned_art. */
+static void id3_picture(const uint8_t *p, size_t len, int v22, int borrows, ExtraTags *x) {
     if (len < 6) return;
     size_t i = 1;
     int enc = p[0];
@@ -168,8 +194,20 @@ static void id3_picture(const uint8_t *p, size_t len, int v22, ExtraTags *x) {
         i++;
     }
     if (i >= len || (x->art && (x->art_front || type != 3))) return;
-    x->art = p + i;
-    x->art_len = len - i;
+    size_t plen = len - i;
+    if (borrows) {
+        free(x->owned_art);
+        x->owned_art = NULL;
+        x->art = p + i;
+    } else {
+        uint8_t *copy = (uint8_t *)malloc(plen);
+        if (!copy) return;
+        memcpy(copy, p + i, plen);
+        free(x->owned_art);
+        x->owned_art = copy;
+        x->art = copy;
+    }
+    x->art_len = plen;
     x->art_front = (type == 3);
 }
 
@@ -262,14 +300,17 @@ static char *id3_sylt(const uint8_t *p, size_t len, int sample_rate) {
         const char *s = tmp + at[k];
         int starts = (k == 0 || !breaks || *s == '\n' || *s == '\r');
         if (starts) {
-            if (k > 0) out[on++] = '\n';
-            long cs = (long)(ms[k] / 10.0 + 0.5);
-            on += (size_t)snprintf(out + on, omax - on, "[%02ld:%02ld.%02ld]", cs / 6000, cs / 100 % 60, cs % 100);
+            if (k > 0 && on + 1 < omax) out[on++] = '\n';
+            double dcs = ms[k] / 10.0 + 0.5;
+            long long cs = (dcs >= 0.0 && dcs < 3.6e11) ? (long long)dcs : 0;
+            int w = snprintf(out + on, omax - on, "[%02lld:%02lld.%02lld]", cs / 6000, cs / 100 % 60, cs % 100);
+            if (w > 0 && (size_t)w < omax - on) on += (size_t)w;
         }
-        for (; *s; s++) {
-            if ((*s == '\n' || *s == '\r') && starts && s == tmp + at[k]) continue;   /* the break that starts it */
+        if (starts) {
+            while (*s == '\r' || *s == '\n') s++;
+        }
+        for (; *s && on + 1 < omax; s++) {
             out[on++] = (*s == '\n' || *s == '\r') ? ' ' : *s;
-            starts = 0;
         }
     }
     out[on] = '\0';
@@ -306,12 +347,14 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
     if (size < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') return 0;
     int ver = data[3];
     int tag_unsync = (data[5] & 0x80) != 0;
-    size_t tag_end = 10 + id3_size(&data[6], 1) + ((data[5] & 0x10) ? 10 : 0);
+    size_t body_end = (size_t)10 + (size_t)id3_size(&data[6], 1);
+    size_t tag_end = body_end + ((data[5] & 0x10) ? 10 : 0);
+    if (body_end > size) body_end = size;
     if (tag_end > size) tag_end = size;
 
     /* In v2.2 / v2.3 the unsynchronisation flag applies to the whole tag body */
     const uint8_t *src = data + 10;
-    size_t src_len = tag_end - 10;
+    size_t src_len = body_end - 10;
     uint8_t *whole_dec = NULL;
     int borrows_ok = 1;
     if (tag_unsync && ver <= 3 && id3_has_unsync(src, src_len)) {
@@ -325,14 +368,14 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
 
     size_t pos = 0;
     if ((data[5] & 0x40) && ver >= 3 && pos + 4 <= src_len)
-        pos += (ver == 4) ? id3_size(&src[pos], 1) : 4 + id3_size(&src[pos], 0);
+        pos += (ver == 4) ? (size_t)id3_size(&src[pos], 1) : (size_t)4 + (size_t)id3_size(&src[pos], 0);
 
     int id_len = (ver == 2) ? 3 : 4, hdr_len = (ver == 2) ? 6 : 10;
-    while (pos + hdr_len <= src_len && src[pos] != 0) {
+    while (pos + (size_t)hdr_len <= src_len && src[pos] != 0) {
         size_t fsize;
         if (ver == 2) fsize = ((size_t)src[pos + 3] << 16) | ((size_t)src[pos + 4] << 8) | src[pos + 5];
         else          fsize = id3_size(&src[pos + 4], ver == 4);
-        if (fsize == 0 || pos + hdr_len + fsize > src_len) break;
+        if (fsize == 0 || fsize > src_len - pos - (size_t)hdr_len) break;
         const uint8_t *fid = &src[pos];
         const uint8_t *body = &src[pos + hdr_len];
         size_t blen = fsize;
@@ -393,7 +436,7 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                     }
                 }
             }
-            if (!memcmp(fid, "RVA2", id_len) && blen >= 5) {
+            if (ver >= 3 && !memcmp(fid, "RVA2", 4) && blen >= 5) {
                 const uint8_t *p = body;
                 size_t rem = blen;
                 while (rem > 0 && *p != 0) { p++; rem--; }
@@ -419,10 +462,25 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                     }
                 }
             }
-            if (frame_borrows) {
-                if (!memcmp(fid, ver == 2 ? "PIC" : "APIC", id_len)) id3_picture(body, blen, ver == 2, x);
-                if (!memcmp(fid, ver == 2 ? "ULT" : "USLT", id_len) && !x->uslt) { x->uslt = body; x->uslt_len = blen; }
-                if (!memcmp(fid, ver == 2 ? "SLT" : "SYLT", id_len) && !x->sylt) { x->sylt = body; x->sylt_len = blen; }
+            if (!memcmp(fid, ver == 2 ? "PIC" : "APIC", id_len))
+                id3_picture(body, blen, ver == 2, frame_borrows, x);
+            if (!memcmp(fid, ver == 2 ? "ULT" : "USLT", id_len) && !x->uslt) {
+                if (frame_borrows) {
+                    x->uslt = body;
+                    x->uslt_len = blen;
+                } else {
+                    uint8_t *copy = (uint8_t *)malloc(blen);
+                    if (copy) { memcpy(copy, body, blen); x->owned_uslt = copy; x->uslt = copy; x->uslt_len = blen; }
+                }
+            }
+            if (!memcmp(fid, ver == 2 ? "SLT" : "SYLT", id_len) && !x->sylt) {
+                if (frame_borrows) {
+                    x->sylt = body;
+                    x->sylt_len = blen;
+                } else {
+                    uint8_t *copy = (uint8_t *)malloc(blen);
+                    if (copy) { memcpy(copy, body, blen); x->owned_sylt = copy; x->sylt = copy; x->sylt_len = blen; }
+                }
             }
         }
         free(frame_dec);

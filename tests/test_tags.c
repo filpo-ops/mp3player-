@@ -42,6 +42,7 @@ static void finish(Buf *out, int ver, int flags, const Buf *f) {
 }
 
 static void parse(const Buf *t, char *artist, char *title, ExtraTags *x, size_t *end) {
+    tags_free(x);
     memset(x, 0, sizeof(*x));
     artist[0] = title[0] = '\0';
     *end = parse_id3v2(t->b, t->n, artist, 64, title, 64, x);
@@ -50,7 +51,7 @@ static void parse(const Buf *t, char *artist, char *title, ExtraTags *x, size_t 
 int main(void) {
     Buf f, t;
     char artist[64], title[64];
-    ExtraTags x;
+    ExtraTags x = { 0 };
     size_t end;
 
     /* v2.3: UTF-16 with a byte order mark, Latin-1, a track number, ReplayGain and a picture */
@@ -91,6 +92,7 @@ int main(void) {
     finish(&t, 3, 0, &f);
     uint8_t *exact_buf = (uint8_t *)malloc(t.n);
     memcpy(exact_buf, t.b, t.n);
+    tags_free(&x);
     memset(&x, 0, sizeof(x));
     parse_id3v2(exact_buf, t.n, artist, 64, title, 64, &x);
     free(exact_buf);
@@ -299,5 +301,6 @@ int main(void) {
     CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
     utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
     CHECK(!strcmp(out, "\xE2\x99\xAA\xE2\x99\xAA"), "utf8_copy does not split a character: %zu bytes", strlen(out));
+    tags_free(&x);
     return test_done("tags");
 }

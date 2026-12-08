@@ -56,6 +56,7 @@ typedef struct {
     char *lyrics;
     float replay_gain;
     int has_replay_gain;
+    int probe_only;
     ExtraTags tags;
 } Track;
 

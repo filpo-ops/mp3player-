@@ -399,7 +399,7 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         }
         /* Lyrics, synced (LRC) or not; synced ones win */
         size_t key = (cl > 7 && !strncasecmp(c, "LYRICS=", 7)) ? 7 : (cl > 15 && !strncasecmp(c, "UNSYNCEDLYRICS=", 15)) ? 15 : 0;
-        if (key && (!t->lyrics || (!lyrics_looks_synced(t->lyrics, strlen(t->lyrics)) && lyrics_looks_synced(c + key, cl - key)))) {
+        if (!t->probe_only && key && (!t->lyrics || (!lyrics_looks_synced(t->lyrics, strlen(t->lyrics)) && lyrics_looks_synced(c + key, cl - key)))) {
             char *text = (char *)malloc(cl - key + 1);
             if (text) {
                 utf8_copy(d + p + key, cl - key, text, cl - key + 1);
@@ -409,7 +409,7 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         }
         /* Ogg keeps its cover here: a FLAC picture block in base64.
          * Keep decoding until a front cover is found, replacing any earlier non-front picture. */
-        if (cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->tags.art_front) {
+        if (!t->probe_only && cl > 23 && !strncasecmp(c, "METADATA_BLOCK_PICTURE=", 23) && !t->tags.art_front) {
             uint8_t *pic = (uint8_t *)malloc((cl - 23) * 3 / 4 + 16);
             if (pic) {
                 const uint8_t *prev = t->tags.art;
@@ -672,6 +672,7 @@ void track_free(Track *t) {
     free(t->work);
     free(t->cache);
     if (!t->shares || --*t->shares == 0) {
+        tags_free(&t->tags);
         free(t->art_buf);
         free(t->lyrics);
         if (t->mapped) { if (t->buf) munmap(t->buf, t->size); }

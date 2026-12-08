@@ -20,49 +20,70 @@ static int state_file(char *out, size_t out_max, int create) {
     return 1;
 }
 
+static FILE *atomic_open(const char *path, char *tmp, size_t tmp_max) {
+    int n = snprintf(tmp, tmp_max, "%s.tmp.%ld", path, (long)getpid());
+    if (n < 0 || (size_t)n >= tmp_max) return NULL;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return NULL; }
+    return f;
+}
+
+static void atomic_finish(FILE *f, const char *tmp, const char *path) {
+    int bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
+    if (fclose(f) != 0 || bad || rename(tmp, path) != 0) unlink(tmp);
+}
+
+static uint64_t g_saved_pl_rev = UINT64_MAX;
+static char g_saved_pl_path[1100] = "";
+
 /* Remember the track, where it was, the volume and the modes. Written to a
  * temporary file and renamed over the old one, so it is never half written. */
 void state_save(const Track *trk, double position) {
-    char path[1100], tmp[1110], abs_path[PATH_MAX];
+    char path[1100], tmp[1132], abs_path[PATH_MAX];
     if (!state_file(path, sizeof(path), 1)) return;
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = atomic_open(path, tmp, sizeof(tmp));
     if (!f) return;
     fprintf(f, "# MP3 player state, rewritten on every new track and when the player quits\n");
     pl_absolute(trk->path, abs_path, sizeof(abs_path));
-    if (trk->path[0] && !strchr(abs_path, '\n'))
-        fprintf(f, "file=%s\nposition=%.2f\n", abs_path, position);
+    if (trk->path[0] && abs_path[0] && !strpbrk(abs_path, "\r\n")) {
+        double pos = (isfinite(position) && position >= 0.0 && position < 1e9) ? position : 0.0;
+        fprintf(f, "file=%s\nposition=%.2f\n", abs_path, pos);
+    }
     if (trk->path[0] && pl_item_is(g_pl.cur, trk)) fprintf(f, "item=%d\n", g_pl.cur);   /* which, of a CUE sheet's tracks */
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
     fprintf(f, "crossfade=%d\n", g_eng.xfade);
     fprintf(f, "eq_on=%d\neq_bands=%d,%d,%d,%d,%d\nreplaygain=%d\n",
             g_eq.enabled, g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2], g_eq.gain_db[3], g_eq.gain_db[4], g_replay_gain);
-    if (fclose(f) == 0) rename(tmp, path);
-    else                unlink(tmp);
+    atomic_finish(f, tmp, path);
 
-    /* The list beside it, one path per line */
+    /* The list beside it, one path per line (skip rewriting if unchanged for the same config path) */
     char *slash = strrchr(path, '/');
     if (!slash) return;
     snprintf(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "playlist");
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    f = fopen(tmp, "w");
+    if (g_saved_pl_rev == g_pl.rev && !strcmp(g_saved_pl_path, path)) return;
+    f = atomic_open(path, tmp, sizeof(tmp));
     if (!f) return;
     for (int i = 0; i < g_pl.n; i++) {
         const PlItem *it = &g_pl.it[i];
-        if (strchr(it->path, '\n')) continue;
+        if (strpbrk(it->path, "\r\n")) continue;
         /* A CUE sheet's track: a line before it with the stretch and the names */
-        if (it->cue && !strpbrk(it->cue->sheet, "\t\n"))
+        if (it->cue) {
+            if (strpbrk(it->cue->sheet, "\t\r\n")) continue;
             fprintf(f, "#cue\t%d\t%d\t%d\t%s\t%s\t%s\t%s\n", it->cue->start, it->cue->end, it->cue->number,
                     it->cue->sheet, it->cue->album, it->cue->performer, it->cue->title);
+        }
         fprintf(f, "%s\n", it->path);
     }
-    if (fclose(f) == 0) rename(tmp, path);
-    else                unlink(tmp);
+    atomic_finish(f, tmp, path);
+    g_saved_pl_rev = g_pl.rev;
+    snprintf(g_saved_pl_path, sizeof(g_saved_pl_path), "%s", path);
 }
 
 /* The saved list, as it stood when the player last ran */
 void pl_load_saved(void) {
-    char path[1100], line[1600], sheet[1100];
+    char path[1100], line[PATH_MAX + 512], sheet[PATH_MAX];
     if (!state_file(path, sizeof(path), 0)) return;
     char *slash = strrchr(path, '/');
     if (!slash) return;
@@ -89,7 +110,7 @@ void pl_load_saved(void) {
                 cue.start = atoi(field[0]);
                 cue.end = atoi(field[1]);
                 cue.number = atoi(field[2]);
-                cue.sheet = field[3];
+                if (cue.start < 0 || (cue.end >= 0 && cue.end <= cue.start)) { cued = 0; continue; }
                 snprintf(cue.album, sizeof(cue.album), "%.*s", (int)sizeof(cue.album) - 1, field[4]);
                 snprintf(cue.performer, sizeof(cue.performer), "%.*s", (int)sizeof(cue.performer) - 1, field[5]);
                 snprintf(cue.title, sizeof(cue.title), "%.*s", (int)sizeof(cue.title) - 1, field[6]);
@@ -109,7 +130,7 @@ void pl_load_saved(void) {
 
 /* Restore the volume and modes, and hand back the track and position to resume */
 void state_load(char *file, size_t file_max, double *position, int *item) {
-    char path[1100], line[1200];
+    char path[1100], line[PATH_MAX + 512];
     file[0] = '\0';
     *position = 0.0;
     *item = -1;
@@ -122,7 +143,11 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
         if (line[0] == '#' || !val) continue;
         *val++ = '\0';
         if (!strcmp(line, "file"))          snprintf(file, file_max, "%s", val);
-        else if (!strcmp(line, "position")) *position = atof(val);
+        else if (!strcmp(line, "position")) {
+            char *endp = NULL;
+            double v = strtod(val, &endp);
+            *position = (endp != val && isfinite(v) && v >= 0.0 && v < 1e9) ? v : 0.0;
+        }
         else if (!strcmp(line, "item"))     *item = atoi(val);
         else if (!strcmp(line, "volume"))   g_volume = (atoi(val) < 0) ? 0 : (atoi(val) > 100) ? 100 : atoi(val);
         else if (!strcmp(line, "muted"))    g_muted = atoi(val) != 0;

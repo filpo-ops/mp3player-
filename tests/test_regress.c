@@ -36,6 +36,7 @@ int main(void) {
         memset(&x, 0, sizeof(x));
         memset(buf + n, 0, 16);
         parse_id3v2(buf, n, artist, sizeof(artist), title, sizeof(title), &x);
+        tags_free(&x);
 
         Track t;
         memset(&t, 0, sizeof(t));
