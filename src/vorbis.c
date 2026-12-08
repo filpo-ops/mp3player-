@@ -599,15 +599,17 @@ static void imdct(VorbisDec *v, int k, const float *x, float *out) {
  * FLOORS
  * ============================================================================ */
 
+static float g_floor1_db[256];
+static pthread_once_t g_floor1_once = PTHREAD_ONCE_INIT;
+
+static void floor1_db_init(void) {
+    /* 256 steps from 1.0649863e-07 to 1, evenly in dB, as the specification's table */
+    for (int i = 0; i < 256; i++) g_floor1_db[i] = (float)(1.0649863e-07 * exp(i * (log(1.0 / 1.0649863e-07) / 255.0)));
+}
+
 static const float *floor1_db(void) {
-    static float table[256];
-    static int ready;
-    if (!ready) {
-        /* 256 steps from 1.0649863e-07 to 1, evenly in dB, as the specification's table */
-        for (int i = 0; i < 256; i++) table[i] = (float)(1.0649863e-07 * exp(i * (log(1.0 / 1.0649863e-07) / 255.0)));
-        ready = 1;
-    }
-    return table;
+    pthread_once(&g_floor1_once, floor1_db_init);
+    return g_floor1_db;
 }
 
 /* Read channel ch's floor; 0 when it is unused (the channel is silent) */

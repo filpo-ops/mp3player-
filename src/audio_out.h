@@ -6,7 +6,8 @@
 
 typedef struct {
     int oss_fd;
-    FILE *pipe_fp;
+    int pipe_fd;
+    pid_t pid;
     int sample_rate;
     int channels;
     int bits;      /* what the sink takes: 32 (24-bit samples in the top bits), or 16 */

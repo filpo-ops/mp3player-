@@ -1,20 +1,22 @@
-/* The format converter: one file to another in-process, and the converter panel's batch job, run in a forked child */
+/* The format converter: one file to another in-process, and the converter panel's batch job on a worker thread */
 #ifndef CONVERT_H
 #define CONVERT_H
 
 #include "common.h"
 #include "track.h"
 
-/* The GUI converts in a child process, one file after another, and follows it over
- * a pipe: "F <i> <out path>" starts file i, "P <per mille>" is progress within it,
- * "O <bytes>" or "X <message>" ends it, and "D" ends the batch */
+/* The GUI converts on a background thread, one file after another, and follows it
+ * over a pipe: "F <i> <out path>" starts file i, "P <per mille>" is progress within
+ * it, "O <bytes>" or "X <message>" ends it, and "D" ends the batch */
 enum { CONV_IDLE, CONV_RUNNING, CONV_DONE, CONV_FAILED };
 
 typedef struct {
     int open, format, kbps_i, state, progress, fd, line_len;
     int use_files, picking;      /* source: the playing track, or files chosen in a dialog */
     int n_chosen, n_files, cur, n_ok, n_failed;
-    pid_t pid;
+    int running;
+    pthread_t worker;
+    volatile sig_atomic_t cancel;
     char *chosen;                /* the chosen files, one path per line */
     long chosen_bytes;
     char line[1100];
