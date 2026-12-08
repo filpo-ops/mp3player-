@@ -25,6 +25,7 @@ typedef struct {
     uint8_t inbuf[4096];
     int inlen;
     struct termios orig_term;
+    int have_term;
     int orig_stdin_flags;
     int stdin_eof;
     uint32_t res_base;
@@ -36,12 +37,15 @@ typedef struct {
     double shm_sent;
     /* The keyboard's layout: keysyms per keycode */
     int min_keycode, max_keycode, syms_per_key;
+    int keymap_dirty;
     uint32_t *keymap;
     /* Drag and drop (XDND) */
     uint32_t xdnd_enter, xdnd_position, xdnd_status, xdnd_leave, xdnd_drop, xdnd_finished;
     uint32_t xdnd_selection, xdnd_copy, xdnd_uri_list, xdnd_prop;
     uint32_t atom_active;
     uint32_t dnd_source;
+    uint32_t dnd_wid;
+    double dnd_seen;
     int dnd_fetch;      /* the dropped data has arrived and waits to be read */
 } GuiWindow;
 
@@ -50,11 +54,14 @@ extern int g_input_seen;
 
 void x11_send_wm_message(GuiWindow *win, uint32_t type, const uint32_t data[5]);
 void gui_init(GuiWindow *win);
+void gui_sync(GuiWindow *win);
 char *x11_dnd_fetch(GuiWindow *win);
 void gui_set_bar(GuiWindow *win, int on);
 void gui_present(GuiWindow *win);
 int gui_fd(const GuiWindow *win);
 void gui_poll(GuiWindow *win);
+void gui_tui_suspend(GuiWindow *win);
+void gui_tui_resume(GuiWindow *win);
 void gui_close(GuiWindow *win);
 
 #endif
