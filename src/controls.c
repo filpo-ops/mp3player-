@@ -46,11 +46,12 @@ void gui_seekbar(const GuiRect *sk, float progress, int tot_sec, float a, float 
         int mx = g_mouse_x & ~1, hs = (int)((long)tot_sec * (g_mouse_x - sk->x) / sk->w);
         char tip[16];
         fmt_time(tip, sizeof(tip), hs);
-        int tip_w = SMALL_W(tip) + 8, tip_x = mx + 6, tip_y = (sk->h >= 20) ? sk->y + 5 : sk->y - 18;
+        int tip_w = SMALL_W(tip) + 8, tip_x = mx + 6;
+        int tip_y = (sk->h >= 20) ? sk->y + 5 : sk->y - 1;
         if (tip_x + tip_w > sk->x + sk->w - 4) tip_x = mx - 4 - tip_w;
         gui_rect(mx, sk->y + 2, 2, sk->h - 4, C_DIM);
-        gui_rect(tip_x, tip_y, tip_w, 16, C_OUTLINE);
-        gui_small(tip_x + 4, tip_y + 4, tip, C_WHITE);
+        gui_rect(tip_x, tip_y, tip_w, (sk->h >= 20) ? 16 : 14, C_OUTLINE);
+        gui_small(tip_x + 4, tip_y + ((sk->h >= 20) ? 4 : 3), tip, C_WHITE);
     }
     float at[2] = { a, b };
     for (int i = 0; i < 2 && at[i] >= 0.0f; i++) {

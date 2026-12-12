@@ -120,28 +120,47 @@ int main(void) {
     CHECK(worst <= 1.5 && fabs(mean) < 0.05, "dither: off by up to %.2f, %.3f on average", worst, mean);
     CHECK(w16[0] == 32767 && w16[1] == -32768, "full scale stays full scale: %d %d", w16[0], w16[1]);
 
+    /* Unified DSP pipeline: +12 dB EQ boost with -12 dB ReplayGain must not hard-clip */
+    for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
+    g_eq.gain_db[2] = 12;
+    g_eq.dirty = 1;
+    g_eq.enabled = 1;
+    eq_reset();
+    g_volume = 100;
+    g_muted = 0;
+    sine(ref, RATE, 1000, 0.8);
+    memcpy(pcm, ref, sizeof(int32_t) * RATE);
+    dsp_process_block(pcm, RATE, 1, RATE, 0.25f, NULL); /* -12 dB RG cancels +12 dB EQ */
+    int clipped = 0;
+    for (int i = RATE / 2; i < RATE; i++) if (abs(pcm[i]) >= 8388600) clipped++;
+    double unity_db = 20 * log10(rms(pcm, RATE / 2, RATE) / rms(ref, RATE / 2, RATE));
+    CHECK(clipped == 0 && fabs(unity_db) < 0.5,
+          "unified DSP +12 dB EQ with -12 dB RG does not clip (clipped=%d, %.2f dB)", clipped, unity_db);
+    g_eq.gain_db[2] = 0;
+    g_eq.dirty = 1;
+
     /* Speed: a 440 Hz tone, fed in blocks as the engine does, comes out as long as
      * the speed makes it, at the same pitch and a steady level */
     static const double speeds[3] = { 0.75, 1.5, 2.0 };
     for (int k = 0; k < 3; k++) {
         static int32_t tone[RATE * 2 * 2], stretched[RATE * 6];
-        int n = RATE * 2;
-        for (int i = 0; i < n; i++) tone[i * 2] = tone[i * 2 + 1] = (int32_t)lrint(0.4 * 8388607.0 * sin(2 * M_PI * 440 * i / RATE));
+        int tn = RATE * 2;
+        for (int i = 0; i < tn; i++) tone[i * 2] = tone[i * 2 + 1] = (int32_t)lrint(0.4 * 8388607.0 * sin(2 * M_PI * 440 * i / RATE));
         Tempo *t = tempo_new();
-        long got = 0;
-        for (int i = 0; i < n; i += 1152)
-            got += tempo_process(t, tone + i * 2, n - i < 1152 ? n - i : 1152, 2, RATE, speeds[k], stretched + got * 2, 4096);
+        long tgot = 0;
+        for (int i = 0; i < tn; i += 1152)
+            tgot += tempo_process(t, tone + i * 2, tn - i < 1152 ? tn - i : 1152, 2, RATE, speeds[k], stretched + tgot * 2, 4096);
         tempo_free(t);
-        double want = n / speeds[k];
-        CHECK(got <= want && got > want - RATE * 0.05, "speed %.2f: %ld samples out of %d, wanted %.0f", speeds[k], got, n, want);
+        double want = tn / speeds[k];
+        CHECK(tgot <= want && tgot > want - RATE * 0.05, "speed %.2f: %ld samples out of %d, wanted %.0f", speeds[k], tgot, tn, want);
         long first = -1, last = -1;
         int crossings = 0;
-        for (long i = got / 4; i < got * 3 / 4; i++)
+        for (long i = tgot / 4; i < tgot * 3 / 4; i++)
             if (stretched[(i - 1) * 2] < 0 && stretched[i * 2] >= 0) { if (first < 0) first = i; last = i; crossings++; }
         double freq = (crossings - 1) * (double)RATE / (double)(last - first);
         CHECK(fabs(freq - 440.0) < 1.0, "speed %.2f: the tone is at %.1f Hz", speeds[k], freq);
         double lo = 1e9, hi = -1e9;
-        for (long s = got / 4; s + RATE / 100 < got * 3 / 4; s += RATE / 100) {
+        for (long s = tgot / 4; s + RATE / 100 < tgot * 3 / 4; s += RATE / 100) {
             double e = 0;
             for (int i = 0; i < RATE / 100; i++) e += (double)stretched[(s + i) * 2] * stretched[(s + i) * 2];
             e = 20 * log10(sqrt(e / (RATE / 100)) / (0.4 * 8388607.0 / sqrt(2.0)));
@@ -150,5 +169,18 @@ int main(void) {
         }
         CHECK(lo > -0.5 && hi < 0.5, "speed %.2f: the level goes from %+.2f to %+.2f dB", speeds[k], lo, hi);
     }
+
+    /* High sample rate (>273 kHz, e.g. 384 kHz DXD) must not stall or OOM in tempo_process */
+    {
+        Tempo *hi_t = tempo_new();
+        static int32_t hi_in[1152 * 2], hi_out[4096 * 2];
+        memset(hi_in, 0, sizeof(hi_in));
+        long produced = 0;
+        for (int b = 0; b < 12; b++)
+            produced += tempo_process(hi_t, hi_in, 1152, 2, 384000, 1.25, hi_out, 4096);
+        tempo_free(hi_t);
+        CHECK(produced > 0, "tempo_process handles 384 kHz without stalling (%ld samples)", produced);
+    }
+
     return test_done("sound");
 }

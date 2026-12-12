@@ -6,7 +6,7 @@ int g_volume = 100;
 int g_muted;
 int g_replay_gain = 1;
 
-static const float EQ_FREQS[EQ_BANDS] = { 60.0f, 250.0f, 1000.0f, 4000.0f, 12000.0f };
+static const double EQ_FREQS[EQ_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
 const char *const EQ_LABELS[EQ_BANDS] = { "60 HZ", "250 HZ", "1 KHZ", "4 KHZ", "12 KHZ" };
 
 EqState g_eq = {
@@ -18,8 +18,8 @@ EqState g_eq = {
 
 void eq_reset(void) {
     for (int b = 0; b < EQ_BANDS; b++) {
-        g_eq.filters[b].d1[0] = g_eq.filters[b].d1[1] = 0.0f;
-        g_eq.filters[b].d2[0] = g_eq.filters[b].d2[1] = 0.0f;
+        g_eq.filters[b].d1[0] = g_eq.filters[b].d1[1] = 0.0;
+        g_eq.filters[b].d2[0] = g_eq.filters[b].d2[1] = 0.0;
     }
 }
 
@@ -32,25 +32,27 @@ static void eq_update_coeffs(int sample_rate) {
         EqBiquad *eq = &g_eq.filters[b];
         int gain = g_eq.gain_db[b];
         if (gain == 0) {
-            eq->b0 = 1.0f; eq->b1 = 0.0f; eq->b2 = 0.0f;
-            eq->a1 = 0.0f; eq->a2 = 0.0f;
+            eq->b0 = 1.0; eq->b1 = 0.0; eq->b2 = 0.0;
+            eq->a1 = 0.0; eq->a2 = 0.0;
+            eq->d1[0] = eq->d1[1] = 0.0;
+            eq->d2[0] = eq->d2[1] = 0.0;
             continue;
         }
-        float f0 = EQ_FREQS[b];
-        if (f0 >= (float)sample_rate * 0.48f) f0 = (float)sample_rate * 0.48f;
-        float w0 = 2.0f * (float)M_PI * f0 / (float)sample_rate;
-        float cos_w = cosf(w0);
-        float sin_w = sinf(w0);
-        float A = powf(10.0f, (float)gain / 40.0f);
-        float Q = 1.2f;
-        float alpha = sin_w / (2.0f * Q);
+        double f0 = EQ_FREQS[b];
+        if (f0 >= (double)sample_rate * 0.48) f0 = (double)sample_rate * 0.48;
+        double w0 = 2.0 * M_PI * f0 / (double)sample_rate;
+        double cos_w = cos(w0);
+        double sin_w = sin(w0);
+        double A = pow(10.0, (double)gain / 40.0);
+        double Q = 1.2;
+        double alpha = sin_w / (2.0 * Q);
 
-        float b0 = 1.0f + alpha * A;
-        float b1 = -2.0f * cos_w;
-        float b2 = 1.0f - alpha * A;
-        float a0 = 1.0f + alpha / A;
-        float a1 = -2.0f * cos_w;
-        float a2 = 1.0f - alpha / A;
+        double b0 = 1.0 + alpha * A;
+        double b1 = -2.0 * cos_w;
+        double b2 = 1.0 - alpha * A;
+        double a0 = 1.0 + alpha / A;
+        double a1 = -2.0 * cos_w;
+        double a2 = 1.0 - alpha / A;
 
         eq->b0 = b0 / a0;
         eq->b1 = b1 / a0;
@@ -60,24 +62,45 @@ static void eq_update_coeffs(int sample_rate) {
     }
 }
 
+static int eq_is_active(void) {
+    if (!g_eq.enabled) { eq_reset(); return 0; }
+    for (int b = 0; b < EQ_BANDS; b++) if (g_eq.gain_db[b] != 0) return 1;
+    eq_reset();
+    return 0;
+}
+
+static double eq_sample(double x, int c) {
+    for (int b = 0; b < EQ_BANDS; b++) {
+        if (g_eq.gain_db[b] == 0) continue;
+        EqBiquad *eq = &g_eq.filters[b];
+        double y = eq->b0 * x + eq->d1[c];
+        eq->d1[c] = eq->b1 * x - eq->a1 * y + eq->d2[c];
+        eq->d2[c] = eq->b2 * x - eq->a2 * y;
+        x = y;
+    }
+    return x;
+}
+
+/* Smooth soft-knee limiter above 96% full scale so EQ boosts / inter-sample peaks
+ * roll off cleanly instead of hard-clipping */
+static int32_t soft_limit_24(double x) {
+    if (!isfinite(x)) return 0;
+    const double knee = 8388607.0 * 0.96;
+    const double head = 8388607.0 - knee;
+    if (x > knee) x = knee + head * tanh((x - knee) / head);
+    else if (x < -knee) x = -knee - head * tanh((-x - knee) / head);
+    if (x >= 8388607.0) return 8388607;
+    if (x <= -8388608.0) return -8388608;
+    return (int32_t)lrint(x);
+}
+
 void eq_process(int32_t *pcm, int samples, int channels, int sample_rate) {
-    if (!g_eq.enabled) return;
-    int active = 0;
-    for (int b = 0; b < EQ_BANDS; b++) if (g_eq.gain_db[b] != 0) { active = 1; break; }
-    if (!active) return;
+    if (!eq_is_active()) return;
     eq_update_coeffs(sample_rate);
     for (int i = 0; i < samples; i++) {
         for (int c = 0; c < channels; c++) {
-            float x = (float)pcm[i * channels + c];
-            for (int b = 0; b < EQ_BANDS; b++) {
-                if (g_eq.gain_db[b] == 0) continue;
-                EqBiquad *eq = &g_eq.filters[b];
-                float y = eq->b0 * x + eq->d1[c];
-                eq->d1[c] = eq->b1 * x - eq->a1 * y + eq->d2[c];
-                eq->d2[c] = eq->b2 * x - eq->a2 * y;
-                x = y;
-            }
-            pcm[i * channels + c] = (x >= 8388607.0f) ? 8388607 : (x > -8388608.0f) ? (int32_t)lrintf(x) : -8388608;
+            double x = eq_sample((double)pcm[i * channels + c], c);
+            pcm[i * channels + c] = !isfinite(x) ? 0 : (x >= 8388607.0) ? 8388607 : (x > -8388608.0) ? (int32_t)lrint(x) : -8388608;
         }
     }
 }
@@ -90,21 +113,68 @@ float replay_gain_factor(float gain_db, int has_peak, float peak) {
     return g;
 }
 
-void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
-    static float last = 1.0f;
-    float v = g_muted ? 0.0f : (float)g_volume / 100.0f;
-    float gain = v * v * v * rg_scale;
+static double g_dsp_last_gain = 1.0;
+static int g_dsp_gain_init = 0;
+
+void dsp_process_block(int32_t *pcm, int samples, int channels, int sample_rate, float rg_scale, int *seek_fade) {
+    if (samples <= 0 || channels <= 0) return;
+    if (sample_rate <= 0) sample_rate = 44100;
+    int eq_on = eq_is_active();
+    if (eq_on) eq_update_coeffs(sample_rate);
+
+    double v = g_muted ? 0.0 : (double)g_volume / 100.0;
+    double target = v * v * v * (double)rg_scale;
+    if (!g_dsp_gain_init) { g_dsp_last_gain = target; g_dsp_gain_init = 1; }
+
+    /* Ramp volume smoothly over ~6 ms (at least 1 sample, independent of block size) */
+    int ramp = sample_rate * 6 / 1000;
+    if (ramp < 1) ramp = 1;
+    double step = (target - g_dsp_last_gain) / (double)ramp;
+    double g = g_dsp_last_gain;
+    int fade_len = sample_rate * 6 / 1000;
+    if (fade_len < 64) fade_len = 64;
+    if (seek_fade && *seek_fade > fade_len) *seek_fade = fade_len;
+
     for (int i = 0; i < samples; i++) {
-        float g = last + (gain - last) * (float)(i + 1) / (float)samples;
-        float fade = 1.0f;
+        if (g != target) {
+            g += step;
+            if ((step > 0.0 && g > target) || (step < 0.0 && g < target)) g = target;
+        }
+        double fade = 1.0;
         if (seek_fade && *seek_fade > 0) {
-            fade = 1.0f - (float)(*seek_fade) / 256.0f;
+            fade = 1.0 - (double)(*seek_fade) / (double)fade_len;
             (*seek_fade)--;
         }
-        float total_g = g * fade;
+        double total_g = g * fade;
         for (int c = 0; c < channels; c++) {
-            float x = (float)pcm[i * channels + c] * total_g;
-            pcm[i * channels + c] = (x >= 8388607.0f) ? 8388607 : (x > -8388608.0f) ? (int32_t)lrintf(x) : -8388608;
+            double x = (double)pcm[i * channels + c];
+            if (eq_on) x = eq_sample(x, c);
+            x *= total_g;
+            if (!eq_on && total_g == 1.0) continue; /* bit-exact passthrough at unity gain */
+            pcm[i * channels + c] = soft_limit_24(x);
+        }
+    }
+    g_dsp_last_gain = g;
+}
+
+void volume_apply_block(int32_t *pcm, int samples, int channels, float rg_scale, int *seek_fade) {
+    static double last = 1.0;
+    static int init = 0;
+    if (samples <= 0) return;
+    double v = g_muted ? 0.0 : (double)g_volume / 100.0;
+    double gain = v * v * v * (double)rg_scale;
+    if (!init) { last = gain; init = 1; }
+    for (int i = 0; i < samples; i++) {
+        double g = last + (gain - last) * (double)(i + 1) / (double)samples;
+        double fade = 1.0;
+        if (seek_fade && *seek_fade > 0) {
+            fade = 1.0 - (double)(*seek_fade) / 256.0;
+            (*seek_fade)--;
+        }
+        double total_g = g * fade;
+        for (int c = 0; c < channels; c++) {
+            double x = (double)pcm[i * channels + c] * total_g;
+            pcm[i * channels + c] = !isfinite(x) ? 0 : (x >= 8388607.0) ? 8388607 : (x > -8388608.0) ? (int32_t)lrint(x) : -8388608;
         }
     }
     last = gain;

@@ -312,6 +312,36 @@ static void mp3_vbr(void) {
     track_free(&t6);
 }
 
+/* mmap boundary check: files whose size is an exact 4096-byte page multiple must
+ * load and decode cleanly with zero reads past EOF */
+static void mmap_page_boundary(void) {
+    long n = RATE / 4;
+    int32_t *in = make_signal(n, 2, 16);
+    const char *fl = test_tmp("page_aligned.flac");
+    write_file(fl, FMT_FLAC, 2, 16, in, n, 0, "", "");
+    /* Pad to an exact 4096-byte boundary with trailing 0xFF 0xF8 bytes at EOF */
+    FILE *f = fopen(fl, "r+b");
+    CHECK(f != NULL, "reopen page_aligned.flac");
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        long pad = (4096 - (sz % 4096)) % 4096;
+        if (pad < 4) pad += 4096;
+        for (long i = 0; i < pad - 2; i++) fputc(0, f);
+        fputc(0xFF, f);
+        fputc(0xF8, f);
+        fclose(f);
+    }
+    Track t;
+    long got;
+    int32_t *out = read_file(fl, &t, &got);
+    CHECK(out && t.mapped && (t.size % 4096) == 0 && got == n,
+          "page-aligned mmap FLAC: mapped=%d size=%zu got=%ld/%ld", t.mapped, t.size, got, n);
+    free(out);
+    track_free(&t);
+    free(in);
+}
+
 int main(void) {
     init_dsp_tables();
     for (int ch = 1; ch <= 2; ch++) {
@@ -332,5 +362,6 @@ int main(void) {
     mp3_vbr();
     conversions();
     convert_metadata();
+    mmap_page_boundary();
     return test_done("codecs");
 }

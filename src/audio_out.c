@@ -12,15 +12,68 @@
  * RAW KERNEL / PIPEWIRE AUDIO OUTPUT ENGINE
  * ============================================================================ */
 
+/* Search $PATH for an executable before fork(), so the child stays async-signal-safe */
+static int find_exec(const char *prog, char *out, size_t max) {
+    const char *path = getenv("PATH");
+    if (!path || !path[0]) path = "/usr/local/bin:/usr/bin:/bin";
+    while (*path) {
+        size_t len = strcspn(path, ":");
+        int n = len ? snprintf(out, max, "%.*s/%s", (int)len, path, prog)
+                    : snprintf(out, max, "./%s", prog);
+        if (n > 0 && (size_t)n < max && access(out, X_OK) == 0) return 1;
+        path += len + (path[len] == ':');
+    }
+    return 0;
+}
+
+static int spawn_sink(const char *exe, char *const argv[], int *fd_out, pid_t *pid_out) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) < 0) return 0;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return 0; }
+    if (pid == 0) {
+        /* Unblock signals inherited from engine_main and restore SIGPIPE */
+        sigset_t empty;
+        sigemptyset(&empty);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        dup2(fds[0], STDIN_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        execv(exe, argv);
+        _exit(127);
+    }
+    close(fds[0]);
+    /* A small pipe keeps the GUI and the speakers within ~100 ms of each other */
+    fcntl(fds[1], F_SETPIPE_SZ, 16384);
+    *fd_out = fds[1];
+    *pid_out = pid;
+    return 1;
+}
+
+static int socket_exists(const char *path) {
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0;
+}
+
 void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
     memset(ao, 0, sizeof(*ao));
     ao->oss_fd = -1;
+    ao->pipe_fd = -1;
     ao->sample_rate = sample_rate;
     ao->channels = channels;
     ao->bits = 32;
     ao->dither = 0x9E3779B9u;
 #ifdef __linux__
-    ao->oss_fd = open("/dev/dsp", O_WRONLY);
+    ao->oss_fd = open("/dev/dsp", O_WRONLY | O_CLOEXEC);
     if (ao->oss_fd >= 0) {
         /* 32-bit words if the device takes them, else 16 */
         int fmt = AFMT_S32_LE, chs = channels, rate = sample_rate;
@@ -30,7 +83,8 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
         }
         if ((ao->bits == 16 && (ioctl(ao->oss_fd, SNDCTL_DSP_SETFMT, &fmt) < 0 || fmt != AFMT_S16_LE)) ||
             ioctl(ao->oss_fd, SNDCTL_DSP_CHANNELS, &chs) < 0 || chs != channels ||
-            ioctl(ao->oss_fd, SNDCTL_DSP_SPEED, &rate) < 0) {
+            ioctl(ao->oss_fd, SNDCTL_DSP_SPEED, &rate) < 0 ||
+            abs(rate - sample_rate) * 20 > sample_rate) {
             close(ao->oss_fd);
             ao->oss_fd = -1;
             ao->bits = 32;
@@ -39,25 +93,50 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
         }
     }
 #endif
-    char cmd[448];
-    snprintf(cmd, sizeof(cmd),
-             "pw-cat -p --raw --format=s32 --channels=%d --rate=%d - 2>/dev/null || "
-             "pacat --format=s32le --channels=%d --rate=%d 2>/dev/null || "
-             "aplay -q -f S32_LE -c %d -r %d - 2>/dev/null || "
-             "aplay -q -D plug:default -f S32_LE -c %d -r %d - 2>/dev/null",
-             channels, sample_rate, channels, sample_rate, channels, sample_rate, channels, sample_rate);
-    ao->pipe_fp = popen(cmd, "we"); /* not inherited by file dialogs */
-    if (ao->pipe_fp) {
-        /* A small pipe keeps the GUI and the speakers within ~100 ms of each other */
-        fcntl(fileno(ao->pipe_fp), F_SETPIPE_SZ, 16384);
+    char ch_s[16], rate_s[16], ch_eq[32], rate_eq[32], exe[512];
+    snprintf(ch_s, sizeof(ch_s), "%d", channels);
+    snprintf(rate_s, sizeof(rate_s), "%d", sample_rate);
+    snprintf(ch_eq, sizeof(ch_eq), "--channels=%d", channels);
+    snprintf(rate_eq, sizeof(rate_eq), "--rate=%d", sample_rate);
+
+    /* Prefer whichever sound server is actually running: PipeWire -> PulseAudio -> ALSA */
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char pw_sock[512] = "", pa_sock[512] = "";
+    if (runtime && runtime[0]) {
+        snprintf(pw_sock, sizeof(pw_sock), "%s/pipewire-0", runtime);
+        snprintf(pa_sock, sizeof(pa_sock), "%s/pulse/native", runtime);
     }
+    int have_pw = getenv("PIPEWIRE_REMOTE") || socket_exists(pw_sock);
+    int have_pa = getenv("PULSE_SERVER") || socket_exists(pa_sock);
+
+    if (have_pw && find_exec("pw-cat", exe, sizeof(exe))) {
+        char *argv[] = { "pw-cat", "-p", "--raw", "--format=s32", ch_eq, rate_eq, "-", NULL };
+        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
+    }
+    if (have_pa && find_exec("pacat", exe, sizeof(exe))) {
+        char *argv[] = { "pacat", "--format=s32le", ch_eq, rate_eq, NULL };
+        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
+    }
+    if (!have_pw && find_exec("pw-cat", exe, sizeof(exe))) {
+        char *argv[] = { "pw-cat", "-p", "--raw", "--format=s32", ch_eq, rate_eq, "-", NULL };
+        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
+    }
+    if (!have_pa && find_exec("pacat", exe, sizeof(exe))) {
+        char *argv[] = { "pacat", "--format=s32le", ch_eq, rate_eq, NULL };
+        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
+    }
+    if (find_exec("aplay", exe, sizeof(exe))) {
+        char *argv[] = { "aplay", "-q", "-D", "plug:default", "-f", "S32_LE", "-c", ch_s, "-r", rate_s, "-", NULL };
+        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
+    }
+    ao->broken = 1;
 }
 
 /* Returns 0 when there is no working sink, so the caller must pace playback itself */
 int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels) {
-    int fd = (ao->oss_fd >= 0) ? ao->oss_fd : (ao->pipe_fp ? fileno(ao->pipe_fp) : -1);
+    int fd = (ao->oss_fd >= 0) ? ao->oss_fd : (ao->pid > 0 ? ao->pipe_fd : -1);
     if (fd < 0 || ao->broken) return 0;
-    static union { int32_t w32[1152 * 2]; int16_t w16[1152 * 2]; } out;
+    union { int32_t w32[1152 * 2]; int16_t w16[1152 * 2]; } out;
     int total = samples * channels;
     for (int off = 0; off < total; ) {
         int n = total - off;
@@ -76,7 +155,7 @@ int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels) 
             }
         }
         const uint8_t *p = (const uint8_t *)out.w32;
-        size_t left = (size_t)n * (ao->bits / 8);
+        size_t left = (size_t)n * (size_t)(ao->bits / 8);
         while (left > 0) {
             ssize_t r = write(fd, p, left);
             if (r < 0 && errno == EINTR) continue;
@@ -90,9 +169,26 @@ int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels) 
 }
 
 void audio_close(RawAudioOut *ao) {
-    if (ao->oss_fd >= 0) close(ao->oss_fd);
-    if (ao->pipe_fp) pclose(ao->pipe_fp);
-    ao->oss_fd = -1;
-    ao->pipe_fp = NULL;
+    if (ao->oss_fd >= 0) { close(ao->oss_fd); ao->oss_fd = -1; }
+    if (ao->pid > 0) {
+        if (ao->pipe_fd >= 0) { close(ao->pipe_fd); ao->pipe_fd = -1; }
+        /* Give the sink up to ~200 ms to drain buffered audio, then terminate it cleanly */
+        int reaped = 0;
+        for (int tries = 0; tries < 20; tries++) {
+            pid_t w = waitpid(ao->pid, NULL, WNOHANG);
+            if (w == ao->pid || (w < 0 && errno == ECHILD)) { reaped = 1; break; }
+            usleep(10000);
+        }
+        if (!reaped) {
+            kill(ao->pid, SIGTERM);
+            for (int tries = 0; tries < 20; tries++) {
+                pid_t w = waitpid(ao->pid, NULL, WNOHANG);
+                if (w == ao->pid || (w < 0 && errno == ECHILD)) { reaped = 1; break; }
+                usleep(10000);
+            }
+            if (!reaped) { kill(ao->pid, SIGKILL); waitpid(ao->pid, NULL, 0); }
+        }
+        ao->pid = 0;
+    }
 }
 

@@ -160,9 +160,11 @@ static void mpris_put_metadata(DBuf *d) {
     size_t start, at = db_array_begin(d, 8, &start);
     db_kv_obj(d, "mpris:trackid", id);
     if (t->path[0]) {
-        db_kv_i64(d, "mpris:length", (int64_t)((double)t->total_samples * 1e6 / t->sample_rate));
+        if (t->sample_rate > 0)
+            db_kv_i64(d, "mpris:length", (int64_t)((double)t->total_samples * 1e6 / t->sample_rate));
         if (t->tags.title[0]) {
-            db_kv_str(d, "xesam:title", t->tags.title);
+            utf8_copy((const uint8_t *)t->tags.title, strlen(t->tags.title), text, sizeof(text));
+            db_kv_str(d, "xesam:title", text);
         } else {
             const char *base = strrchr(t->path, '/');
             base = base ? base + 1 : t->path;
@@ -171,8 +173,14 @@ static void mpris_put_metadata(DBuf *d) {
             if (dot && dot != text) *dot = '\0';
             db_kv_str(d, "xesam:title", text);
         }
-        if (t->tags.artist[0]) db_kv_as1(d, "xesam:artist", t->tags.artist);
-        if (t->tags.album[0]) db_kv_str(d, "xesam:album", t->tags.album);
+        if (t->tags.artist[0]) {
+            utf8_copy((const uint8_t *)t->tags.artist, strlen(t->tags.artist), text, sizeof(text));
+            db_kv_as1(d, "xesam:artist", text);
+        }
+        if (t->tags.album[0]) {
+            utf8_copy((const uint8_t *)t->tags.album, strlen(t->tags.album), text, sizeof(text));
+            db_kv_str(d, "xesam:album", text);
+        }
         if (t->tags.track_no > 0) db_kv_i32(d, "xesam:trackNumber", t->tags.track_no);
         file_url(t->path, url, sizeof(url));
         db_kv_str(d, "xesam:url", url);
@@ -217,7 +225,8 @@ static int mpris_put_prop(DBuf *d, const char *name) {
     }
     /* org.mpris.MediaPlayer2.Player */
     int have = g_eng.trk.path[0] != '\0';
-    PROP_S("PlaybackStatus", g_eng.paused ? "Paused" : "Playing")
+    const char *status = (!have && g_eng.paused) ? "Stopped" : g_eng.paused ? "Paused" : "Playing";
+    PROP_S("PlaybackStatus", status)
     PROP_S("LoopStatus", g_repeat == REPEAT_ONE ? "Track" : g_repeat == REPEAT_ALL ? "Playlist" : "None")
     PROP_D("Rate", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step])
     PROP_D("MinimumRate", TEMPO_SPEED[0])
@@ -251,6 +260,8 @@ static const char *const MPRIS_PLAYER_PROPS[] = {
 static const char MPRIS_XML[] =
     "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
     "\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>"
+    "<interface name=\"org.freedesktop.DBus.Peer\"><method name=\"Ping\"/>"
+    "<method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method></interface>"
     "<interface name=\"org.freedesktop.DBus.Introspectable\"><method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method></interface>"
     "<interface name=\"" DBUS_PROPS "\">"
     "<method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>"
@@ -322,7 +333,13 @@ static const char *rd_sig(BusRd *r) {
     return s;
 }
 
-static void mpris_method(const char *member, const char *sig, const char *sender, uint32_t serial, int no_reply, BusRd *r) {
+static int prop_in_list(const char *const *list, const char *name) {
+    for (; *list; list++) if (!strcmp(*list, name)) return 1;
+    return 0;
+}
+
+static void mpris_method(const char *iface, const char *member, const char *sig, const char *sender, uint32_t serial, int no_reply, BusRd *r) {
+    (void)iface;
     static DBuf body;
     body.n = 0;
     body.over = 0;
@@ -340,61 +357,93 @@ static void mpris_method(const char *member, const char *sig, const char *sender
         db_str(&body, MPRIS_XML);
         out_sig = "s";
     } else if (!strcmp(member, "Get") && !strcmp(sig, "ss")) {
-        rd_str(r);
+        const char *which = rd_str(r);
         const char *name = rd_str(r);
-        if (r->bad || !mpris_put_prop(&body, name)) err = "org.freedesktop.DBus.Error.UnknownProperty";
+        int ok_iface = !which[0] ||
+            (!strcmp(which, MPRIS_ROOT) && prop_in_list(MPRIS_ROOT_PROPS, name)) ||
+            (!strcmp(which, MPRIS_PLAYER) && prop_in_list(MPRIS_PLAYER_PROPS, name));
+        if (r->bad || !ok_iface || !mpris_put_prop(&body, name)) err = "org.freedesktop.DBus.Error.UnknownProperty";
         else out_sig = "v";
     } else if (!strcmp(member, "GetAll") && !strcmp(sig, "s")) {
         const char *which = rd_str(r);
-        const char *const *names = !strcmp(which, MPRIS_ROOT) ? MPRIS_ROOT_PROPS : !strcmp(which, MPRIS_PLAYER) ? MPRIS_PLAYER_PROPS : NULL;
         size_t start, at = db_array_begin(&body, 8, &start);
-        for (; names && *names; names++) {
-            db_pad(&body, 8);
-            db_str(&body, *names);
-            mpris_put_prop(&body, *names);
+        if (!which[0] || !strcmp(which, MPRIS_ROOT)) {
+            for (const char *const *p = MPRIS_ROOT_PROPS; *p; p++) {
+                db_pad(&body, 8);
+                db_str(&body, *p);
+                mpris_put_prop(&body, *p);
+            }
+        }
+        if (!which[0] || !strcmp(which, MPRIS_PLAYER)) {
+            for (const char *const *p = MPRIS_PLAYER_PROPS; *p; p++) {
+                db_pad(&body, 8);
+                db_str(&body, *p);
+                mpris_put_prop(&body, *p);
+            }
         }
         db_array_end(&body, at, start);
         out_sig = "a{sv}";
     } else if (!strcmp(member, "Set") && !strcmp(sig, "ssv")) {
-        rd_str(r);
+        const char *which = rd_str(r);
         const char *name = rd_str(r), *vs = rd_sig(r);
-        if (!strcmp(name, "Volume") && !strcmp(vs, "d")) {
-            double v = rd_f64(r);
-            if (!r->bad && v == v) g_volume = (v <= 0.0) ? 0 : (v >= 1.0) ? 100 : (int)(v * 100.0 + 0.5);
-            if (!r->bad) g_muted = 0;
-        } else if (!strcmp(name, "LoopStatus") && !strcmp(vs, "s")) {
-            const char *v = rd_str(r);
-            if (!r->bad) g_repeat = !strcmp(v, "Track") ? REPEAT_ONE : !strcmp(v, "Playlist") ? REPEAT_ALL : REPEAT_OFF;
-        } else if (!strcmp(name, "Shuffle") && !strcmp(vs, "b")) {
-            uint32_t v = rd_u32(r);
-            if (!r->bad) g_shuffle = v != 0;
-        } else if (!strcmp(name, "Rate") && !strcmp(vs, "d")) {
-            /* the nearest speed offered; 0 means pause, as the specification has it */
-            double v = rd_f64(r);
-            if (!r->bad && v == 0.0 && !g_eng.paused) input_push(1);
-            if (!r->bad && v > 0.0) {
-                int best = 0;
-                for (int i = 1; i < TEMPO_STEPS; i++)
-                    if (fabs(log(TEMPO_SPEED[i] / v)) < fabs(log(TEMPO_SPEED[best] / v))) best = i;
-                g_eng.speed_step = best - TEMPO_NORMAL;
+        if (which[0] && strcmp(which, MPRIS_PLAYER) && strcmp(which, MPRIS_ROOT)) {
+            err = "org.freedesktop.DBus.Error.UnknownProperty";
+        } else if (!strcmp(name, "Volume")) {
+            if (strcmp(vs, "d")) err = "org.freedesktop.DBus.Error.InvalidArgs";
+            else {
+                double v = rd_f64(r);
+                if (!r->bad && isfinite(v)) {
+                    g_volume = (v <= 0.0) ? 0 : (v >= 1.0) ? 100 : (int)(v * 100.0 + 0.5);
+                    g_muted = 0;
+                }
             }
-        } else if (strcmp(name, "Rate")) {
+        } else if (!strcmp(name, "LoopStatus")) {
+            if (strcmp(vs, "s")) err = "org.freedesktop.DBus.Error.InvalidArgs";
+            else {
+                const char *v = rd_str(r);
+                if (r->bad) err = "org.freedesktop.DBus.Error.InvalidArgs";
+                else if (!strcmp(v, "Track")) g_repeat = REPEAT_ONE;
+                else if (!strcmp(v, "Playlist")) g_repeat = REPEAT_ALL;
+                else if (!strcmp(v, "None")) g_repeat = REPEAT_OFF;
+                else err = "org.freedesktop.DBus.Error.InvalidArgs";
+            }
+        } else if (!strcmp(name, "Shuffle")) {
+            if (strcmp(vs, "b")) err = "org.freedesktop.DBus.Error.InvalidArgs";
+            else {
+                uint32_t v = rd_u32(r);
+                if (!r->bad) g_shuffle = v != 0;
+            }
+        } else if (!strcmp(name, "Rate")) {
+            if (strcmp(vs, "d")) err = "org.freedesktop.DBus.Error.InvalidArgs";
+            else {
+                /* the nearest speed offered; 0 means pause, as the specification has it */
+                double v = rd_f64(r);
+                if (r->bad || !isfinite(v) || v < 0.0) err = "org.freedesktop.DBus.Error.InvalidArgs";
+                else if (v == 0.0) input_push(66); /* idempotent Pause */
+                else {
+                    int best = 0;
+                    for (int i = 1; i < TEMPO_STEPS; i++)
+                        if (fabs(log(TEMPO_SPEED[i] / v)) < fabs(log(TEMPO_SPEED[best] / v))) best = i;
+                    g_eng.speed_step = best - TEMPO_NORMAL;
+                }
+            }
+        } else if (prop_in_list(MPRIS_ROOT_PROPS, name) || prop_in_list(MPRIS_PLAYER_PROPS, name)) {
             err = "org.freedesktop.DBus.Error.PropertyReadOnly";
+        } else {
+            err = "org.freedesktop.DBus.Error.UnknownProperty";
         }
     } else if (!strcmp(member, "Raise")) { g_mpris_raise = 1;
     } else if (!strcmp(member, "Quit")) { input_push(5);
     } else if (!strcmp(member, "Next")) { input_push(41);
     } else if (!strcmp(member, "Previous")) { input_push(40);
     } else if (!strcmp(member, "PlayPause")) { input_push(1);
-    } else if (!strcmp(member, "Play")) { if (g_eng.paused) input_push(1);
-    } else if (!strcmp(member, "Pause")) { if (!g_eng.paused) input_push(1);
-    } else if (!strcmp(member, "Stop")) {
-        if (!g_eng.paused) input_push(1);
-        g_seek_to = 0.0;
+    } else if (!strcmp(member, "Play")) { input_push(65);
+    } else if (!strcmp(member, "Pause")) { input_push(66);
+    } else if (!strcmp(member, "Stop")) { input_push(67);
     } else if (!strcmp(member, "Seek") && !strcmp(sig, "x")) {
         int64_t off = rd_i64(r);
         const Track *t = &g_eng.trk;
-        if (!r->bad && t->path[0]) {
+        if (!r->bad && t->path[0] && t->sample_rate > 0) {
             double to = (mpris_position_us() + (double)off) / 1e6, len = (double)t->total_samples / t->sample_rate;
             if (to >= len) input_push(41); /* the spec: past the end acts like Next */
             else g_seek_to = (to < 0.0) ? 0.0 : to;
@@ -405,12 +454,16 @@ static void mpris_method(const char *member, const char *sig, const char *sender
         char mine[64];
         mpris_track_id(mine, sizeof(mine));
         const Track *t = &g_eng.trk;
-        if (!r->bad && !strcmp(id, mine) && pos >= 0 && t->path[0] && (double)pos / 1e6 < (double)t->total_samples / t->sample_rate)
+        if (!r->bad && !strcmp(id, mine) && pos >= 0 && t->path[0] && t->sample_rate > 0 &&
+            (double)pos / 1e6 < (double)t->total_samples / t->sample_rate)
             g_seek_to = (double)pos / 1e6;
     } else if (!strcmp(member, "OpenUri") && !strcmp(sig, "s")) {
         const char *uri = rd_str(r);
-        if (r->bad || !url_to_path(uri, strlen(uri), g_open_uri_path, sizeof(g_open_uri_path)))
+        char tmp[1024];
+        if (r->bad || !url_to_path(uri, strlen(uri), tmp, sizeof(tmp)))
             err = "org.freedesktop.DBus.Error.InvalidArgs";
+        else
+            snprintf(g_open_uri_path, sizeof(g_open_uri_path), "%s", tmp);
     } else {
         err = "org.freedesktop.DBus.Error.UnknownMethod";
     }
@@ -458,7 +511,7 @@ static void bus_dispatch(const uint8_t *m, size_t len, size_t fields_len, size_t
         /* Only the player's own object, plus the bus's standard pings on any path */
         size_t plen = strlen(path);
         if (!strcmp(iface, "org.freedesktop.DBus.Peer") || !strcmp(path, MPRIS_PATH)) {
-            mpris_method(member, sig, sender, serial, flags & 1, &body);
+            mpris_method(iface, member, sig, sender, serial, flags & 1, &body);
         } else if (!strcmp(member, "Introspect") && !(flags & 1) && path[0] == '/' &&
                    !strncmp(path, MPRIS_PATH, plen) && (plen == 1 || MPRIS_PATH[plen] == '/')) {
             /* A path on the way down to the player: name the next step */
@@ -501,7 +554,8 @@ void bus_poll(void) {
             uint32_t body_len, fields_len;
             memcpy(&body_len, m + 4, 4);
             memcpy(&fields_len, m + 12, 4);
-            size_t body_off = (16 + (size_t)fields_len + 7) & ~(size_t)7, total = body_off + body_len;
+            if (fields_len > (1u << 26) || body_len > (1u << 26)) { bus_close(); return; }
+            size_t body_off = (16 + (size_t)fields_len + 7) & ~(size_t)7, total = body_off + (size_t)body_len;
             if (total > sizeof(g_bus.in)) { g_bus.skip = total; continue; }
             if (have < total) break;
             bus_dispatch(m, total, fields_len, body_off);
@@ -524,27 +578,49 @@ static uint32_t bus_wait_reply(uint32_t serial) {
     return (g_bus.got_reply_serial == serial) ? g_bus.got_reply_value : 0;
 }
 
+static int bus_send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = send(fd, p, len, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        p += r;
+        len -= (size_t)r;
+    }
+    return 1;
+}
+
 /* Join the session bus and take the player's name. Without a bus the player simply
  * has no media keys: nothing else depends on it. */
 void mpris_init(void) {
     const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS"), *runtime = getenv("XDG_RUNTIME_DIR");
+    if (addr && !addr[0]) addr = NULL;
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     socklen_t sa_len = 0;
     const char *found = addr ? strstr(addr, "unix:") : NULL;
-    const char *key = found ? strstr(found, "path=") : NULL, *abs_key = found ? strstr(found, "abstract=") : NULL;
+    const char *end_addr = found ? strchr(found, ';') : NULL;
+    const char *key = NULL, *abs_key = NULL;
+    if (found) {
+        const char *p = found + 5;
+        while (*p && (!end_addr || p < end_addr)) {
+            if (!strncmp(p, "abstract=", 9)) { abs_key = p + 9; break; }
+            if (!strncmp(p, "path=", 5))     { key = p + 5; break; }
+            const char *comma = strchr(p, ',');
+            if (!comma || (end_addr && comma >= end_addr)) break;
+            p = comma + 1;
+        }
+    }
     if (abs_key) {
-        const char *v = abs_key + 9;
-        size_t n = strcspn(v, ",;");
+        size_t n = strcspn(abs_key, ",;");
         if (n + 1 >= sizeof(sa.sun_path)) return;
-        memcpy(sa.sun_path + 1, v, n); /* the leading NUL marks an abstract socket */
+        memcpy(sa.sun_path + 1, abs_key, n); /* the leading NUL marks an abstract socket */
         sa_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
     } else if (key) {
-        const char *v = key + 5;
-        size_t n = strcspn(v, ",;");
+        size_t n = strcspn(key, ",;");
         if (n + 1 >= sizeof(sa.sun_path)) return;
-        memcpy(sa.sun_path, v, n);
+        memcpy(sa.sun_path, key, n);
         sa_len = (socklen_t)sizeof(sa);
     } else if (runtime && runtime[0] && !addr) {
         if (strlen(runtime) + 5 >= sizeof(sa.sun_path)) return;
@@ -557,7 +633,7 @@ void mpris_init(void) {
     if (fd < 0) return;
     if (connect(fd, (struct sockaddr *)&sa, sa_len) < 0) { close(fd); return; }
     /* Never let the bus hold the window up for long */
-    struct timeval tv = { 0, 500000 };
+    struct timeval tv = { 0, 100000 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -568,22 +644,25 @@ void mpris_init(void) {
     int n = snprintf(line, sizeof(line), "AUTH EXTERNAL %s\r\n", hex);
     char ok[128];
     size_t got = 0;
-    if (send(fd, "", 1, MSG_NOSIGNAL) != 1 || send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) { close(fd); return; }
+    if (!bus_send_all(fd, "", 1) || !bus_send_all(fd, line, (size_t)n)) { close(fd); return; }
     while (got + 1 < sizeof(ok)) {
         ssize_t r = recv(fd, ok + got, sizeof(ok) - 1 - got, 0);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { close(fd); return; }
         got += (size_t)r;
         if (got >= 2 && ok[got - 1] == '\n') break;
     }
     ok[got] = '\0';
-    if (strncmp(ok, "OK ", 3) || send(fd, "BEGIN\r\n", 7, MSG_NOSIGNAL) != 7) { close(fd); return; }
+    if (strncmp(ok, "OK ", 3) || !bus_send_all(fd, "BEGIN\r\n", 7)) { close(fd); return; }
     g_bus.fd = fd;
 
     #define BUS_DEST "org.freedesktop.DBus"
     uint32_t s = bus_send(1, "/org/freedesktop/DBus", BUS_DEST, "Hello", BUS_DEST, 0, NULL, NULL, NULL);
     bus_wait_reply(s);
+    if (g_bus.got_reply_serial != s) { bus_close(); return; }
     /* A second player running takes an instance name, as the spec says */
     static DBuf body;
+    int owned = 0;
     for (int attempt = 0; attempt < 2 && g_bus.fd >= 0; attempt++) {
         char name[96];
         if (attempt) snprintf(name, sizeof(name), MPRIS_ROOT ".mp3_player.instance%d", (int)getpid());
@@ -593,8 +672,9 @@ void mpris_init(void) {
         db_str(&body, name);
         db_u32(&body, 4); /* DBUS_NAME_FLAG_DO_NOT_QUEUE */
         s = bus_send(1, "/org/freedesktop/DBus", BUS_DEST, "RequestName", BUS_DEST, 0, NULL, "su", &body);
-        if (bus_wait_reply(s) == 1) break; /* the primary owner now */
+        if (bus_wait_reply(s) == 1) { owned = 1; break; } /* the primary owner now */
     }
+    if (!owned) bus_close();
 }
 
 /* Tell the desktop what has changed since last time */

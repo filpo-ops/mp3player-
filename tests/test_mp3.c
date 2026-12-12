@@ -57,5 +57,27 @@ int main(void) {
     check_file("tones_22.mp3", 22050, 2, "MPEG-2 L3", 18);
     check_file("tones_12.mp3", 12000, 2, "MPEG-2.5 L3", 12);
     check_file("tones_8.mp3", 8000, 1, "MPEG-2.5 L3", 10);
+
+    /* Low-bitrate MPEG-2 8 kbps @ 24 kHz has 24-byte frames (4x smaller than MPEG-1's 96-byte min).
+     * Previously mp3_open() allocated file_size / 96 + 1 entries and overflowed the heap. */
+    {
+        const int nframes = 60, fsize = 24;
+        size_t sz = (size_t)nframes * fsize;
+        uint8_t *buf = (uint8_t *)calloc(sz + 16, 1);
+        for (int i = 0; i < nframes; i++) {
+            /* 0xFF 0xF3 0x14 0xC0: MPEG-2, Layer III, no CRC, 8 kbps (idx 1), 24 kHz (idx 1), mono */
+            buf[i * fsize + 0] = 0xFF;
+            buf[i * fsize + 1] = 0xF3;
+            buf[i * fsize + 2] = 0x14;
+            buf[i * fsize + 3] = 0xC0;
+        }
+        Track t;
+        memset(&t, 0, sizeof(t));
+        CHECK(track_from_memory("mpeg2_8k.mp3", buf, sz, &t), "MPEG-2 8 kbps @ 24 kHz (24B frames) loads");
+        CHECK(t.mp3_frames == nframes && t.sample_rate == 24000 && t.channels == 1,
+              "MPEG-2 8 kbps indexed all %d frames (%d Hz, %d ch)", t.mp3_frames, t.sample_rate, t.channels);
+        track_free(&t);
+    }
+
     return test_done("mp3");
 }

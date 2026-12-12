@@ -436,6 +436,8 @@ const HuffSource HUFF_SRC[34] = {
 static int16_t g_huff_tree[34][512][2];
 
 static float g_pow43[8208];
+/* Quarter-integer powers of 2: g_pow2_q[k + 384] = 2^(k * 0.25) for k in [-384, +127] */
+static float g_pow2_q[512];
 static float g_imdct_win[4][36];
 static float g_imdct_cos36[36][18];
 static float g_imdct_cos12[12][6];
@@ -511,6 +513,7 @@ void init_dsp_tables(void) {
     for (int t = 0; t < 34; t++) if (HUFF_SRC[t].code) build_huff_tree(t);
 
     for (int i = 0; i < 8208; i++) g_pow43[i] = (float)pow((double)i, 4.0 / 3.0);
+    for (int i = 0; i < 512; i++) g_pow2_q[i] = (float)pow(2.0, (double)(i - 384) * 0.25);
     for (int n = 0; n < 36; n++)
         for (int k = 0; k < 18; k++)
             g_imdct_cos36[n][k] = (float)cos((M_PI / 18.0) * (n + 0.5 + 9.0) * (k + 0.5));
@@ -710,7 +713,7 @@ static void read_scalefactors(BitReader *br, const GranuleInfo *g, int gr, const
  * packed into scalefac_compress, which is coded another way for the right channel
  * of intensity stereo. For that channel *max gets, per band, the all-ones value
  * of its length: an intensity position that may not be used. */
-static void read_scalefactors_lsf(BitReader *br, GranuleInfo *g, int is_right, const int *sfb_l,
+static void read_scalefactors_lsf(BitReader *br, GranuleInfo *g, int is_right, const int *sfb_l, const int *sfb_s,
                                   int scf_l[22], int scf_s[13][3], int max_l[22], int max_s[13]) {
     int sfc = g->scalefac_compress, slen[4] = { 0, 0, 0, 0 }, tab;
     if (!is_right) {
@@ -739,7 +742,7 @@ static void read_scalefactors_lsf(BitReader *br, GranuleInfo *g, int is_right, c
         int n_long = (kind == 0) ? 21 : mixed_long_bands(sfb_l);
         for (; sfb < n_long && at < n; sfb++, at++) { scf_l[sfb] = val[at]; max_l[sfb] = top[at]; }
         max_l[21] = max_l[20];   /* the last band, never coded, follows the one before */
-        sfb = 3;
+        sfb = mixed_short_start(sfb_s);
     }
     if (kind != 0) {
         for (; sfb < 12 && at + 2 < n; sfb++, at += 3) {
@@ -768,7 +771,7 @@ static int decode_huffman(BitReader *br, const GranuleInfo *g, const int *sfb_l,
     }
 
     int idx = 0;
-    for (; idx < bv_limit; idx += 2) {
+    for (; idx < bv_limit && br->bit_pos < end_bit; idx += 2) {
         int reg = (idx < r1_start) ? 0 : ((idx < r2_start) ? 1 : 2);
         int tab = g->table_select[reg];
         if (tab == 0 || tab == 4 || tab == 14) continue;
@@ -798,18 +801,24 @@ static int decode_huffman(BitReader *br, const GranuleInfo *g, const int *sfb_l,
     return idx;
 }
 
+static inline float pow2_quarter(int q) {
+    int idx = q + 384;
+    if ((unsigned)idx < 512u) return g_pow2_q[idx];
+    return powf(2.0f, (float)q * 0.25f);
+}
+
 /* Stage 3: requantize to xr[] in decoded order (short blocks: window-major per band) */
 static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int *sfb_s,
                                const int scf_l[22], const int scf_s[13][3],
                                const int is[576], int nonzero, float xr[576]) {
-    float mult     = g->scalefac_scale ? 1.0f : 0.5f;
-    float base_exp = 0.25f * (g->global_gain - 210.0f);
+    int mult_q = g->scalefac_scale ? 4 : 2;
+    int base_q = g->global_gain - 210;
     memset(xr, 0, sizeof(float) * 576);
 
     int long_end = is_short_block(g) ? (g->mixed_block ? 36 : 0) : 576;
     for (int sfb = 0; sfb < 22 && sfb_l[sfb] < long_end && sfb_l[sfb] < nonzero; sfb++) {
         int scf = scf_l[sfb] + (g->preflag ? PRETAB[sfb] : 0);
-        float gain = powf(2.0f, base_exp - mult * (float)scf);
+        float gain = pow2_quarter(base_q - mult_q * scf);
         for (int i = sfb_l[sfb]; i < sfb_l[sfb + 1] && i < nonzero; i++) {
             int v = is[i], mag = (v < 0) ? -v : v;
             if (mag > 8207) mag = 8207;
@@ -821,7 +830,7 @@ static void requantize_granule(const GranuleInfo *g, const int *sfb_l, const int
     for (int sfb = g->mixed_block ? mixed_short_start(sfb_s) : 0; sfb < 13; sfb++) {
         int width = sfb_s[sfb + 1] - sfb_s[sfb];
         for (int win = 0; win < 3; win++) {
-            float gain = powf(2.0f, base_exp - 2.0f * g->subblock_gain[win] - mult * (float)scf_s[sfb][win]);
+            float gain = pow2_quarter(base_q - 8 * g->subblock_gain[win] - mult_q * scf_s[sfb][win]);
             int base = 3 * sfb_s[sfb] + win * width;
             for (int i = base; i < base + width && i < nonzero; i++) {
                 int v = is[i], mag = (v < 0) ? -v : v;
@@ -1093,7 +1102,7 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
             if (end_bit > br.max_bits) end_bit = br.max_bits;
             int is[576], unused_l[22], unused_s[13];
             int is_right = (ch == 1 && hdr->channel_mode == 1 && (hdr->mode_ext & 1));
-            if (hdr->lsf) read_scalefactors_lsf(&br, g, is_right, sfb_l, scf_l[ch], scf_s[ch],
+            if (hdr->lsf) read_scalefactors_lsf(&br, g, is_right, sfb_l, sfb_s, scf_l[ch], scf_s[ch],
                                                 is_right ? max_l : unused_l, is_right ? max_s : unused_s);
             else          read_scalefactors(&br, g, gr, si.scfsi[ch], scf_l[ch], scf_s[ch]);
             int nonzero = decode_huffman(&br, g, sfb_l, sfb_s, end_bit, is);
@@ -1105,7 +1114,13 @@ int decode_mp3_frame(Mp3Decoder *dec, const uint8_t *frame_bytes, const Mp3Frame
             reorder_short(&si.gr[gr][ch], sfb_s, xr[ch]);
             antialias(&si.gr[gr][ch], xr[ch]);
         }
-        subband_meter(dec, xr[0]);
+        if (hdr->channels == 2) {
+            float mix[576];
+            for (int i = 0; i < 576; i++) mix[i] = (fabsf(xr[0][i]) + fabsf(xr[1][i])) * 0.5f;
+            subband_meter(dec, mix);
+        } else {
+            subband_meter(dec, xr[0]);
+        }
         for (int ch = 0; ch < hdr->channels; ch++) {
             float sb_samples[18][32];
             imdct_granule(dec, ch, &si.gr[gr][ch], xr[ch], sb_samples);

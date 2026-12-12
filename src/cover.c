@@ -77,7 +77,8 @@ uint8_t *art_folder_image(const char *track_path, size_t *len, char *found, size
     static const char *const NAMES[] = { "cover", "folder", "front", "album", "albumart" };
     const char *slash = strrchr(track_path, '/');
     char dir[1024];
-    snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - track_path) : 1, slash ? track_path : ".");
+    if (slash == track_path) snprintf(dir, sizeof(dir), "/");
+    else snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - track_path) : 1, slash ? track_path : ".");
     DIR *d = opendir(dir);
     if (!d) return NULL;
     char best[256] = "";
@@ -95,16 +96,31 @@ uint8_t *art_folder_image(const char *track_path, size_t *len, char *found, size
     }
     closedir(d);
     if (!best[0]) return NULL;
-    snprintf(found, found_max, "%s/%s", dir, best);
-    FILE *f = fopen(found, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *data = (size > 0 && size <= 64L * 1024 * 1024) ? (uint8_t *)malloc((size_t)size) : NULL;
-    if (data && fread(data, 1, (size_t)size, f) != (size_t)size) { free(data); data = NULL; }
-    fclose(f);
-    *len = data ? (size_t)size : 0;
+    int fn = (dir[0] == '/' && dir[1] == '\0') ? snprintf(found, found_max, "/%s", best)
+                                               : snprintf(found, found_max, "%s/%s", dir, best);
+    if (fn < 0 || (size_t)fn >= found_max) return NULL;
+    int fd = open(found, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    uint8_t *data = NULL;
+    size_t total = 0;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 64L * 1024 * 1024 &&
+        (data = (uint8_t *)malloc((size_t)st.st_size))) {
+        size_t want = (size_t)st.st_size;
+        while (total < want) {
+            ssize_t got = read(fd, data + total, want - total);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                total = 0;
+                break;
+            }
+            if (got == 0) break;
+            total += (size_t)got;
+        }
+        if (total != want) { free(data); data = NULL; total = 0; }
+    }
+    close(fd);
+    *len = data ? total : 0;
     return data;
 }
 

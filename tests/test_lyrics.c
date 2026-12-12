@@ -155,5 +155,25 @@ int main(void) {
     CHECK(track_share(&t, &copy) && copy.lyrics == t.lyrics, "a shared track shares the lyrics");
     track_free(&copy);
     track_free(&t);
+
+    /* [offset:nan] / [offset:inf] must be ignored rather than corrupting timestamps */
+    {
+        const char *nan_lrc = "[offset:nan]\n[00:05.00]Second\n[00:01.00]First\n";
+        CHECK(lyrics_parse(&l, nan_lrc, strlen(nan_lrc)) && l.n == 2, "offset:nan still parses lines");
+        CHECK(isfinite(l.line[0].t) && isfinite(l.line[1].t) && l.line[0].t < l.line[1].t,
+              "offset:nan produces finite sorted timestamps");
+        lyrics_free(&l);
+
+        /* Non-NUL-terminated exact slice ending in [offset:500 must not read out of bounds */
+        const char *raw_slice = "[00:02.00]Line\n[offset:500";
+        size_t slen = strlen(raw_slice);
+        char *exact = (char *)malloc(slen);
+        memcpy(exact, raw_slice, slen);
+        CHECK(lyrics_parse(&l, exact, slen) && l.n == 1 && fabs(l.line[0].t - 1.5) < 0.01,
+              "non-NUL slice [offset:500 parsed safely (t=%.2f)", l.n ? l.line[0].t : -1.0);
+        free(exact);
+        lyrics_free(&l);
+    }
+
     return test_done("lyrics");
 }

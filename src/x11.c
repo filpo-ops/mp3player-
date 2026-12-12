@@ -43,7 +43,7 @@ static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *
             if (fread(abuf, 1, addr_len, f) != addr_len) break;
             if (family == 256 && host_len && addr_len == host_len && !memcmp(abuf, host, host_len)) addr_match = 1;
         } else {
-            fseek(f, addr_len, SEEK_CUR);
+            if (fseek(f, addr_len, SEEK_CUR) != 0) break;
         }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t num_len = ((uint16_t)hdr[0] << 8) | hdr[1];
@@ -53,7 +53,7 @@ static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *
             if (fread(numbuf, 1, num_len, f) != num_len) break;
             if (num_len == want_len && !memcmp(numbuf, want_num, want_len)) num_match = 2;
         } else {
-            fseek(f, num_len, SEEK_CUR);
+            if (fseek(f, num_len, SEEK_CUR) != 0) break;
         }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t nlen = ((uint16_t)hdr[0] << 8) | hdr[1];
@@ -63,14 +63,14 @@ static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *
             if (fread(nbuf, 1, nlen, f) != nlen) break;
             name_ok = (nlen == 18 && memcmp(nbuf, "MIT-MAGIC-COOKIE-1", 18) == 0);
         } else {
-            fseek(f, nlen, SEEK_CUR);
+            if (fseek(f, nlen, SEEK_CUR) != 0) break;
         }
         if (fread(hdr, 1, 2, f) != 2) break;
         uint16_t dlen = ((uint16_t)hdr[0] << 8) | hdr[1];
         uint8_t dbuf[64];
         if (dlen < sizeof(dbuf)) {
             if (fread(dbuf, 1, dlen, f) != dlen) break;
-            if (name_ok) {
+            if (name_ok && num_match > 0) {
                 int score = (addr_match && num_match == 2) ? 4 : (num_match == 2) ? 3 :
                             (addr_match && num_match == 1) ? 2 : 1;
                 if (score > best_score) {
@@ -81,7 +81,7 @@ static int read_xauthority(int dpy_num, char *name_out, int *name_len, uint8_t *
                 }
             }
         } else {
-            fseek(f, dlen, SEEK_CUR);
+            if (fseek(f, dlen, SEEK_CUR) != 0) break;
         }
     }
     fclose(f);
@@ -345,6 +345,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     uint16_t add_words = *(uint16_t *)&reply_hdr[6];
     size_t body_bytes = (size_t)add_words * 4;
+    if (body_bytes < 32) { close(fd); return 0; }
     uint8_t *setup = (uint8_t *)malloc(body_bytes);
     if (!setup) { close(fd); return 0; }
     if (!x11_recv_all(fd, setup, body_bytes)) { free(setup); close(fd); return 0; }
@@ -415,7 +416,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
-    uint32_t events = 0x0000806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure */
+    uint32_t events = 0x0003806D; /* KeyPress | ButtonPress | ButtonRelease | LeaveWindow | PointerMotion | Exposure | VisibilityChange | StructureNotify */
     uint32_t colormap = res_base | 4;
     if (argb_visual) {
         uint32_t cm[4] = { 78 | (4u << 16), colormap, root_win, argb_visual }; /* CreateColormap, alloc None */
@@ -513,16 +514,16 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
 static int x11_raw_connect(GuiWindow *win) {
     const char *disp = getenv("DISPLAY");
-    int dpy_num = 0;
-    if (disp) {
-        const char *colon = strchr(disp, ':');
-        if (colon) dpy_num = atoi(colon + 1);
-    }
-    /* Try cookie-less first (standard on Wayland/Xwayland), then with cookie, then :0/:1 */
+    if (!disp || !disp[0]) return 0; /* headless/SSH: honor unset DISPLAY and use TUI */
+    const char *colon = strchr(disp, ':');
+    if (!colon) return 0;
+    /* Only local Unix sockets are supported (":N", "unix:N", "localhost:N" fails gracefully to TUI) */
+    size_t hlen = (size_t)(colon - disp);
+    if (hlen > 0 && !(hlen == 4 && !strncmp(disp, "unix", 4))) return 0;
+    int dpy_num = atoi(colon + 1);
+    /* Try cookie-less first (standard on Wayland/Xwayland), then with cookie */
     if (x11_try_handshake(dpy_num, 0, win)) return 1;
     if (x11_try_handshake(dpy_num, 1, win)) return 1;
-    if (x11_try_handshake(0, 0, win)) return 1;
-    if (x11_try_handshake(1, 0, win)) return 1;
     return 0;
 }
 
@@ -533,26 +534,62 @@ void gui_init(GuiWindow *win) {
     win->x11_fd = -1;
     win->scale = 1;
     if (x11_raw_connect(win)) {
+        struct timeval tv = { 2, 0 };
+        setsockopt(win->x11_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(win->x11_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         x11_after_connect(win);
     } else {
-        tcgetattr(STDIN_FILENO, &win->orig_term);
+        if (tcgetattr(STDIN_FILENO, &win->orig_term) == 0) {
+            win->have_term = 1;
+            struct termios raw = win->orig_term;
+            raw.c_lflag &= ~(ICANON | ECHO);
+            tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+        }
+        win->orig_stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+        if (win->orig_stdin_flags >= 0)
+            fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags | O_NONBLOCK);
+        printf("\033[2J\033[?25l");
+        fflush(stdout);
+        win->mode = 3;
+    }
+}
+
+void gui_tui_suspend(GuiWindow *win) {
+    if (win->mode != 3) return;
+    printf("\033[0m\033[?25h\n");
+    fflush(stdout);
+    if (win->orig_stdin_flags >= 0) fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
+    if (win->have_term) tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
+}
+
+void gui_tui_resume(GuiWindow *win) {
+    if (win->mode != 3) return;
+    if (win->have_term) {
         struct termios raw = win->orig_term;
         raw.c_lflag &= ~(ICANON | ECHO);
         tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-        win->orig_stdin_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-        fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags | O_NONBLOCK);
-        printf("\033[2J\033[?25l");
-        win->mode = 3;
     }
+    if (win->orig_stdin_flags >= 0) fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags | O_NONBLOCK);
+    printf("\033[2J\033[?25l");
+    fflush(stdout);
 }
 
 /* The symbol on a key in the current layout. Layouts without Latin letters fall back
  * to the key's place on a standard keyboard, so O still opens and Q still quits. */
 static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
+    /* Ignore Ctrl / Alt / Super combos so desktop/WM shortcuts don't trigger bare keys */
+    if (state & (4 | 8 | 64)) return 0;
     uint32_t sym = 0;
-    if (win->keymap && keycode >= win->min_keycode && keycode <= win->max_keycode) {
-        const uint32_t *row = &win->keymap[(size_t)(keycode - win->min_keycode) * win->syms_per_key];
-        sym = (state & 1) && win->syms_per_key > 1 && row[1] ? row[1] : row[0];
+    int shift = (state & 1) != 0;
+    int altgr = (state & 0x80) != 0; /* Mod5 / ISO_Level3_Shift */
+    if (win->keymap && win->syms_per_key > 0 && keycode >= win->min_keycode && keycode <= win->max_keycode) {
+        const uint32_t *row = &win->keymap[(size_t)(keycode - win->min_keycode) * (size_t)win->syms_per_key];
+        if (altgr && win->syms_per_key > 4 && row[4 + (shift && win->syms_per_key > 5 ? 1 : 0)])
+            sym = row[4 + (shift && win->syms_per_key > 5 ? 1 : 0)];
+        else if (altgr && win->syms_per_key > 2 && row[2 + (shift && win->syms_per_key > 3 ? 1 : 0)])
+            sym = row[2 + (shift && win->syms_per_key > 3 ? 1 : 0)];
+        else
+            sym = (shift && win->syms_per_key > 1 && row[1]) ? row[1] : row[0];
     }
     if (sym >= 'A' && sym <= 'Z') sym += 32;
     if (sym == 0 || (sym >= 0x100 && sym < 0xFF00)) {
@@ -575,7 +612,7 @@ static uint32_t x11_keysym(const GuiWindow *win, int keycode, int state) {
         case 52: return 'z';
         case 53: return 'x';
         case 56: return 'b';
-        case 61: return (state & 1) ? '?' : '/';
+        case 61: return shift ? '?' : '/';
         default: break;
         }
     }
@@ -601,9 +638,11 @@ static void x11_send_client(GuiWindow *win, uint32_t dest, uint32_t type, const 
 /* The other half of a drop: tell the source it can let go of its data */
 static void x11_dnd_finish(GuiWindow *win, int accepted) {
     if (!win->dnd_source) return;
-    uint32_t data[5] = { gui_active_wid(win), accepted ? 1u : 0u, accepted ? win->xdnd_copy : 0u, 0, 0 };
+    uint32_t wid = win->dnd_wid ? win->dnd_wid : gui_active_wid(win);
+    uint32_t data[5] = { wid, accepted ? 1u : 0u, accepted ? win->xdnd_copy : 0u, 0, 0 };
     x11_send_client(win, win->dnd_source, win->xdnd_finished, data);
     win->dnd_source = 0;
+    win->dnd_wid = 0;
 }
 
 static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
@@ -611,10 +650,12 @@ static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
     const uint32_t *d = (const uint32_t *)&ev[12];
     if (type && type == win->xdnd_enter) {
         win->dnd_source = d[0];
+        win->dnd_seen = now_seconds();
         g_dnd_over = 1;
     } else if (type && type == win->xdnd_position) {
         uint32_t reply[5] = { gui_active_wid(win), 1 /* accepted */, 0, 0, win->xdnd_copy };
         win->dnd_source = d[0];
+        win->dnd_seen = now_seconds();
         g_dnd_over = 1;
         x11_send_client(win, d[0], win->xdnd_status, reply);
     } else if (type && type == win->xdnd_leave) {
@@ -622,8 +663,9 @@ static void x11_handle_client_message(GuiWindow *win, const uint8_t *ev) {
         g_dnd_over = 0;
     } else if (type && type == win->xdnd_drop) {
         win->dnd_source = d[0];
+        win->dnd_wid = gui_active_wid(win);
         g_dnd_over = 0;
-        uint32_t req[6] = { 24 | (6u << 16), gui_active_wid(win), win->xdnd_selection, win->xdnd_uri_list, win->xdnd_prop, d[2] }; /* ConvertSelection */
+        uint32_t req[6] = { 24 | (6u << 16), win->dnd_wid, win->xdnd_selection, win->xdnd_uri_list, win->xdnd_prop, d[2] }; /* ConvertSelection */
         x11_send(win->x11_fd, req, sizeof(req));
     } else if (win->atom_delete && d[0] == win->atom_delete) {
         input_push(5);
@@ -651,16 +693,31 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
-        handle_key(x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]));
+        uint32_t sym = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
+        if (sym) handle_key(sym);
     } else if (code == 12) {      /* Expose */
+        win->obscured = 0;
         g_full_repaint = 1;
+    } else if (code == 15) {      /* VisibilityNotify */
+        uint32_t w = *(const uint32_t *)&ev[4];
+        if (w == gui_active_wid(win)) {
+            int was = win->obscured;
+            win->obscured = (ev[8] == 2); /* VisibilityFullyObscured */
+            if (was && !win->obscured) g_full_repaint = 1;
+        }
+    } else if (code == 18) {      /* UnmapNotify */
+        uint32_t w = *(const uint32_t *)&ev[8];
+        if (w == gui_active_wid(win)) win->obscured = 1;
+    } else if (code == 19) {      /* MapNotify */
+        uint32_t w = *(const uint32_t *)&ev[8];
+        if (w == gui_active_wid(win)) { win->obscured = 0; g_full_repaint = 1; }
     } else if (code == 31) {      /* SelectionNotify: the dropped data, as promised */
         if (*(const uint32_t *)&ev[20] == win->xdnd_prop) win->dnd_fetch = 1;
         else x11_dnd_finish(win, 0);
     } else if (code == 33) {
         x11_handle_client_message(win, ev);
     } else if (code == 34) {      /* MappingNotify: the keyboard layout changed */
-        win->syms_per_key = -1;
+        win->keymap_dirty = 1;
     }
 }
 
@@ -722,20 +779,24 @@ static int x11_roundtrip_long(GuiWindow *win, const void *req, size_t len, uint8
 /* Keys are read through the server's keyboard mapping, so shortcuts follow the
  * symbols printed on the keys rather than their positions */
 static void x11_load_keymap(GuiWindow *win) {
-    win->syms_per_key = 1;
+    win->keymap_dirty = 0;
     int count = win->max_keycode - win->min_keycode + 1;
     if (count <= 0) return;
     uint32_t req[2] = { 101 | (2u << 16), (uint32_t)win->min_keycode | ((uint32_t)count << 8) }; /* GetKeyboardMapping */
     uint8_t rep[32], *body;
     size_t len;
     if (!x11_roundtrip_long(win, req, sizeof(req), rep, &body, &len)) return;
-    if (rep[1] > 0 && len >= (size_t)rep[1] * count * 4) {
+    if (rep[1] > 0 && len >= (size_t)rep[1] * (size_t)count * 4) {
         free(win->keymap);
         win->keymap = (uint32_t *)body;
         win->syms_per_key = rep[1];
     } else {
         free(body);
     }
+}
+
+void gui_sync(GuiWindow *win) {
+    if (win->mode == 1 && win->x11_fd >= 0 && win->keymap_dirty) x11_load_keymap(win);
 }
 
 /* MIT-SHM: frames go through memory shared with the server instead of through the
@@ -775,7 +836,8 @@ static void x11_after_connect(GuiWindow *win) {
 char *x11_dnd_fetch(GuiWindow *win) {
     if (!win->dnd_fetch) return NULL;
     win->dnd_fetch = 0;
-    uint32_t req[6] = { 20 | (1u << 8) | (6u << 16), gui_active_wid(win), win->xdnd_prop, 0 /* any type */, 0, 1u << 22 }; /* GetProperty, delete */
+    uint32_t wid = win->dnd_wid ? win->dnd_wid : gui_active_wid(win);
+    uint32_t req[6] = { 20 | (1u << 8) | (6u << 16), wid, win->xdnd_prop, 0 /* any type */, 0, 1u << 22 }; /* GetProperty, delete */
     uint8_t rep[32], *body;
     size_t len;
     char *list = NULL;
@@ -813,6 +875,10 @@ void gui_set_bar(GuiWindow *win, int on) {
     int fd = win->x11_fd, s = win->scale;
     g_mouse_x = g_mouse_y = -1;
     if (on) {
+        if (!win->mapped) {
+            x11_apply_shape(win);
+            win->mapped = 1;
+        }
         uint32_t tc[4] = { 40 | (4 << 16), win->wid, win->root, 0 }; /* TranslateCoordinates to the root */
         uint8_t rep[32];
         if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
@@ -850,7 +916,13 @@ void gui_set_bar(GuiWindow *win, int on) {
         x11_send(fd, map, sizeof(map));
     }
     g_bar_mode = on;
+    win->obscured = 0;
     g_full_repaint = 1;
+}
+
+int gui_is_visible(const GuiWindow *win) {
+    if (win->mode != 1) return 1;
+    return !win->mapped || !win->obscured;
 }
 
 /* The rectangles of the window that changed since the last frame: a 64 x 16 grid,
@@ -973,9 +1045,13 @@ void gui_present(GuiWindow *win) {
             win->shm_sent = now_seconds();
         }
     } else if (win->mode == 3) {
-        if (g_tui_buf[0]) {
-            fwrite(g_tui_buf, 1, strlen(g_tui_buf), stdout);
+        static char last_tui[8192];
+        if (g_tui_buf[0] && strcmp(g_tui_buf, last_tui) != 0) {
+            size_t len = strlen(g_tui_buf);
+            fwrite(g_tui_buf, 1, len, stdout);
             fflush(stdout);
+            if (len < sizeof(last_tui)) memcpy(last_tui, g_tui_buf, len + 1);
+            else last_tui[0] = '\0';
         }
     }
 }
@@ -989,18 +1065,30 @@ int gui_fd(const GuiWindow *win) {
 
 void gui_poll(GuiWindow *win) {
     if (win->mode == 1) {
+        if (win->x11_fd < 0) return;
         for (;;) {
             ssize_t r = recv(win->x11_fd, win->inbuf + win->inlen,
-                             sizeof(win->inbuf) - win->inlen, MSG_DONTWAIT);
-            if (r == 0) { input_push(5); break; }
-            if (r < 0) break;
+                             sizeof(win->inbuf) - (size_t)win->inlen, MSG_DONTWAIT);
+            if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                close(win->x11_fd);
+                win->x11_fd = -1;
+                input_push(5);
+                break;
+            }
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
             win->inlen += (int)r;
             int off = 0;
             for (; off + 32 <= win->inlen; off += 32) x11_handle_event(win, win->inbuf + off);
-            memmove(win->inbuf, win->inbuf + off, win->inlen - off);
+            memmove(win->inbuf, win->inbuf + off, (size_t)(win->inlen - off));
             win->inlen -= off;
         }
-        if (win->syms_per_key < 0) x11_load_keymap(win);
+        if (g_dnd_over && now_seconds() - win->dnd_seen > 2.0) {
+            g_dnd_over = 0;
+            win->dnd_source = 0;
+        }
     } else if (win->mode == 3) {
         char ch;
         ssize_t r;
@@ -1016,32 +1104,35 @@ void gui_poll(GuiWindow *win) {
                 }
                 continue;
             }
-            if (ch == ' ') input_push(1);
-            else if (ch == 'o' || ch == 'O') input_push(6);
-            else if (ch == 'a' || ch == 'A') input_push(3);
-            else if (ch == 'd' || ch == 'D') input_push(4);
-            else if (ch == 'p' || ch == 'P') input_push(40);
-            else if (ch == 'n' || ch == 'N') input_push(41);
+            if (ch == ' ') input_push(ACT_PLAY_PAUSE);
+            else if (ch == 'o' || ch == 'O') input_push(ACT_OPEN_FILE);
+            else if (ch == 'a' || ch == 'A') input_push(ACT_SEEK_BACK);
+            else if (ch == 'd' || ch == 'D') input_push(ACT_SEEK_FWD);
+            else if (ch == 'p' || ch == 'P') input_push(ACT_PREV);
+            else if (ch == 'n' || ch == 'N') input_push(ACT_NEXT);
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
+            else if (ch == 'v' || ch == 'V') toggle_mute();
+            else if (ch == 'g' || ch == 'G') input_push(ACT_REPLAYGAIN);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();
-            else if (ch == 'z' || ch == 'Z') input_push(60);
-            else if (ch == 'b' || ch == 'B') input_push(61);
-            else if (ch == '[') input_push(62);
-            else if (ch == ']') input_push(63);
-            else if (ch == 'x' || ch == 'X') input_push(64);
-            else if (ch == 'q' || ch == 'Q') input_push(5);
+            else if (ch == 'z' || ch == 'Z') input_push(ACT_SLEEP);
+            else if (ch == 'b' || ch == 'B') input_push(ACT_AB_LOOP);
+            else if (ch == '[') input_push(ACT_SLOWER);
+            else if (ch == ']') input_push(ACT_FASTER);
+            else if (ch == 'x' || ch == 'X') input_push(ACT_XFADE);
+            else if (ch == 'q' || ch == 'Q') input_push(ACT_QUIT);
         }
         if (r == 0) win->stdin_eof = 1;
     }
 }
 void gui_close(GuiWindow *win) {
-    if (win->mode == 1 && win->x11_fd >= 0) close(win->x11_fd);
+    if (win->mode == 1 && win->x11_fd >= 0) { close(win->x11_fd); win->x11_fd = -1; }
     if (win->mode == 3) {
         printf("\033[0m\033[?25h\n");
-        fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
-        tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
+        fflush(stdout);
+        if (win->orig_stdin_flags >= 0) fcntl(STDIN_FILENO, F_SETFL, win->orig_stdin_flags);
+        if (win->have_term) tcsetattr(STDIN_FILENO, TCSANOW, &win->orig_term);
     }
     if (win->shm_mem) shmdt(win->shm_mem);
     free(win->keymap);

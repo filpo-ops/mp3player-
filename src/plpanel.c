@@ -17,6 +17,9 @@ int g_pl_filtering = 0;
 int *g_pl_matches = NULL;
 int g_pl_matched_n = 0;
 int g_pl_sel = -1;
+static int g_pl_matches_cap = 0;
+static uint64_t g_pl_last_rev = UINT64_MAX;
+static char g_pl_last_filter[64] = "";
 
 void pl_select_current(void) {
     g_pl_sel = g_pl_matched_n > 0 ? 0 : -1;
@@ -25,22 +28,30 @@ void pl_select_current(void) {
 }
 
 void pl_update_filter(void) {
-    if (!g_pl_matches || g_pl.cap > 0) {
-        int cap = g_pl.cap ? g_pl.cap : 128;
+    int need = g_pl.n > 0 ? g_pl.n : 1;
+    if (!g_pl_matches || need > g_pl_matches_cap) {
+        int cap = g_pl_matches_cap ? g_pl_matches_cap : 128;
+        while (cap < need) cap *= 2;
         int *grown = (int *)realloc(g_pl_matches, sizeof(int) * (size_t)cap);
-        if (grown) g_pl_matches = grown;
+        if (grown) {
+            g_pl_matches = grown;
+            g_pl_matches_cap = cap;
+        }
     }
     g_pl_matched_n = 0;
-    if (!g_pl_matches) return;
+    if (!g_pl_matches || g_pl_matches_cap <= 0) return;
+    int lim = g_pl.n < g_pl_matches_cap ? g_pl.n : g_pl_matches_cap;
     if (!g_pl_filter[0]) {
-        for (int i = 0; i < g_pl.n; i++) g_pl_matches[g_pl_matched_n++] = i;
+        for (int i = 0; i < lim; i++) g_pl_matches[g_pl_matched_n++] = i;
     } else {
-        for (int i = 0; i < g_pl.n; i++) {
+        for (int i = 0; i < lim; i++) {
             if (strcasestr(g_pl.it[i].label, g_pl_filter) || strcasestr(g_pl.it[i].path, g_pl_filter)) {
                 g_pl_matches[g_pl_matched_n++] = i;
             }
         }
     }
+    g_pl_last_rev = g_pl.rev;
+    snprintf(g_pl_last_filter, sizeof(g_pl_last_filter), "%s", g_pl_filter);
     int top = g_pl_matched_n - PL_ROWS;
     if (g_pl.scroll > top) g_pl.scroll = top;
     if (g_pl.scroll < 0) g_pl.scroll = 0;
@@ -64,7 +75,12 @@ void gui_playlist(int cur_sec) {
         else unknown = 1;
     }
     fmt_time(len, sizeof(len), (int)total);
-    pl_update_filter();
+    int filter_changed = strcmp(g_pl_filter, g_pl_last_filter) != 0;
+    int need_refilter = !g_pl_matches || filter_changed ||
+        (g_pl.rev != g_pl_last_rev && (g_pl_filter[0] || g_pl_matched_n != g_pl.n));
+    if (need_refilter) pl_update_filter();
+    else if (g_pl.rev != g_pl_last_rev) g_pl_last_rev = g_pl.rev;
+    if (g_pl.scroll < 0) g_pl.scroll = 0;
 
     if (g_pl_filtering || g_pl_filter[0]) {
         double now = now_seconds();

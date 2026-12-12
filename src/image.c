@@ -2,7 +2,8 @@
 #include "image.h"
 #include "gui.h"
 
-#define IMG_MAX_PIXELS (24 * 1024 * 1024)
+#define IMG_MAX_PIXELS (16u * 1024u * 1024u)
+#define IMG_MAX_WORK   (64u * 1024u * 1024u)
 
 /* ---- JPEG: baseline and progressive, Huffman coded, 8 bits per sample ---- */
 
@@ -119,7 +120,7 @@ static int jpeg_sof(Jpeg *j, const uint8_t *d, size_t n) {
     j->w = (int)be16(d + 3);
     j->nc = d[5];
     if (j->w < 1 || j->h < 1 || (j->nc != 1 && j->nc != 3 && j->nc != 4) || n < (size_t)6 + j->nc * 3) return 0;
-    if ((long)j->w * j->h > IMG_MAX_PIXELS) return 0;
+    if ((uint64_t)j->w * (uint64_t)j->h > IMG_MAX_PIXELS) return 0;
     j->hmax = j->vmax = 1;
     for (int i = 0; i < j->nc; i++) {
         JComp *c = &j->c[i];
@@ -132,6 +133,12 @@ static int jpeg_sof(Jpeg *j, const uint8_t *d, size_t n) {
         if (c->v > j->vmax) j->vmax = c->v;
     }
     int mw = (j->w + 8 * j->hmax - 1) / (8 * j->hmax), mh = (j->h + 8 * j->vmax - 1) / (8 * j->vmax);
+    uint64_t work_bytes = (uint64_t)j->w * (uint64_t)j->h * 3;
+    for (int i = 0; i < j->nc; i++) {
+        uint64_t blocks = (uint64_t)(mw * j->c[i].h) * (uint64_t)(mh * j->c[i].v);
+        work_bytes += blocks * 64 * (sizeof(int16_t) + sizeof(uint8_t));
+    }
+    if (work_bytes > IMG_MAX_WORK) return 0;
     for (int i = 0; i < j->nc; i++) {
         JComp *c = &j->c[i];
         free(c->coef);
@@ -290,7 +297,7 @@ static int jpeg_scan(Jpeg *j, const uint8_t *d, size_t n) {
                 size_t q = j->pos;
                 while (q + 1 < j->len && !(j->p[q] == 0xFF && j->p[q + 1] != 0 && j->p[q + 1] != 0xFF)) q++;
                 if (q + 1 < j->len && j->p[q + 1] >= 0xD0 && j->p[q + 1] <= 0xD7) j->pos = q + 2;
-                else { j->pos = q; j->marker = 1; }
+                else { j->pos = q; j->marker = 1; return 1; }
             }
         }
     }
@@ -298,8 +305,9 @@ static int jpeg_scan(Jpeg *j, const uint8_t *d, size_t n) {
 }
 
 uint8_t clamp8(float v) {
-    int i = (int)lrintf(v);
-    return (uint8_t)(i < 0 ? 0 : i > 255 ? 255 : i);
+    if (!isfinite(v) || v <= 0.0f) return 0;
+    if (v >= 255.0f) return 255;
+    return (uint8_t)lrintf(v);
 }
 
 /* Inverse DCT of one block (the AAN floating point factorization) to 8 x 8 samples */
@@ -605,7 +613,7 @@ uint8_t *png_decode(const uint8_t *p, size_t len, int *out_w, int *out_h) {
     int w = 0, h = 0, depth = 0, ctype = 0, interlace = 0, n_pal = 0, n_trns = 0;
     const uint8_t *pal = NULL, *trns = NULL;
     uint8_t *idat = NULL, *raw = NULL, *rgb = NULL;
-    size_t idat_len = 0, pos = 8;
+    size_t idat_len = 0, idat_cap = 0, pos = 8;
     int have_hdr = 0;
     while (pos + 12 <= len) {
         size_t n = be32(p + pos);
@@ -625,9 +633,15 @@ uint8_t *png_decode(const uint8_t *p, size_t len, int *out_w, int *out_h) {
             trns = d;
             n_trns = (int)n;
         } else if (!memcmp(type, "IDAT", 4)) {
-            uint8_t *grown = (uint8_t *)realloc(idat, idat_len + n + 1);
-            if (!grown) goto fail;
-            idat = grown;
+            if (n > (64u << 20) || idat_len > (64u << 20) - n) goto fail;
+            if (idat_len + n + 1 > idat_cap) {
+                size_t cap = idat_cap ? idat_cap : 4096;
+                while (cap < idat_len + n + 1) cap *= 2;
+                uint8_t *grown = (uint8_t *)realloc(idat, cap);
+                if (!grown) goto fail;
+                idat = grown;
+                idat_cap = cap;
+            }
             memcpy(idat + idat_len, d, n);
             idat_len += n;
         } else if (!memcmp(type, "IEND", 4)) {
@@ -636,16 +650,18 @@ uint8_t *png_decode(const uint8_t *p, size_t len, int *out_w, int *out_h) {
         pos += n + 12;
     }
     int chans = (ctype == 0 || ctype == 3) ? 1 : (ctype == 2) ? 3 : (ctype == 4) ? 2 : (ctype == 6) ? 4 : 0;
-    if (!have_hdr || !chans || !idat || interlace > 1 || w < 1 || h < 1 || (long)w * h > IMG_MAX_PIXELS) goto fail;
+    if (!have_hdr || !chans || !idat || interlace > 1 || w < 1 || h < 1 || (uint64_t)w * (uint64_t)h > IMG_MAX_PIXELS) goto fail;
     if (depth != 1 && depth != 2 && depth != 4 && depth != 8 && depth != 16) goto fail;
     if ((ctype == 3 && (depth > 8 || !pal)) || ((ctype == 2 || ctype == 4 || ctype == 6) && depth < 8)) goto fail;
     int bits = chans * depth, bpp = (bits + 7) / 8;
     /* The raw size of all passes */
-    size_t raw_len = 0;
+    uint64_t raw_len64 = 0;
     for (int ps = 0; ps < (interlace ? 7 : 1); ps++) {
         int pw = interlace ? (w - PX[ps] + DX[ps] - 1) / DX[ps] : w, ph = interlace ? (h - PY[ps] + DY[ps] - 1) / DY[ps] : h;
-        if (pw > 0 && ph > 0) raw_len += ((size_t)(pw * (size_t)bits + 7) / 8 + 1) * ph;
+        if (pw > 0 && ph > 0) raw_len64 += (((uint64_t)pw * (uint64_t)bits + 7) / 8 + 1) * (uint64_t)ph;
     }
+    if (raw_len64 == 0 || raw_len64 + (uint64_t)w * (uint64_t)h * 3 > IMG_MAX_WORK) goto fail;
+    size_t raw_len = (size_t)raw_len64;
     raw = (uint8_t *)malloc(raw_len);
     rgb = (uint8_t *)malloc((size_t)w * h * 3);
     if (!raw || !rgb || inflate_zlib(idat, idat_len, raw, raw_len) != raw_len) goto fail;

@@ -6,44 +6,60 @@ static void rs_init(Resampler *r, int channels, int from, int to) {
     memset(r, 0, sizeof(*r));
     r->channels = channels;
     r->step = (double)from / to;
+    /* Scale tap count with decimation factor so 192/384 kHz -> 48 kHz keeps a sharp cutoff */
+    int dec = (from > to) ? (from + to - 1) / to : 1;
+    int taps = 32 * dec;
+    if (taps > RS_MAX_TAPS) taps = RS_MAX_TAPS;
+    taps = (taps + 1) & ~1; /* even */
+    r->taps = taps;
+    int half = taps / 2;
     double fc = 0.46 * (to < from ? (double)to / from : 1.0); /* cutoff, cycles per input sample */
     for (int p = 0; p < RS_PHASES; p++) {
         double sum = 0.0;
-        for (int j = 0; j < RS_TAPS; j++) {
-            double t = j - (RS_TAPS / 2 - 1) - (double)p / RS_PHASES;
+        for (int j = 0; j < taps; j++) {
+            double t = j - (half - 1) - (double)p / RS_PHASES;
             double sinc = (t == 0.0) ? 2.0 * fc : sin(2.0 * M_PI * fc * t) / (M_PI * t);
-            double win = 0.42 + 0.5 * cos(M_PI * t / (RS_TAPS / 2)) + 0.08 * cos(2.0 * M_PI * t / (RS_TAPS / 2));
+            double win = 0.42 + 0.5 * cos(M_PI * t / half) + 0.08 * cos(2.0 * M_PI * t / half);
             r->kernel[p][j] = (float)(sinc * win);
             sum += sinc * win;
         }
-        for (int j = 0; j < RS_TAPS; j++) r->kernel[p][j] = (float)(r->kernel[p][j] / sum);
+        for (int j = 0; j < taps; j++) r->kernel[p][j] = (float)((double)r->kernel[p][j] / sum);
     }
-    r->len = RS_TAPS / 2 - 1; /* history of silence before the first sample */
+    r->len = half - 1; /* history of silence before the first sample */
     r->pos = r->len;
 }
 
-/* Feed n interleaved samples (n <= 1152); emits through the MP3 encoder */
+/* Feed n interleaved samples (n <= 1152); emits batched frames through the MP3 encoder */
 static void rs_push(Resampler *r, const float *in, int n, Mp3Enc *e) {
+    int taps = r->taps, half = taps / 2;
     for (int i = 0; i < n; i++)
         for (int c = 0; c < r->channels; c++) r->hist[c][r->len + i] = in[i * r->channels + c];
     r->len += n;
-    float out[2];
-    while ((int)r->pos + RS_TAPS / 2 + 1 < r->len) {
+    float out[256 * 2];
+    int out_n = 0;
+    while ((int)r->pos + half + 1 < r->len) {
         int base = (int)r->pos;
         const float *k = r->kernel[(int)((r->pos - base) * RS_PHASES)];
         for (int c = 0; c < r->channels; c++) {
-            const float *h = &r->hist[c][base - (RS_TAPS / 2 - 1)];
+            const float *h = &r->hist[c][base - (half - 1)];
             float sum = 0.0f;
-            for (int j = 0; j < RS_TAPS; j++) sum += h[j] * k[j];
-            out[c] = sum;
+            for (int j = 0; j < taps; j++) sum += h[j] * k[j];
+            out[out_n * r->channels + c] = sum;
         }
-        mp3enc_push(e, out, 1);
+        if (++out_n == 256) {
+            mp3enc_push(e, out, out_n);
+            out_n = 0;
+        }
         r->pos += r->step;
     }
-    int drop = (int)r->pos - (RS_TAPS / 2 - 1);
-    for (int c = 0; c < r->channels; c++) memmove(r->hist[c], r->hist[c] + drop, sizeof(float) * (size_t)(r->len - drop));
-    r->len -= drop;
-    r->pos -= drop;
+    if (out_n > 0) mp3enc_push(e, out, out_n);
+    int drop = (int)r->pos - (half - 1);
+    if (drop > 0) {
+        if (drop > r->len) drop = r->len;
+        for (int c = 0; c < r->channels; c++) memmove(r->hist[c], r->hist[c] + drop, sizeof(float) * (size_t)(r->len - drop));
+        r->len -= drop;
+        r->pos -= drop;
+    }
 }
 
 static size_t riff_info(uint8_t *p, const Writer *w) {
@@ -146,6 +162,8 @@ static void write_flac_meta(const Writer *w) {
     for (int k = 0; k < count; k++) vc_body += 4 + strlen(keys[k]) + strlen(vals[k]);
     int has_vc = count > 0 && vc_body <= 0xFFFFFFu;
     int has_art = w->art && w->art_len > 2 && w->art_len <= 0xFFFFFFu - 64;
+    uint8_t *vc = has_vc ? (uint8_t *)malloc(4 + vc_body) : NULL;
+    if (!vc) has_vc = 0;
 
     uint8_t head[8 + 34];
     memcpy(head, "fLaC", 4);
@@ -155,26 +173,23 @@ static void write_flac_meta(const Writer *w) {
     fwrite(head, 1, sizeof(head), w->f);
 
     if (has_vc) {
-        uint8_t *vc = (uint8_t *)malloc(4 + vc_body);
-        if (vc) {
-            size_t n = 4;
-            put_le32(vc + n, sizeof(VENDOR) - 1);
-            memcpy(vc + n + 4, VENDOR, sizeof(VENDOR) - 1);
-            n += 4 + sizeof(VENDOR) - 1;
-            put_le32(vc + n, (uint32_t)count);
-            n += 4;
-            for (int k = 0; k < count; k++) {
-                size_t kl = strlen(keys[k]), vl = strlen(vals[k]);
-                put_le32(vc + n, (uint32_t)(kl + vl));
-                memcpy(vc + n + 4, keys[k], kl);
-                memcpy(vc + n + 4 + kl, vals[k], vl);
-                n += 4 + kl + vl;
-            }
-            vc[0] = (uint8_t)((has_art ? 0x00 : 0x80) | 4); /* VORBIS_COMMENT */
-            vc[1] = (uint8_t)(vc_body >> 16); vc[2] = (uint8_t)(vc_body >> 8); vc[3] = (uint8_t)vc_body;
-            fwrite(vc, 1, n, w->f);
-            free(vc);
+        size_t n = 4;
+        put_le32(vc + n, sizeof(VENDOR) - 1);
+        memcpy(vc + n + 4, VENDOR, sizeof(VENDOR) - 1);
+        n += 4 + sizeof(VENDOR) - 1;
+        put_le32(vc + n, (uint32_t)count);
+        n += 4;
+        for (int k = 0; k < count; k++) {
+            size_t kl = strlen(keys[k]), vl = strlen(vals[k]);
+            put_le32(vc + n, (uint32_t)(kl + vl));
+            memcpy(vc + n + 4, keys[k], kl);
+            memcpy(vc + n + 4 + kl, vals[k], vl);
+            n += 4 + kl + vl;
         }
+        vc[0] = (uint8_t)((has_art ? 0x00 : 0x80) | 4); /* VORBIS_COMMENT */
+        vc[1] = (uint8_t)(vc_body >> 16); vc[2] = (uint8_t)(vc_body >> 8); vc[3] = (uint8_t)vc_body;
+        fwrite(vc, 1, n, w->f);
+        free(vc);
     }
     if (has_art) {
         const char *mime = (w->art[0] == 0xFF && w->art[1] == 0xD8) ? "image/jpeg" : "image/png";
@@ -205,6 +220,7 @@ static void writer_free_meta(Writer *w) {
 int writer_open_meta(Writer *w, const char *path, int format, int channels, int rate, int bits,
                      int kbps, const WriterMeta *meta) {
     memset(w, 0, sizeof(*w));
+    w->dither = 0x13579BDFu;
     w->format = format;
     w->channels = channels;
     w->sample_rate = rate;
@@ -236,8 +252,20 @@ int writer_open_meta(Writer *w, const char *path, int format, int channels, int 
             rs_init(w->rs, channels, rate, to);
         }
     }
+    if (format == FMT_FLAC && (rate < 1 || rate > 655350)) { writer_free_meta(w); return 0; }
     w->f = fopen(path, "wb");
     if (!w->f) { free(w->mp3); free(w->rs); writer_free_meta(w); return 0; }
+    if (format == FMT_MP3) {
+        WriterMeta m = {
+            .title = w->song, .artist = w->artist, .album = w->album, .track_no = w->track_no,
+            .has_replay_gain = w->has_replay_gain, .has_replay_peak = w->has_replay_peak,
+            .replay_gain = w->replay_gain, .replay_peak = w->replay_peak,
+            .has_album_gain = w->has_album_gain, .has_album_peak = w->has_album_peak,
+            .album_gain = w->album_gain, .album_peak = w->album_peak,
+            .lyrics = w->lyrics, .art = w->art, .art_len = w->art_len
+        };
+        mp3enc_begin(w->mp3, w->f, &m);
+    }
     if (format == FMT_WAV || format == FMT_AIFF) pcm_header(w);
     if (format == FMT_FLAC) {
         w->flac = (FlacEnc *)calloc(1, sizeof(FlacEnc));
@@ -265,14 +293,31 @@ int32_t to16(int32_t v) {
     return (v > 32767) ? 32767 : (v < -32768) ? -32768 : v;
 }
 
+/* 24-bit -> 16-bit with TPDF dither when sub-16-bit precision is present (leaving
+ * already-16-bit samples bit-exact for lossless 16->16 transcodes) */
+static int32_t to16_dither(Writer *w, int32_t v) {
+    if ((v & 0xFF) == 0) {
+        int32_t s = v >> 8;
+        return (s > 32767) ? 32767 : (s < -32768) ? -32768 : s;
+    }
+    w->dither = w->dither * 1664525u + 1013904223u;
+    int32_t r1 = (int32_t)(w->dither >> 24);
+    w->dither = w->dither * 1664525u + 1013904223u;
+    int32_t r2 = (int32_t)(w->dither >> 24);
+    int32_t s = (v + r1 - r2 + 128) >> 8;
+    return (s > 32767) ? 32767 : (s < -32768) ? -32768 : s;
+}
+
 /* n samples per channel, interleaved, 24-bit */
 void writer_push(Writer *w, const int32_t *pcm, int n) {
     int ch = w->channels;
     if (w->format == FMT_WAV || w->format == FMT_AIFF) {
+        uint64_t next_bytes = (uint64_t)(w->samples + n) * (uint64_t)ch * (uint64_t)(w->bits / 8);
+        if (next_bytes > 0xFFFF0000ULL) { w->overflow = 1; return; }
         uint8_t out[1152 * 2 * 3];
         size_t k = 0;
         for (int i = 0; i < n * ch; i++) {
-            int32_t v = (w->bits == 16) ? to16(pcm[i]) : pcm[i];
+            int32_t v = (w->bits == 16) ? to16_dither(w, pcm[i]) : pcm[i];
             for (int b = 0; b < w->bits / 8; b++) {
                 int shift = (w->format == FMT_WAV) ? 8 * b : w->bits - 8 - 8 * b;
                 out[k++] = (uint8_t)(v >> shift);
@@ -283,7 +328,7 @@ void writer_push(Writer *w, const int32_t *pcm, int n) {
         FlacEnc *e = w->flac;
         for (int i = 0; i < n; i++) {
             for (int c = 0; c < ch; c++) {
-                int32_t v = (w->bits == 16) ? to16(pcm[i * ch + c]) : pcm[i * ch + c];
+                int32_t v = (w->bits == 16) ? to16_dither(w, pcm[i * ch + c]) : pcm[i * ch + c];
                 uint8_t le[3] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16) };
                 md5_update(&e->md5, le, (size_t)w->bits / 8); /* the signature covers little-endian samples */
                 e->in[c][e->fill] = v;
@@ -301,25 +346,26 @@ void writer_push(Writer *w, const int32_t *pcm, int n) {
 
 /* Finish the file: flush encoders and patch headers; 1 when it was all written */
 int writer_close(Writer *w) {
+    int seek_ok = 1;
     if (w->format == FMT_WAV || w->format == FMT_AIFF) {
-        long bytes = w->samples * w->channels * (w->bits / 8);
+        uint64_t bytes = (uint64_t)w->samples * (uint64_t)w->channels * (uint64_t)(w->bits / 8);
         if (bytes & 1) fputc(0, w->f);
-        fseek(w->f, 0, SEEK_SET);
-        pcm_header(w);
+        if (fseek(w->f, 0, SEEK_SET) == 0) pcm_header(w);
+        else seek_ok = 0;
     } else if (w->format == FMT_FLAC) {
         flac_frame(w->flac, w->f);
         uint8_t info[34];
         flac_streaminfo(w->flac, info);
         md5_final(&w->flac->md5, info + 18);
-        fseek(w->f, 8, SEEK_SET);
-        fwrite(info, 1, sizeof(info), w->f);
+        if (fseek(w->f, 8, SEEK_SET) == 0) fwrite(info, 1, sizeof(info), w->f);
+        else seek_ok = 0;
         free(w->flac->bw.buf);
         free(w->flac);
     } else {
         if (w->rs) {
-            float silence[RS_TAPS * 2];
+            float silence[RS_MAX_TAPS * 2];
             memset(silence, 0, sizeof(silence));
-            rs_push(w->rs, silence, RS_TAPS, w->mp3);
+            rs_push(w->rs, silence, w->rs->taps, w->mp3);
             free(w->rs);
         }
         WriterMeta m = {
@@ -334,7 +380,7 @@ int writer_close(Writer *w) {
         free(w->mp3);
     }
     writer_free_meta(w);
-    int ok = !ferror(w->f);
+    int ok = seek_ok && !w->overflow && !ferror(w->f);
     return (fclose(w->f) == 0) && ok;
 }
 

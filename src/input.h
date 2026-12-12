@@ -5,14 +5,39 @@
 #include "common.h"
 
 /* Actions input asks the main loop for, queued in order (0 when empty):
- * 1=Pause, 3=Back 5 s, 4=Forward 5 s, 5=Quit, 6=OpenFile, 7=Toggle the top bar,
- * 8=Toggle the converter, 9=Converter button, 10+format=Pick output format,
- * 20+i=Pick MP3 bitrate, 30=Convert the playing track, 31=Convert chosen files,
- * 32=Choose files, 40=Previous track, 41=Next track, 50=Toggle the playlist,
- * 51=Clear it, 52=Add files to it, 53=Toggle the big cover,
- * 54=Save the playlist, 60=Sleep timer, 61=A-B loop, 62/63=Speed, 64=Crossfade,
  * 1000..1999=Seek (per mille), >=2000=Play list item (n - 2000),
  * <0=Remove list item (-n - 1) */
+enum {
+    ACT_PLAY_PAUSE = 1,
+    ACT_SEEK_BACK  = 3,
+    ACT_SEEK_FWD   = 4,
+    ACT_QUIT       = 5,
+    ACT_OPEN_FILE  = 6,
+    ACT_TOGGLE_BAR = 7,
+    ACT_TOGGLE_CONV = 8,
+    ACT_CONV_GO    = 9,
+    ACT_CONV_FMT   = 10, /* 10 + format */
+    ACT_CONV_KBPS  = 20, /* 20 + i */
+    ACT_CONV_SRC_TRACK = 30,
+    ACT_CONV_SRC_FILES = 31,
+    ACT_CONV_CHOOSE    = 32,
+    ACT_PREV       = 40,
+    ACT_NEXT       = 41,
+    ACT_TOGGLE_PL  = 50,
+    ACT_PL_CLEAR   = 51,
+    ACT_BIG_COVER  = 53,
+    ACT_PL_SAVE    = 54,
+    ACT_SLEEP      = 60,
+    ACT_AB_LOOP    = 61,
+    ACT_SLOWER     = 62,
+    ACT_FASTER     = 63,
+    ACT_XFADE      = 64,
+    ACT_PLAY       = 65,
+    ACT_PAUSE      = 66,
+    ACT_STOP       = 67,
+    ACT_REPLAYGAIN = 68,
+};
+
 void input_push(int action);
 int input_pop(void);
 

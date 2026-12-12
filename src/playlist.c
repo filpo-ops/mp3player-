@@ -34,6 +34,7 @@ void pl_clear(void) {
     g_pl.gap = 0;
     g_pl.order_n = 0;
     g_pl.scroll = 0;
+    g_pl.rev++;
 }
 
 int pl_append(const char *path) {
@@ -59,6 +60,7 @@ int pl_append(const char *path) {
     text_utf8((const uint8_t *)base, len, it->label, sizeof(it->label));
     g_pl.n++;
     g_pl.order_n = 0;
+    g_pl.rev++;
     return 1;
 }
 
@@ -92,17 +94,27 @@ static int name_qsort(const void *a, const void *b) {
     return name_cmp(*(char *const *)a, *(char *const *)b);
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 /* A file:// URL back to a path; 0 for anything else */
 int url_to_path(const char *url, size_t url_len, char *out, size_t max) {
-    if (url_len < 8 || strncmp(url, "file://", 7)) return 0;
-    const char *p = url + 7, *end = url + url_len;
-    while (p < end && *p != '/') p++; /* the host part, normally empty */
+    if (max < 2 || url_len < 8 || strncasecmp(url, "file://", 7)) return 0;
+    const char *host = url + 7, *end = url + url_len, *p = host;
+    while (p < end && *p != '/') p++; /* the host part: must be empty or "localhost" */
+    size_t hlen = (size_t)(p - host);
+    if (p == end || (hlen > 0 && !(hlen == 9 && !strncasecmp(host, "localhost", 9)))) return 0;
     size_t n = 0;
-    for (; p < end && n + 1 < max; p++) {
+    for (; p < end; p++) {
+        if (n + 1 >= max) { out[0] = '\0'; return 0; }
         if (*p == '%' && end - p >= 3) {
-            char hex[3] = { p[1], p[2], 0 }, *stop;
-            long v = strtol(hex, &stop, 16);
-            if (*stop == '\0' && v > 0) { out[n++] = (char)v; p += 2; continue; }
+            int hi = hex_val(p[1]), lo = hex_val(p[2]);
+            int v = (hi >= 0 && lo >= 0) ? (hi << 4 | lo) : -1;
+            if (v > 0) { out[n++] = (char)v; p += 2; continue; }
         }
         out[n++] = *p;
     }
@@ -156,7 +168,14 @@ static int resolve_path(const char *dir, const char *entry, char *path, size_t m
     path_tidy(path);
     struct stat st;
     if (stat(path, &st) != 0) {
-        for (char *p = path + (entry[0] == '/' ? 0 : strlen(dir)); *p; p++) if (*p == '\\') *p = '/';
+        char win[1024];
+        int wn = (entry[0] == '/') ? snprintf(win, sizeof(win), "%s", entry) : snprintf(win, sizeof(win), "%s/%s", dir, entry);
+        if (wn > 0 && (size_t)wn < sizeof(win)) {
+            size_t off = (entry[0] == '/') ? 0 : strlen(dir);
+            for (char *p = win + off; *p; p++) if (*p == '\\') *p = '/';
+            path_tidy(win);
+            if (strlen(win) < max) memcpy(path, win, strlen(win) + 1);
+        }
         if (stat(path, &st) != 0 && latin1_utf8(path, alt, sizeof(alt)) && stat(alt, &st) == 0 && strlen(alt) < max)
             memcpy(path, alt, strlen(alt) + 1);
     }
@@ -179,7 +198,7 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     } else if (!resolve_path(dir, entry, path, sizeof(path))) {
         return 0;
     }
-    int before = g_pl.n, added = pl_add_path(path, 1, count_only, level + 1);
+    int before = g_pl.n, added = pl_add_path(path, 0, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
         PlItem *it = &g_pl.it[before];
         if (label[0]) text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
@@ -200,20 +219,35 @@ static char *next_line(char **at) {
 
 /* A text file, whole, ending in a 0 byte; NULL if it cannot be read */
 static char *read_text(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    size_t cap = 1 << 16, len = 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return NULL; }
+    size_t cap = (st.st_size > 0 && st.st_size <= (16L << 20)) ? (size_t)st.st_size : (1u << 16);
+    if (cap < 4096) cap = 4096;
+    size_t len = 0;
     char *text = (char *)malloc(cap + 1);
-    for (size_t got; text && (got = fread(text + len, 1, cap - len, f)) > 0; ) {
-        len += got;
+    while (text) {
+        ssize_t got = read(fd, text + len, cap - len);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            free(text);
+            text = NULL;
+            break;
+        }
+        if (got == 0) break;
+        len += (size_t)got;
         if (len == cap) {
-            char *grown = (cap < (16u << 20)) ? (char *)realloc(text, cap * 2 + 1) : NULL;
+            if (cap >= (16u << 20)) break;
+            size_t ncap = cap * 2;
+            if (ncap > (16u << 20)) ncap = (16u << 20);
+            char *grown = (char *)realloc(text, ncap + 1);
             if (!grown) break;
             text = grown;
-            cap *= 2;
+            cap = ncap;
         }
     }
-    fclose(f);
+    close(fd);
     if (text) text[len] = '\0';
     return text;
 }
@@ -227,6 +261,24 @@ static void list_dir(const char *path, char *dir, size_t max) {
 
 static int add_cue(const char *path, int count_only, char ***refs, int *nrefs);
 
+typedef struct {
+    int id;
+    char *file;
+    char *title;
+    int secs;
+} PlsEntry;
+
+static int pls_parse_num(const char *s, const char *eq) {
+    if (s >= eq || *s < '0' || *s > '9') return -1;
+    long v = 0;
+    while (s < eq && *s >= '0' && *s <= '9') {
+        v = v * 10 + (*s++ - '0');
+        if (v > 1000000) return -1;
+    }
+    while (s < eq && (*s == ' ' || *s == '\t')) s++;
+    return (s == eq) ? (int)v : -1;
+}
+
 static int add_list(const char *path, int count_only, int level) {
     if (level > 4) return 0;   /* lists inside lists, but not without end */
     if (list_kind(path) == 3) return add_cue(path, count_only, NULL, NULL);
@@ -234,13 +286,15 @@ static int add_list(const char *path, int count_only, int level) {
     if (!text) return 0;
     char dir[1024];
     list_dir(path, dir, sizeof(dir));
-    char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line, label[256] = "", pending[1024] = "";
-    int added = 0, secs = -1, entry_no = -1;
+    char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line, label[256] = "";
+    int added = 0, secs = -1;
     if (list_kind(path) == 1) {
         while ((line = next_line(&at))) {
             if (!strncmp(line, "#EXTINF:", 8)) {
                 /* #EXTINF:seconds [attributes],label; quoted attributes may hold commas */
-                secs = atoi(line + 8);
+                char *endp = NULL;
+                long sv = strtol(line + 8, &endp, 10);
+                secs = (endp != line + 8 && sv >= 0 && sv < INT_MAX) ? (int)sv : -1;
                 int quoted = 0;
                 char *p = line + 8;
                 for (; *p && (quoted || *p != ','); p++) if (*p == '"') quoted = !quoted;
@@ -252,25 +306,49 @@ static int add_list(const char *path, int count_only, int level) {
             }
         }
     } else {
-        /* [playlist] with FileN=, TitleN= and LengthN= */
+        /* [playlist] with FileN=, TitleN= and LengthN= (in any grouping order) */
+        PlsEntry *ent = NULL;
+        int nent = 0, ecap = 0;
         while ((line = next_line(&at))) {
             while (*line == ' ' || *line == '\t') line++;
             char *eq = strchr(line, '=');
             if (!eq) continue;
-            int n = atoi(line + strcspn(line, "0123456789"));
-            if (!strncasecmp(line, "File", 4) && line[4] >= '0' && line[4] <= '9') {
-                if (pending[0]) added += list_entry(dir, pending, label, secs, count_only, level);
-                snprintf(pending, sizeof(pending), "%s", eq + 1);
-                label[0] = '\0';
-                secs = -1;
-                entry_no = n;
-            } else if (!strncasecmp(line, "Title", 5) && n == entry_no) {
-                snprintf(label, sizeof(label), "%s", eq + 1);
-            } else if (!strncasecmp(line, "Length", 6) && n == entry_no) {
-                secs = atoi(eq + 1);
+            int kind = 0, id = -1;
+            if (!strncasecmp(line, "File", 4))        { kind = 1; id = pls_parse_num(line + 4, eq); }
+            else if (!strncasecmp(line, "Title", 5))  { kind = 2; id = pls_parse_num(line + 5, eq); }
+            else if (!strncasecmp(line, "Length", 6)) { kind = 3; id = pls_parse_num(line + 6, eq); }
+            if (!kind || id < 0) continue;
+            int idx = -1;
+            for (int i = 0; i < nent; i++) if (ent[i].id == id) { idx = i; break; }
+            if (idx < 0) {
+                if (nent == ecap) {
+                    int nc = ecap ? ecap * 2 : 32;
+                    PlsEntry *grown = (PlsEntry *)realloc(ent, sizeof(PlsEntry) * (size_t)nc);
+                    if (!grown) break;
+                    ent = grown;
+                    ecap = nc;
+                }
+                idx = nent++;
+                ent[idx].id = id;
+                ent[idx].file = NULL;
+                ent[idx].title = NULL;
+                ent[idx].secs = -1;
+            }
+            if (kind == 1) ent[idx].file = eq + 1;
+            else if (kind == 2) ent[idx].title = eq + 1;
+            else if (kind == 3) {
+                char *endp = NULL;
+                long sv = strtol(eq + 1, &endp, 10);
+                if (endp != eq + 1 && sv >= 0 && sv < INT_MAX) ent[idx].secs = (int)sv;
             }
         }
-        if (pending[0]) added += list_entry(dir, pending, label, secs, count_only, level);
+        for (int i = 0; i < nent; i++) {
+            if (!ent[i].file) continue;
+            char fbuf[1024];
+            snprintf(fbuf, sizeof(fbuf), "%s", ent[i].file);
+            added += list_entry(dir, fbuf, ent[i].title ? ent[i].title : "", ent[i].secs, count_only, level);
+        }
+        free(ent);
     }
     free(text);
     return added;
@@ -393,7 +471,7 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
     PlCue album;
     memset(&album, 0, sizeof(album));
     CueTrack *tr = (CueTrack *)malloc(sizeof(CueTrack) * 100);
-    int n = 0, added = 0;
+    int n = 0, added = 0, skip_track = 0;
     char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line;
     while (tr && (line = next_line(&at))) {
         char *p = cue_word(line, word, sizeof(word));
@@ -407,9 +485,12 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
                 }
                 if (!refs) added += got;
                 n = 0;
+                skip_track = 0;
                 cue_word(p, word, sizeof(word));
                 if (!cue_file(dir, word, file, sizeof(file))) file[0] = '\0';
-            } else if (!strcasecmp(word, "TRACK") && n < 100) {
+            } else if (!strcasecmp(word, "TRACK")) {
+                if (n >= 100) { skip_track = 1; continue; }
+                skip_track = 0;
                 p = cue_word(p, num, sizeof(num));
                 cue_word(p, word, sizeof(word));
                 memset(&tr[n], 0, sizeof(CueTrack));
@@ -417,14 +498,18 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
                 tr[n].start = tr[n].pregap = -1;
                 tr[n].audio = !strcasecmp(word, "AUDIO");
                 n++;
-            } else if (!strcasecmp(word, "INDEX") && n > 0) {
+            } else if (!strcasecmp(word, "INDEX") && n > 0 && !skip_track) {
                 p = cue_word(p, num, sizeof(num));
                 cue_word(p, word, sizeof(word));
-                if (atoi(num) == 1) tr[n - 1].start = cue_time(word);
-                if (atoi(num) == 0) tr[n - 1].pregap = cue_time(word);
+                if (num[0] >= '0' && num[0] <= '9') {
+                    int idx_no = atoi(num);
+                    if (idx_no == 1) tr[n - 1].start = cue_time(word);
+                    else if (idx_no == 0) tr[n - 1].pregap = cue_time(word);
+                }
             }
         } else if (!strcasecmp(word, "TITLE") || !strcasecmp(word, "PERFORMER")) {
             /* before the first track the album's, after it the track's */
+            if (skip_track) continue;
             int title = !strcasecmp(word, "TITLE");
             cue_word(p, word, sizeof(word));
             if (n > 0) cue_copy(title ? tr[n - 1].title : tr[n - 1].performer, title ? sizeof(tr->title) : sizeof(tr->performer), word);
@@ -514,10 +599,13 @@ void pl_common_dir(char *out, size_t max) {
  * it, so the folder can move with them, the others by their whole path. Returns
  * the tracks written, or -1. */
 int pl_save_m3u(const char *path) {
-    char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return -1;
+    char tmp[1120];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, (long)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof(tmp)) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return -1; }
     const char *slash = strrchr(path, '/');
     size_t dlen = slash ? (size_t)(slash - path) : 0;
     int n = 0;
@@ -537,19 +625,17 @@ int pl_save_m3u(const char *path) {
         fprintf(f, "%s%s\n", dot, p);
         n++;
     }
-    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+    int bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
+    if (fclose(f) != 0 || bad || rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;
     }
     return n;
 }
 
-/* Add a file, or the audio files of a folder and (when deep) its subfolders in
- * name order; or what a playlist file or CUE sheet lists. M3U and PLS lists inside
- * folders are left out, as they name tracks the folder already gives; a CUE sheet
- * there comes as its tracks in place of the file it splits. With count_only
- * nothing changes. Returns the tracks found. */
-int pl_add_path(const char *path, int deep, int count_only, int level) {
+typedef struct { dev_t dev; ino_t ino; } DirId;
+
+static int pl_add_path_rec(const char *path, int deep, int count_only, int level, DirId *anc, int nanc) {
     struct stat st;
     if (stat(path, &st) != 0) return 0;
     if (S_ISREG(st.st_mode)) {
@@ -558,7 +644,11 @@ int pl_add_path(const char *path, int deep, int count_only, int level) {
         if (count_only) return 1;
         return pl_append(path);
     }
-    if (!S_ISDIR(st.st_mode) || level > 16) return 0;
+    if (!S_ISDIR(st.st_mode) || level > 16 || nanc >= 32) return 0;
+    for (int i = 0; i < nanc; i++)
+        if (anc[i].dev == st.st_dev && anc[i].ino == st.st_ino) return 0;
+    anc[nanc].dev = st.st_dev;
+    anc[nanc].ino = st.st_ino;
     DIR *d = opendir(path);
     if (!d) return 0;
     char **names = NULL;
@@ -595,7 +685,7 @@ int pl_add_path(const char *path, int deep, int count_only, int level) {
             for (int k = 0; k < nsplit && !is_split; k++) is_split = !strcmp(split[k], tidy);
             struct stat cs;
             if (stat(child, &cs) == 0 && ((S_ISREG(cs.st_mode) && (kind == 0 || kind == 3) && !is_split) || (deep && S_ISDIR(cs.st_mode))))
-                added += pl_add_path(child, deep, count_only, level + 1);
+                added += pl_add_path_rec(child, deep, count_only, level + 1, anc, nanc + 1);
         }
         free(names[i]);
     }
@@ -603,6 +693,11 @@ int pl_add_path(const char *path, int deep, int count_only, int level) {
     free(split);
     free(names);
     return added;
+}
+
+int pl_add_path(const char *path, int deep, int count_only, int level) {
+    DirId anc[32];
+    return pl_add_path_rec(path, deep, count_only, level, anc, 0);
 }
 
 int pl_find(const char *path) {
@@ -669,7 +764,7 @@ int pl_walk(int step, int ended, int commit) {
     for (int tries = 0; tries < g_pl.n * 2; tries++) {
         p += step;
         if (p >= g_pl.n) {
-            if (stop) return -1;
+            if (stop || !commit) return -1;
             pl_order_make(0);
             p = 0;
         } else if (p < 0) {
@@ -701,6 +796,7 @@ void pl_remove(int i) {
     memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
     g_pl.n--;
     g_pl.order_n = 0;
+    g_pl.rev++;
     if (g_pl.cur == i) { g_pl.cur = -1; g_pl.gap = i; }
     else if (g_pl.cur > i) g_pl.cur--;
     else if (g_pl.cur < 0 && g_pl.gap > i) g_pl.gap--;
@@ -728,22 +824,26 @@ void pl_set_folder(const char *file) {
 
 /* Keep the current track in view */
 void pl_show_current(void) {
-    if (g_pl.cur >= 0 && (g_pl.cur < g_pl.scroll || g_pl.cur >= g_pl.scroll + 10)) g_pl.scroll = g_pl.cur - 4;
+    if (g_pl.cur >= 0 && (g_pl.cur < g_pl.scroll || g_pl.cur >= g_pl.scroll + 10)) {
+        g_pl.scroll = g_pl.cur - 4;
+        if (g_pl.scroll < 0) g_pl.scroll = 0;
+    }
 }
 
 /* Fill in an item's tags and length without reading the whole file: mapping it
  * brings in only the pages that are touched */
 void pl_probe(PlItem *it) {
     it->probed = 1;
-    int fd = open(it->path, O_RDONLY | O_CLOEXEC);
+    int fd = open(it->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
-    void *map = (fstat(fd, &st) == 0 && st.st_size >= 16)
+    void *map = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16)
         ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
     close(fd);
     if (map == MAP_FAILED) return;
     static Track t;
     memset(&t, 0, sizeof(t));
+    t.probe_only = 1;
     t.buf = (uint8_t *)map;
     t.size = (size_t)st.st_size;
     const uint8_t *b = t.buf;
@@ -757,15 +857,14 @@ void pl_probe(PlItem *it) {
             pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
         }
         if (pos == 0 && !memcmp(b, "OggS", 4)) {
-            int rate, channels;
-            long total;
-            const uint8_t *comments;
-            size_t comments_len;
-            VorbisDec *v = vorbis_open(b, size, &rate, &channels, &total, &comments, &comments_len);
-            if (v) {
+            int rate = 0;
+            long total = 0;
+            uint8_t *comments = NULL;
+            size_t comments_len = 0;
+            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len)) {
                 seconds = total / rate;
                 if (comments) flac_comments(&t, comments, comments_len);
-                vorbis_close(v);
+                free(comments);
             }
         } else if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
             pos += 4;
@@ -805,9 +904,10 @@ void pl_probe(PlItem *it) {
         if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
     } else {
         if (seconds >= 0) it->secs = (int)seconds;
-        if (t.song[0] && t.artist[0]) snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song);
-        else if (t.song[0])           snprintf(it->label, sizeof(it->label), "%s", t.song);
+        if (t.song[0] && t.artist[0]) { snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song); g_pl.rev++; }
+        else if (t.song[0])           { snprintf(it->label, sizeof(it->label), "%s", t.song); g_pl.rev++; }
     }
+    tags_free(&t.tags);
     free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
     free(t.lyrics);
     munmap(map, size);

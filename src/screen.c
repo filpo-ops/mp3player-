@@ -1,5 +1,6 @@
 /* The two frames the window shows: the full player and the mini bar, drawn from the playback state */
 #include "screen.h"
+#include <stdarg.h>
 #include "pixel_art.h"
 #include "art.h"
 #include "browser.h"
@@ -17,20 +18,28 @@
 
 typedef struct { int16_t x, y; uint8_t phase, big; } GuiStar;
 
+static void append_fmt(char *out, size_t *n, size_t max, const char *fmt, ...) {
+    if (*n + 1 >= max) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(out + *n, max - *n, fmt, ap);
+    va_end(ap);
+    if (w > 0) *n += ((size_t)w < max - *n) ? (size_t)w : (max - *n - 1);
+}
+
 /* The listening modes that are on, for the title bar ("" when none): "// SLEEP 29M" */
 static void modes_text(char *out, size_t max) {
     size_t n = 0;
     out[0] = '\0';
     if (g_eng.sleep_at > 0) {
         int left = (int)ceil((g_eng.sleep_at - now_seconds()) / 60.0);
-        n += (size_t)snprintf(out + n, max - n, "%sSLEEP %dM", n ? "  " : "// ", left > 0 ? left : 0);
+        append_fmt(out, &n, max, "%sSLEEP %dM", n ? "  " : "// ", left > 0 ? left : 0);
     } else if (g_eng.sleep_end) {
-        n += (size_t)snprintf(out + n, max - n, "%sSLEEP AT END", n ? "  " : "// ");
+        append_fmt(out, &n, max, "%sSLEEP AT END", n ? "  " : "// ");
     }
-    if (g_eng.speed_step) n += (size_t)snprintf(out + n, max - n, "%s%gX", n ? "  " : "// ", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
-    if (g_eng.xfade) n += (size_t)snprintf(out + n, max - n, "%sFADE %dS", n ? "  " : "// ", g_eng.xfade);
-    if (g_eng.loop_state) n += (size_t)snprintf(out + n, max - n, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
-    (void)n;
+    if (g_eng.speed_step) append_fmt(out, &n, max, "%s%gX", n ? "  " : "// ", TEMPO_SPEED[TEMPO_NORMAL + g_eng.speed_step]);
+    if (g_eng.xfade) append_fmt(out, &n, max, "%sFADE %dS", n ? "  " : "// ", g_eng.xfade);
+    if (g_eng.loop_state) append_fmt(out, &n, max, "%s%s", n ? "  " : "// ", g_eng.loop_state == 2 ? "A-B" : "A-");
 }
 
 /* How far into its file the track is, in seconds: synced lyrics are timed from
@@ -50,7 +59,12 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
                              int cur_frame, int total_frames, int paused, int picking) {
     static GuiStar stars[110];
     static int16_t trace[3][160]; /* oscilloscope, newest first: older traces fade out */
+    static uint32_t bg_cache[GUI_W * GUI_H];
+    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
+    static int earth_step = -1;
+    static double anim_time = 0.0, last_wall = 0.0;
     static int ready;
+    const int ox = PANEL_X, oy = PANEL_Y;
     if (!ready) {
         ready = 1;
         uint32_t seed = 0x2077u;
@@ -66,27 +80,33 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
             for (int j = 0; j < 160; j++) trace[i][j] = (int16_t)(PANEL_Y + 191);
         art_dish();
         art_ground();
+        /* Render static base layer once: shadow, metallic bezel, dithered night sky, moon ground */
+        memset(g_fb, 0, sizeof(g_fb));
+        gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
+        gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
+        gui_rect(ox + 2, oy + 2, PANEL_W - 4, PANEL_H - 4, C_RIM_LO);
+        gui_rect(ox + 2, oy + 2, PANEL_W - 6, PANEL_H - 6, C_RIM);
+        gui_dither_vgrad(ox + 4, oy + 4, PANEL_W - 8, PANEL_H - 8, C_VOID, C_SKY);
+        gui_bitmap(g_ground, GROUND_W, GROUND_H, ox + 4, oy + PANEL_H - 4 - GROUND_H * 2, 2);
+        memcpy(bg_cache, g_fb, sizeof(bg_cache));
     }
-    /* Animations step on the wall clock, 20 ticks per second, paused or not */
+    /* Animations step at 20 ticks/sec while playing and hold still when paused so idle CPU stays near 0% */
     double now = now_seconds();
-    unsigned tick = (unsigned)(now * 20.0);
+    if (last_wall > 0.0 && !paused) {
+        double dt = now - last_wall;
+        if (dt > 0.0 && dt < 0.5) anim_time += dt;
+    }
+    last_wall = now;
+    unsigned tick = (unsigned)(anim_time * 20.0);
     if (g_pressed_frames > 0) g_pressed_frames--;
     spectrum_update(dec);
-    const int ox = PANEL_X, oy = PANEL_Y;
-    memset(g_fb, 0, sizeof(g_fb));
+    memcpy(g_fb, bg_cache, sizeof(g_fb));
 
-    /* Hard pixel drop shadow, helmet-metal frame, night sky over the moon */
-    gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
-    gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
-    gui_rect(ox + 2, oy + 2, PANEL_W - 4, PANEL_H - 4, C_RIM_LO);
-    gui_rect(ox + 2, oy + 2, PANEL_W - 6, PANEL_H - 6, C_RIM);
-    gui_dither_vgrad(ox + 4, oy + 4, PANEL_W - 8, PANEL_H - 8, C_VOID, C_SKY);
     for (int i = 0; i < 110; i++) {
         int t = (int)((tick + stars[i].phase) & 63);
         gui_rect(stars[i].x, stars[i].y, 2, 2, (t < 6) ? C_WHITE : (stars[i].phase & 1) ? C_DIM : C_PANEL_HI);
         if (stars[i].big && t < 6) gui_sparkle(stars[i].x + 1, stars[i].y + 1, 2, C_CYAN, C_WHITE);
     }
-    gui_bitmap(g_ground, GROUND_W, GROUND_H, ox + 4, oy + PANEL_H - 4 - GROUND_H * 2, 2);
 
     /* Title bar; clicking anywhere that is not a control drags the window */
     gui_rect(ox + 4, oy + 4, PANEL_W - 8, 26, C_TITLEBAR);
@@ -139,6 +159,10 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
             mode = (hdr->mode_ext == 3) ? "JOINT STEREO MS+IS" : (hdr->mode_ext == 2) ? "JOINT STEREO MS" :
                    (hdr->mode_ext == 1) ? "JOINT STEREO IS" : "JOINT STEREO";
     }
+    /* Transport state, flush right: compute state_x first so left info chips never overlap it */
+    const char *state = (now < g_osd_until) ? g_osd : picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
+    int state_x = text_x + text_w - SMALL_W(state) - 12;
+    g_clip = (GuiRect){ text_x, oy + 94, (state_x - 4 > text_x) ? state_x - 4 - text_x : 0, 18 };
     int chip_x = gui_chip(text_x, oy + 96, trk->kind, C_MUTED, 0);
     chip_x = gui_chip(chip_x, oy + 96, kbps, C_DIM, 0);
     chip_x = gui_chip(chip_x, oy + 96, khz, C_DIM, 0);
@@ -149,11 +173,7 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         snprintf(rg_buf, sizeof(rg_buf), "%s %+.1fDB", album ? "RGA" : "RG", album ? trk->tags.album_gain : trk->replay_gain);
         chip_x = gui_chip(chip_x, oy + 96, rg_buf, C_CYAN, 0);
     }
-
-    /* Transport state, flush right: a live three-band meter while playing, or a
-     * moment's notice after a volume or mode change */
-    const char *state = (now < g_osd_until) ? g_osd : picking ? "CHOOSING FILE" : paused ? "PAUSED" : "   PLAYING";
-    int state_x = text_x + text_w - SMALL_W(state) - 12;
+    g_clip = FULL_CLIP;
     if (state == g_osd) gui_chip(state_x, oy + 96, state, C_CYAN, 1);
     else if (picking) gui_chip(state_x, oy + 96, state, C_CYAN, 0);
     else if (paused) {
@@ -270,8 +290,11 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
      * turning Earth on the top-left corner, a moon boulder over the bottom-right,
      * sparkles in the margin. Sparkles only change color and the Earth keeps its
      * disc, so the window shape taken from frame one holds. */
-    static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
-    art_earth((float)fmod(now * 0.25, 2.0 * M_PI), earth);
+    int step = (int)(anim_time * 10.0);
+    if (step != earth_step) {
+        earth_step = step;
+        art_earth((float)fmod(anim_time * 0.25, 2.0 * M_PI), earth);
+    }
     gui_sprite(&SPR_HERO, ox + 480, oy + 132 - SPR_HERO.h * 2, 2);
     gui_bitmap(earth, EARTH_D + 2, EARTH_D + 2, ox - 20, oy - 24, 2);
     gui_bitmap(g_dish, DISH_W + 2, DISH_H + 2, ox + 640, oy + 400, 2);
@@ -371,6 +394,34 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
 
 char g_tui_buf[8192];
 
+/* Sanitize untrusted UTF-8 text for terminal display: strips C0/C1 control codes
+ * (blocking ANSI/OSC escape injection) and truncates cleanly on whole code points. */
+static void tui_sanitize(const char *src, char *out, size_t out_max, int max_cp) {
+    size_t n = 0;
+    int cp_count = 0;
+    const uint8_t *p = (const uint8_t *)src;
+    while (*p && cp_count < max_cp && n + 1 < out_max) {
+        uint8_t c = *p;
+        if (c < 0x80) {
+            p++;
+            if (c < 0x20 || c == 0x7F) continue; /* strip ESC, CR, LF, BEL, DEL, etc. */
+            out[n++] = (char)c;
+            cp_count++;
+            continue;
+        }
+        int extra = (c >= 0xC2 && c < 0xE0) ? 1 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xF0 && c < 0xF5) ? 3 : -1;
+        int ok = extra > 0;
+        for (int k = 1; ok && k <= extra; k++) ok = (p[k] & 0xC0) == 0x80;
+        if (ok && extra == 1 && c == 0xC2 && p[1] < 0xA0) { p += 2; continue; } /* C1 controls U+0080..U+009F */
+        if (!ok) { p++; continue; }
+        if (n + (size_t)extra + 1 >= out_max) break;
+        for (int k = 0; k <= extra; k++) out[n++] = (char)p[k];
+        p += extra + 1;
+        cp_count++;
+    }
+    out[n] = '\0';
+}
+
 /* Readable ANSI terminal view for headless / SSH fallback (mode 3) */
 void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
                       int cur_frame, int total_frames, int paused) {
@@ -383,15 +434,19 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     if (progress > 1.0f) progress = 1.0f;
 
     char modes[64], ctime[16], ttime[16], khz[16];
+    char s_title[320], s_artist[320], s_album[320];
     modes_text(modes, sizeof(modes));
     fmt_time(ctime, sizeof(ctime), cur_sec);
     fmt_time(ttime, sizeof(ttime), tot_sec);
     if (rate % 1000) snprintf(khz, sizeof(khz), "%d.%d kHz", rate / 1000, rate % 1000 / 100);
     else             snprintf(khz, sizeof(khz), "%d kHz", rate / 1000);
 
-    const char *title = trk->tags.title[0] ? trk->tags.title : trk->title;
-    const char *artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
-    const char *album = trk->tags.album;
+    const char *raw_title = trk->tags.title[0] ? trk->tags.title : trk->title;
+    const char *raw_artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
+    const char *raw_album = trk->tags.album;
+    tui_sanitize(raw_title[0] ? raw_title : "NO TRACK LOADED", s_title, sizeof(s_title), 76);
+    tui_sanitize(raw_artist, s_artist, sizeof(s_artist), raw_album[0] ? 36 : 76);
+    tui_sanitize(raw_album, s_album, sizeof(s_album), 36);
     const char *status = (now < g_osd_until) ? g_osd : paused ? "PAUSED" : "PLAYING";
     const char *status_col = (now < g_osd_until) ? "36" : paused ? "33" : "32";
 
@@ -408,10 +463,10 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     TUI("\033[K\n");
     TUI("\033[90m ──────────────────────────────────────────────────────────────────────────────\033[0m\033[K\n");
 
-    TUI(" \033[1;97m%.76s\033[0m\033[K\n", title[0] ? title : "NO TRACK LOADED");
-    if (artist[0] && album[0]) TUI(" \033[36m%.36s\033[0m \033[90m—\033[0m \033[33m%.36s\033[0m\033[K\n", artist, album);
-    else if (artist[0])        TUI(" \033[36m%.76s\033[0m\033[K\n", artist);
-    else                       TUI(" \033[90mUnknown Artist\033[0m\033[K\n");
+    TUI(" \033[1;97m%s\033[0m\033[K\n", s_title[0] ? s_title : "NO TRACK LOADED");
+    if (s_artist[0] && s_album[0]) TUI(" \033[36m%s\033[0m \033[90m—\033[0m \033[33m%s\033[0m\033[K\n", s_artist, s_album);
+    else if (s_artist[0])          TUI(" \033[36m%s\033[0m\033[K\n", s_artist);
+    else                           TUI(" \033[90mUnknown Artist\033[0m\033[K\n");
 
     int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
     TUI(" \033[90m%s  •  %d kbps  •  %s  •  %s", trk->kind, kbps, khz, hdr->channels == 1 ? "MONO" : "STEREO");
@@ -468,15 +523,20 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     /* Synced lyric line when available */
     if (g_lyrics.n > 0 && g_lyrics.synced) {
         int li = lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate));
-        if (li >= 0) TUI("\033[K\n \033[3;97m♪ %.74s\033[0m\033[K\n", g_lyrics.line[li].text);
-        else         TUI("\033[K\n\033[K\n");
+        if (li >= 0) {
+            char s_lyric[320];
+            tui_sanitize(g_lyrics.line[li].text, s_lyric, sizeof(s_lyric), 74);
+            TUI("\033[K\n \033[3;97m♪ %s\033[0m\033[K\n", s_lyric);
+        } else {
+            TUI("\033[K\n\033[K\n");
+        }
     } else {
         TUI("\033[K\n\033[K\n");
     }
 
     TUI("\033[90m ──────────────────────────────────────────────────────────────────────────────\033[0m\033[K\n");
-    TUI(" [SPACE] Play/Pause  [A/D, ←/→] Seek  [P/N] Prev/Next  [+/-, ↑/↓] Vol  [O] Open\033[K\n");
-    TUI(" [R] Repeat  [S] Shuffle  [Z] Sleep  [B] A-B Loop  [ [ / ] ] Speed  [X] Fade  [Q] Quit\033[K\n\033[J");
+    TUI(" [SPACE] Play/Pause  [A/D, ←/→] Seek  [P/N] Prev/Next  [+/-, ↑/↓] Vol  [V] Mute\033[K\n");
+    TUI(" [R] Repeat  [S] Shuffle  [G] RG  [Z] Sleep  [B] A-B  [[/]] Speed  [X] Fade  [Q]\033[K\n\033[J");
 #undef TUI
 }
 

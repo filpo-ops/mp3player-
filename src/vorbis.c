@@ -164,6 +164,7 @@ static int book_read(Codebook *c, VBits *b) {
     int lookup = (int)vb_read(b, 4);
     if (lookup == 1 || lookup == 2) {
         float minimum = float32_unpack(vb_read(b, 32)), delta = float32_unpack(vb_read(b, 32));
+        if (!isfinite(minimum) || !isfinite(delta)) return 0;
         int value_bits = (int)vb_read(b, 4) + 1, seq = (int)vb_read(b, 1);
         long values = (lookup == 1) ? lookup1_values(c->entries, c->dims) : (long)c->entries * c->dims;
         if (values < 1 || values > (1 << 22) || (long)c->entries * c->dims > (1 << 22)) return 0;
@@ -177,6 +178,7 @@ static int book_read(Codebook *c, VBits *b) {
             for (int i = 0; i < c->dims; i++) {
                 long k = (lookup == 1) ? (e / divisor) % values : (long)e * c->dims + i;
                 float val = (float)mult[k] * delta + minimum + last;
+                if (!isfinite(val)) { free(mult); return 0; }
                 if (seq) last = val;
                 c->vq[(size_t)e * c->dims + i] = val;
                 if (lookup == 1) divisor *= values;
@@ -238,7 +240,8 @@ static int floor_read(Floor *f, VBits *b, int nbooks, const Codebook *books) {
             f->books[i] = (uint8_t)vb_read(b, 8);
             if (f->books[i] >= nbooks || !books[f->books[i]].vq) return 0;
         }
-        return !b->eop && f->order > 0 && f->bark_size > 0 && f->rate > 0;
+        return !b->eop && f->order > 0 && f->bark_size > 0 && f->rate > 0 &&
+               f->amp_bits > 0 && f->amp_bits <= 31;
     }
     if (f->type != 1) return 0;
     f->partitions = (int)vb_read(b, 5);
@@ -448,6 +451,7 @@ static int page_index(VorbisDec *v) {
 
 static int pkt_append(VorbisDec *v, const uint8_t *d, size_t n) {
     if (n == 0) return 1;   /* a 0 lacing value: nothing to add, and v->pkt may not be there yet */
+    if (n > (16u << 20) || v->pkt_len > (16u << 20) - n) return 0;
     if (v->pkt_len + n > v->pkt_cap) {
         size_t cap = (v->pkt_len + n) * 2 + 4096;
         uint8_t *grown = (uint8_t *)realloc(v->pkt, cap);
@@ -595,15 +599,17 @@ static void imdct(VorbisDec *v, int k, const float *x, float *out) {
  * FLOORS
  * ============================================================================ */
 
+static float g_floor1_db[256];
+static pthread_once_t g_floor1_once = PTHREAD_ONCE_INIT;
+
+static void floor1_db_init(void) {
+    /* 256 steps from 1.0649863e-07 to 1, evenly in dB, as the specification's table */
+    for (int i = 0; i < 256; i++) g_floor1_db[i] = (float)(1.0649863e-07 * exp(i * (log(1.0 / 1.0649863e-07) / 255.0)));
+}
+
 static const float *floor1_db(void) {
-    static float table[256];
-    static int ready;
-    if (!ready) {
-        /* 256 steps from 1.0649863e-07 to 1, evenly in dB, as the specification's table */
-        for (int i = 0; i < 256; i++) table[i] = (float)(1.0649863e-07 * exp(i * (log(1.0 / 1.0649863e-07) / 255.0)));
-        ready = 1;
-    }
-    return table;
+    pthread_once(&g_floor1_once, floor1_db_init);
+    return g_floor1_db;
 }
 
 /* Read channel ch's floor; 0 when it is unused (the channel is silent) */
@@ -654,8 +660,11 @@ static int floor_decode(VorbisDec *v, const Floor *f, VBits *b, int ch) {
 }
 
 static int render_point(int x0, int y0, int x1, int y1, int x) {
-    int dy = y1 - y0, adx = x1 - x0, ady = abs(dy), off = ady * (x - x0) / adx;
-    return dy < 0 ? y0 - off : y0 + off;
+    int64_t dy = (int64_t)y1 - y0, adx = (int64_t)x1 - x0;
+    if (adx <= 0) return y0;
+    int64_t ady = dy < 0 ? -dy : dy;
+    int64_t off = ady * ((int64_t)x - x0) / adx;
+    return (int)(dy < 0 ? y0 - off : y0 + off);
 }
 
 static void render_line(int x0, int y0, int x1, int y1, float *out, int n) {
@@ -677,7 +686,7 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
     if (f->type == 0) {
         /* LSP: the curve's value at each line, mapped onto the Bark scale */
         double bark_nyq = 13.1 * atan(0.00074 * (f->rate / 2.0)) + 2.24 * atan(0.0000000185 * (f->rate / 2.0) * (f->rate / 2.0)) + 0.0001 * (f->rate / 2.0);
-        double max_amp = (double)((1 << f->amp_bits) - 1);
+        double max_amp = (double)((1ULL << f->amp_bits) - 1);
         float *coscoef = v->curve[ch];
         for (int j = 0; j < f->order; j++) coscoef[j] = 2.0f * cosf(v->coef[ch][j]);
         for (int i = 0; i < n; ) {
@@ -698,7 +707,11 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
                 p *= p * (2.0 - cw);
                 q *= q * (2.0 + cw);
             }
-            double val = exp(0.11512925 * (v->amp[ch] * f->amp_offset / (max_amp * sqrt(p + q)) - f->amp_offset));
+            double pq = p + q;
+            double val = (pq > 0.0 && isfinite(pq))
+                ? exp(0.11512925 * (v->amp[ch] * f->amp_offset / (max_amp * sqrt(pq)) - f->amp_offset))
+                : 0.0;
+            if (!isfinite(val)) val = 0.0;
             /* the same value for every line with this Bark position */
             do { out[i++] *= (float)val; } while (i < n && (int)floor((13.1 * atan(0.00074 * ((double)f->rate * i / (2.0 * n))) + 2.24 * atan(0.0000000185 * ((double)f->rate * i / (2.0 * n)) * ((double)f->rate * i / (2.0 * n))) + 0.0001 * ((double)f->rate * i / (2.0 * n))) * f->bark_size / bark_nyq) == map);
         }
@@ -719,6 +732,8 @@ static void floor_apply(VorbisDec *v, const Floor *f, int ch, float *out, int n)
             step2[lo] = step2[hi] = step2[i] = 1;
             if (val >= room) fy[i] = (highroom > lowroom) ? val - lowroom + pred : pred - val + highroom - 1;
             else fy[i] = (val & 1) ? pred - (val + 1) / 2 : pred + val / 2;
+            if (fy[i] < 0) fy[i] = 0;
+            else if (fy[i] >= range) fy[i] = range - 1;
         } else {
             step2[i] = 0;
             fy[i] = pred;
@@ -874,6 +889,16 @@ static void decode_packet(VorbisDec *v) {
     const float *lslope = v->slope[ln == half ? big : 0], *rslope = v->slope[rn == half ? big : 0];
     int p = v->prev_n, d = 3 * p / 4 - n / 4, count = p ? p / 4 + n / 4 : 0;
     float *cur = v->block, outs[2][4096];
+    if (count > 0) {
+        int lim = count < 4096 ? count : 4096;
+        memset(outs[0], 0, sizeof(float) * (size_t)lim);
+        memset(outs[1], 0, sizeof(float) * (size_t)lim);
+    }
+    /* Vorbis channel layouts (3..8 ch) downmixed to stereo per ITU-R BS.775 */
+    float norm = 1.0f;
+    if (v->channels == 3 || v->channels == 5 || v->channels == 6) norm = 1.0f + 0.70710678f + (v->channels >= 5 ? 0.70710678f : 0.0f);
+    else if (v->channels == 4) norm = 1.0f + 0.70710678f;
+    else if (v->channels >= 7) norm = 1.0f + 3.0f * 0.70710678f;
     for (int c = 0; c < v->channels; c++) {
         if (!used[c]) memset(v->spec[c], 0, sizeof(float) * (size_t)half);
         else floor_apply(v, &v->floors[map->floor[map->mux[c]]], c, v->spec[c], half);
@@ -884,12 +909,33 @@ static void decode_packet(VorbisDec *v) {
             cur[i] *= w;
         }
         /* from the last block's centre to this one's: the two overlapped */
-        int k = (c == v->ch_left) ? 0 : (c == v->ch_right && v->out_ch == 2) ? 1 : -1;
-        if (k >= 0)
+        float gl = 0.0f, gr = 0.0f;
+        if (v->channels == 1) { gl = 1.0f; }
+        else if (v->channels == 2) { gl = (c == 0) ? 1.0f : 0.0f; gr = (c == 1) ? 1.0f : 0.0f; }
+        else if (v->channels == 3) { gl = (c == 0) ? 1.0f : (c == 1) ? 0.70710678f : 0.0f; gr = (c == 2) ? 1.0f : (c == 1) ? 0.70710678f : 0.0f; }
+        else if (v->channels == 4) { gl = (c == 0) ? 1.0f : (c == 2) ? 0.70710678f : 0.0f; gr = (c == 1) ? 1.0f : (c == 3) ? 0.70710678f : 0.0f; }
+        else if (v->channels == 5 || v->channels == 6) {
+            if (c == 0) gl = 1.0f;
+            else if (c == 1) gl = gr = 0.70710678f;
+            else if (c == 2) gr = 1.0f;
+            else if (c == 3) gl = 0.70710678f;
+            else if (c == 4) gr = 0.70710678f;
+        } else { /* 7 / 8 ch: L C R SL SR RL RR [LFE] */
+            if (c == 0) gl = 1.0f;
+            else if (c == 1) gl = gr = 0.70710678f;
+            else if (c == 2) gr = 1.0f;
+            else if (c == 3 || c == 5) gl = 0.70710678f;
+            else if (c == 4 || c == 6) gr = 0.70710678f;
+        }
+        gl /= norm; gr /= norm;
+        if (gl != 0.0f || gr != 0.0f) {
             for (int i = 0; i < count && i < 4096; i++) {
                 int x = p / 2 + i;
-                outs[k][i] = (x < p ? v->prev[c][x - p / 2] : 0.0f) + (x - d >= 0 && x - d < n ? cur[x - d] : 0.0f);
+                float s = (x < p ? v->prev[c][x - p / 2] : 0.0f) + (x - d >= 0 && x - d < n ? cur[x - d] : 0.0f);
+                if (gl != 0.0f) outs[0][i] += s * gl;
+                if (gr != 0.0f) outs[1][i] += s * gr;
             }
+        }
         memcpy(v->prev[c], cur + half, sizeof(float) * (size_t)half);
     }
     v->prev_n = n;
@@ -972,9 +1018,13 @@ int vorbis_read(VorbisDec *v, long first, int n, int32_t *out) {
         }
     }
     int got = 0;
-    if (v->out_len && v->out_pos == first) {
-        got = v->out_len < n ? v->out_len : n;
-        memcpy(out, v->out, sizeof(int32_t) * (size_t)got * v->out_ch);
+    if (v->out_len && v->out_pos >= first && v->out_pos < first + n) {
+        int lead = (int)(v->out_pos - first);
+        if (lead > 0) memset(out, 0, sizeof(int32_t) * (size_t)lead * v->out_ch);
+        int avail = n - lead;
+        int copy = v->out_len < avail ? v->out_len : avail;
+        memcpy(out + (size_t)lead * v->out_ch, v->out, sizeof(int32_t) * (size_t)copy * v->out_ch);
+        got = lead + copy;
     }
     if (got < n) memset(out + (size_t)got * v->out_ch, 0, sizeof(int32_t) * (size_t)(n - got) * v->out_ch);
     return n;
@@ -1095,4 +1145,112 @@ VorbisDec *vorbis_open(const uint8_t *buf, size_t size, int *rate, int *channels
 fail:
     vorbis_close(v);
     return NULL;
+}
+
+int vorbis_probe(const uint8_t *buf, size_t size, int *rate, long *total_samples,
+                 uint8_t **comments, size_t *comments_len) {
+    if (comments) *comments = NULL;
+    if (comments_len) *comments_len = 0;
+    if (size < 58 || memcmp(buf, "OggS", 4) || buf[4] != 0) return 0;
+
+    uint32_t serial = le32(buf + 14);
+    size_t pos = 0;
+    uint8_t *pkt = NULL;
+    size_t pkt_len = 0, pkt_cap = 0;
+    int got_id = 0, got_comm = 0, sr = 0;
+
+    /* Walk only the opening pages until we have the identification and comment packets */
+    while (pos + 27 <= size && (!got_id || !got_comm)) {
+        const uint8_t *p = buf + pos;
+        if (memcmp(p, "OggS", 4) || p[4] != 0) break;
+        int nseg = p[26];
+        if (pos + 27 + (size_t)nseg > size) break;
+        size_t body_len = 0;
+        for (int i = 0; i < nseg; i++) body_len += p[27 + i];
+        size_t body_off = pos + 27 + (size_t)nseg;
+        if (body_off + body_len > size) break;
+        if (le32(p + 14) == serial) {
+            if (!(p[5] & 1)) pkt_len = 0;
+            size_t data = body_off;
+            for (int i = 0; i < nseg && (!got_id || !got_comm); i++) {
+                int lace = p[27 + i];
+                if (lace > 0) {
+                    if (pkt_len + (size_t)lace > pkt_cap) {
+                        size_t ncap = (pkt_len + (size_t)lace) * 2 + 256;
+                        if (ncap > (16u << 20)) { free(pkt); return 0; }
+                        uint8_t *grown = (uint8_t *)realloc(pkt, ncap);
+                        if (!grown) { free(pkt); return 0; }
+                        pkt = grown;
+                        pkt_cap = ncap;
+                    }
+                    memcpy(pkt + pkt_len, buf + data, (size_t)lace);
+                    pkt_len += (size_t)lace;
+                    data += (size_t)lace;
+                }
+                if (lace < 255) {
+                    if (!got_id) {
+                        int ch = (pkt_len >= 30) ? pkt[11] : 0;
+                        sr = (pkt_len >= 30) ? (int)le32(pkt + 12) : 0;
+                        int bs0 = (pkt_len >= 30) ? (1 << (pkt[28] & 15)) : 0;
+                        int bs1 = (pkt_len >= 30) ? (1 << (pkt[28] >> 4)) : 0;
+                        if (pkt_len < 30 || pkt[0] != 1 || memcmp(pkt + 1, "vorbis", 6) || le32(pkt + 7) != 0 ||
+                            ch < 1 || ch > MAX_CH || sr < 1000 || sr > 768000 ||
+                            bs0 < 64 || bs1 > 8192 || bs0 > bs1 || !(pkt[29] & 1)) {
+                            free(pkt);
+                            return 0;
+                        }
+                        got_id = 1;
+                    } else if (!got_comm) {
+                        if (pkt_len < 7 || pkt[0] != 3 || memcmp(pkt + 1, "vorbis", 6)) {
+                            free(pkt);
+                            return 0;
+                        }
+                        if (comments && comments_len) {
+                            *comments = (uint8_t *)malloc(pkt_len - 7 + 1);
+                            if (*comments) {
+                                memcpy(*comments, pkt + 7, pkt_len - 7);
+                                (*comments)[pkt_len - 7] = 0;
+                                *comments_len = pkt_len - 7;
+                            }
+                        }
+                        got_comm = 1;
+                    }
+                    pkt_len = 0;
+                }
+            }
+        }
+        if (p[5] & 4) break;
+        pos = body_off + body_len;
+    }
+    free(pkt);
+    if (!got_id || !got_comm) {
+        if (comments) { free(*comments); *comments = NULL; }
+        if (comments_len) *comments_len = 0;
+        return 0;
+    }
+
+    /* Scan backwards from EOF (bounded to the last 128 KB) for the last valid Ogg page with a granule */
+    long total = 0;
+    size_t scan_end = size - 27;
+    size_t scan_min = (scan_end > (128u << 10)) ? scan_end - (128u << 10) : 0;
+    for (size_t p = scan_end + 1; p > scan_min; ) {
+        p--;
+        if (buf[p] != 'O' || buf[p + 1] != 'g' || buf[p + 2] != 'g' || buf[p + 3] != 'S' || buf[p + 4] != 0) continue;
+        if (le32(buf + p + 14) != serial) continue;
+        int nseg = buf[p + 26];
+        if (p + 27 + (size_t)nseg > size) continue;
+        size_t body_len = 0;
+        for (int i = 0; i < nseg; i++) body_len += buf[p + 27 + i];
+        if (p + 27 + (size_t)nseg + body_len > size) continue;
+        int64_t g = (int64_t)((uint64_t)le32(buf + p + 6) | ((uint64_t)le32(buf + p + 10) << 32));
+        if (g > 0) { total = (long)g; break; }
+    }
+    if (total <= 0) {
+        if (comments) { free(*comments); *comments = NULL; }
+        if (comments_len) *comments_len = 0;
+        return 0;
+    }
+    *rate = sr;
+    *total_samples = total;
+    return 1;
 }

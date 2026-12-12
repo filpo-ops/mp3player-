@@ -132,8 +132,15 @@ int lyrics_parse(Lyrics *out, const char *text, size_t len) {
                 p = end;
             }
             if (nt == 0) {
-                if ((size_t)(line_end - p) > 8 && !strncasecmp(p, "[offset:", 8))
-                    offset = strtod(p + 8, NULL) / 1000.0;
+                if ((size_t)(line_end - p) > 8 && !strncasecmp(p, "[offset:", 8)) {
+                    size_t olen = (size_t)(line_end - (p + 8));
+                    if (olen >= 64) olen = 63;
+                    char obuf[64], *endp = NULL;
+                    memcpy(obuf, p + 8, olen);
+                    obuf[olen] = '\0';
+                    double v = strtod(obuf, &endp);
+                    if (endp != obuf && isfinite(v) && fabs(v) < 1e9) offset = v / 1000.0;
+                }
                 p = next;
                 continue;
             }
@@ -184,15 +191,25 @@ int g_lyrics_open;
 
 /* A text file of at most 1 MB, NUL-terminated; NULL when there is none */
 static char *lrc_read_file(const char *path, size_t *len) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
     char *text = NULL;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20) &&
         (text = (char *)malloc((size_t)st.st_size + 1))) {
-        ssize_t got = read(fd, text, (size_t)st.st_size);
-        if (got <= 0) { free(text); text = NULL; }
-        else { text[got] = '\0'; *len = (size_t)got; }
+        size_t total = 0, want = (size_t)st.st_size;
+        while (total < want) {
+            ssize_t got = read(fd, text + total, want - total);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                total = 0;
+                break;
+            }
+            if (got == 0) break;
+            total += (size_t)got;
+        }
+        if (total == 0) { free(text); text = NULL; }
+        else { text[total] = '\0'; *len = total; }
     }
     close(fd);
     return text;

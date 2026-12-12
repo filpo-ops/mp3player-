@@ -19,7 +19,11 @@ typedef struct {
     /* the first lyrics frames, plain (USLT) and synced (SYLT), as found */
     const uint8_t *uslt, *sylt;
     size_t uslt_len, sylt_len;
+    /* owned copies when de-unsynchronised frames cannot borrow from the file buffer */
+    uint8_t *owned_art, *owned_uslt, *owned_sylt;
 } ExtraTags;
+
+void tags_free(ExtraTags *x);
 
 /* Metadata passed into audio encoders (UTF-8; empty/NULL fields are omitted) */
 typedef struct {

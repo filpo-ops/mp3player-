@@ -8,15 +8,15 @@
 #include "tags.h"
 
 /* ---- Resampler for MP3 output (MPEG-1 only knows 32 / 44.1 / 48 kHz):
- *      32-tap windowed sinc, 256 sub-sample phases ---- */
-#define RS_TAPS 32
+ *      adaptive windowed sinc (32..128 taps scaled with decimation ratio), 256 phases ---- */
+#define RS_MAX_TAPS 128
 #define RS_PHASES 256
 
 typedef struct {
-    int channels;
+    int channels, taps;
     double step, pos;            /* input samples per output sample; next output position */
-    float kernel[RS_PHASES][RS_TAPS];
-    float hist[2][1152 + RS_TAPS * 2];
+    float kernel[RS_PHASES][RS_MAX_TAPS];
+    float hist[2][1152 + RS_MAX_TAPS * 2];
     int len;
 } Resampler;
 
@@ -26,6 +26,8 @@ typedef struct {
     FILE *f;
     long samples;                /* per channel written so far */
     long data_start;
+    int overflow;
+    uint32_t dither;
     FlacEnc *flac;
     Mp3Enc *mp3;
     Resampler *rs;

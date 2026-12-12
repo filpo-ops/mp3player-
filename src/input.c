@@ -19,10 +19,22 @@ static int g_act_head, g_act_tail;
 
 void input_push(int action) {
     if (!action) return;
+    /* Coalesce consecutive seek-bar drags so rapid dragging never overflows the queue */
+    if (action >= 1000 && action < 2000 && g_act_head != g_act_tail) {
+        int prev = (g_act_tail + ACTION_Q_CAP - 1) % ACTION_Q_CAP;
+        if (g_act_q[prev] >= 1000 && g_act_q[prev] < 2000) {
+            g_act_q[prev] = action;
+            return;
+        }
+    }
     int next = (g_act_tail + 1) % ACTION_Q_CAP;
     if (next == g_act_head) g_act_head = (g_act_head + 1) % ACTION_Q_CAP;
     g_act_q[g_act_tail] = action;
     g_act_tail = next;
+}
+
+static void close_all_panels(void) {
+    g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
 }
 
 int input_pop(void) {
@@ -63,6 +75,7 @@ static int bar_scroll_at(const GuiRect *r, int my, int count) {
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 int handle_mouse_click(int button, int mx, int my) {
     g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_eq_drag = -1;
     if (button == 4 || button == 5) {
         if (!g_bar_mode && g_pl_open && in_rect(&R_PL_PANEL, mx, my)) {
             g_pl.scroll += (button == 4) ? -3 : 3;
@@ -72,6 +85,12 @@ int handle_mouse_click(int button, int mx, int my) {
         if (!g_bar_mode && g_fbrowse.open && in_rect(&R_FB_PANEL, mx, my)) {
             g_fbrowse.scroll += (button == 4) ? -3 : 3;
             fb_clamp_scroll();
+            return 1;
+        }
+        if (!g_bar_mode && g_lyrics_open && in_rect(&R_LYRICS_PANEL, mx, my)) {
+            g_lyrics_scroll += (button == 4) ? -2 : 2;
+            if (g_lyrics_scroll < -g_lyrics.n) g_lyrics_scroll = -g_lyrics.n;
+            if (g_lyrics_scroll > g_lyrics.n) g_lyrics_scroll = g_lyrics.n;
             return 1;
         }
         /* Over the equalizer the wheel raises or lowers the band under the pointer, 1 dB a notch */
@@ -97,14 +116,14 @@ int handle_mouse_click(int button, int mx, int my) {
     }
     if (button == 3 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
         int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-        if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
+        if (row >= 0 && row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
         return 1;
     }
     if (button != 1) return 1;
-    /* A click closes the keys; one on them does nothing else */
+    /* A click anywhere closes the keys overlay without dragging the window */
     if (g_help_open && !g_bar_mode) {
         g_help_open = 0;
-        if (in_rect(&R_HELP_PANEL, mx, my) || in_rect(&R_HELP, mx, my)) return 1;
+        return 1;
     }
     if (g_bar_mode) {
         if (in_rect(&RB_SEEK, mx, my)) {
@@ -133,21 +152,28 @@ int handle_mouse_click(int button, int mx, int my) {
     if (in_rect(&R_SHUFFLE, mx, my)) { gui_push(&R_SHUFFLE); toggle_shuffle(); return 1; }
     if (in_rect(&R_MUTE, mx, my))    { gui_push(&R_MUTE); toggle_mute(); return 1; }
     if (in_rect(&R_VOL, mx, my))     { set_volume(volume_at(mx)); g_vol_drag = 1; return 1; }
-    if (g_albumart.ok && in_rect(&R_ART, mx, my)) { input_push(53); return 1; }
+    if (g_albumart.ok && in_rect(&R_ART, mx, my)) {
+        if (!g_albumart.show_big) close_all_panels();
+        input_push(ACT_BIG_COVER);
+        return 1;
+    }
+    if (g_lyrics_open) {
+        if (in_rect(&R_LYRICS_CLOSE, mx, my)) { g_lyrics_open = 0; return 1; }
+    }
     if (g_pl_open) {
-        if (in_rect(&R_PL_CLOSE, mx, my)) { gui_press(&R_PL_CLOSE, 50); return 1; }
+        if (in_rect(&R_PL_CLOSE, mx, my)) { gui_press(&R_PL_CLOSE, ACT_TOGGLE_PL); return 1; }
         if (in_rect(&R_PL_ADD, mx, my))   {
+            close_all_panels();
             g_fbrowse.open = 1;
             g_fbrowse.purpose = 1;
-            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             return 1;
         }
-        if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, 51); return 1; }
-        if (in_rect(&R_PL_SAVE, mx, my))  { gui_press(&R_PL_SAVE, 54); return 1; }
+        if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, ACT_PL_CLEAR); return 1; }
+        if (in_rect(&R_PL_SAVE, mx, my))  { gui_press(&R_PL_SAVE, ACT_PL_SAVE); return 1; }
         if (in_rect(&R_PL_LIST, mx, my)) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-            if (row < g_pl_matched_n) {
+            if (row >= 0 && row < g_pl_matched_n) {
                 int real_idx = g_pl_matches[row];
                 input_push((mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -real_idx - 1 : 2000 + real_idx);
             }
@@ -225,30 +251,34 @@ int handle_mouse_click(int button, int mx, int my) {
     }
     if (in_rect(&R_CONV, mx, my))  { gui_press(&R_CONV, 8); return 1; }
     if (in_rect(&R_LIST, mx, my))  {
-        g_pl_open = !g_pl_open;
+        int open = !g_pl_open;
+        close_all_panels();
+        g_pl_open = open;
         if (g_pl_open) {
-            g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
             pl_update_filter();
             pl_select_current();
             pl_show_current();
         }
+        gui_push(&R_LIST);
         return 1;
     }
     if (in_rect(&R_EQ, mx, my))    {
-        g_eq_open = !g_eq_open;
-        if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
+        int open = !g_eq_open;
+        close_all_panels();
+        g_eq_open = open;
+        gui_push(&R_EQ);
         return 1;
     }
-    if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, 40); return 1; }
-    if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, 1); return 1; }
-    if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, 41); return 1; }
+    if (in_rect(&R_PREV, mx, my))  { gui_press(&R_PREV, ACT_PREV); return 1; }
+    if (in_rect(&R_PLAY, mx, my))  { gui_press(&R_PLAY, ACT_PLAY_PAUSE); return 1; }
+    if (in_rect(&R_NEXT, mx, my))  { gui_press(&R_NEXT, ACT_NEXT); return 1; }
     if (in_rect(&R_OPEN, mx, my))  {
-        g_fbrowse.open = !g_fbrowse.open;
+        int open = !g_fbrowse.open;
+        close_all_panels();
+        g_fbrowse.open = open;
         g_fbrowse.purpose = 0;
-        if (g_fbrowse.open) {
-            g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
-            if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
-        }
+        if (g_fbrowse.open && !g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+        gui_push(&R_OPEN);
         return 1;
     }
     if (in_rect(&R_QUIT, mx, my) || in_rect(&R_CLOSE, mx, my)) { input_push(5); return 1; }
@@ -366,56 +396,61 @@ void handle_key(uint32_t key) {
         return;
     }
 
-    if (g_pl_open && !bar && g_pl_matched_n > 0) {
-        if (key == 0xFF52) { /* Up */
-            if (g_pl_sel < 0) pl_select_current();
-            else if (g_pl_sel > 0) g_pl_sel--;
-            if (g_pl_sel < g_pl.scroll) g_pl.scroll = g_pl_sel;
-            return;
-        }
-        if (key == 0xFF54) { /* Down */
-            if (g_pl_sel < 0) pl_select_current();
-            else if (g_pl_sel + 1 < g_pl_matched_n) g_pl_sel++;
-            if (g_pl_sel >= g_pl.scroll + PL_ROWS) g_pl.scroll = g_pl_sel - PL_ROWS + 1;
-            return;
-        }
-        if (key == 0xFF50) { /* Home */
-            g_pl_sel = 0;
-            g_pl.scroll = 0;
-            return;
-        }
-        if (key == 0xFF57) { /* End */
-            g_pl_sel = g_pl_matched_n - 1;
-            g_pl.scroll = g_pl_matched_n - PL_ROWS;
-            pl_clamp_scroll();
-            return;
-        }
-        if (key == 0xFF55) { /* PageUp */
-            g_pl.scroll -= PL_ROWS;
-            pl_clamp_scroll();
-            g_pl_sel = g_pl.scroll;
-            return;
-        }
-        if (key == 0xFF56) { /* PageDown */
-            g_pl.scroll += PL_ROWS;
-            pl_clamp_scroll();
-            g_pl_sel = g_pl.scroll;
-            return;
-        }
-        if (key == 0xFF0D) { /* Enter: play selected row */
-            if (g_pl_sel < 0) pl_select_current();
-            if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) input_push(2000 + g_pl_matches[g_pl_sel]);
-            return;
+    if (g_pl_open && !bar) {
+        if (key == 0xFF52 || key == 0xFF54 || key == 0xFF50 || key == 0xFF57 ||
+            key == 0xFF55 || key == 0xFF56 || key == 0xFF0D) {
+            if (g_pl_matched_n <= 0) return;
+            if (key == 0xFF52) { /* Up */
+                if (g_pl_sel < 0) pl_select_current();
+                else if (g_pl_sel > 0) g_pl_sel--;
+                if (g_pl_sel < g_pl.scroll) g_pl.scroll = g_pl_sel;
+                return;
+            }
+            if (key == 0xFF54) { /* Down */
+                if (g_pl_sel < 0) pl_select_current();
+                else if (g_pl_sel + 1 < g_pl_matched_n) g_pl_sel++;
+                if (g_pl_sel >= g_pl.scroll + PL_ROWS) g_pl.scroll = g_pl_sel - PL_ROWS + 1;
+                return;
+            }
+            if (key == 0xFF50) { /* Home */
+                g_pl_sel = 0;
+                g_pl.scroll = 0;
+                return;
+            }
+            if (key == 0xFF57) { /* End */
+                g_pl_sel = g_pl_matched_n - 1;
+                g_pl.scroll = g_pl_matched_n - PL_ROWS;
+                pl_clamp_scroll();
+                return;
+            }
+            if (key == 0xFF55) { /* PageUp */
+                g_pl.scroll -= PL_ROWS;
+                pl_clamp_scroll();
+                g_pl_sel = g_pl.scroll;
+                return;
+            }
+            if (key == 0xFF56) { /* PageDown */
+                g_pl.scroll += PL_ROWS;
+                pl_clamp_scroll();
+                g_pl_sel = g_pl.scroll;
+                return;
+            }
+            if (key == 0xFF0D) { /* Enter: play selected row */
+                if (g_pl_sel < 0) pl_select_current();
+                if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) input_push(2000 + g_pl_matches[g_pl_sel]);
+                return;
+            }
         }
     }
 
     if (g_fbrowse.open && !bar) {
-        if (key == 0xFF1B) { /* Esc */
-            g_fbrowse.open = 0;
-            return;
-        }
-        if (key == 0xFF08) { /* Backspace */
-            fbrowse_go_parent();
+        if (key == 0xFF1B) { g_fbrowse.open = 0; return; }
+        if (key == 0xFF08) { fbrowse_go_parent(); return; }
+        if (key == 0xFF50 && g_fbrowse.n > 0) { g_fbrowse.sel = 0; g_fbrowse.scroll = 0; return; }
+        if (key == 0xFF57 && g_fbrowse.n > 0) {
+            g_fbrowse.sel = g_fbrowse.n - 1;
+            g_fbrowse.scroll = g_fbrowse.n - PL_ROWS;
+            fb_clamp_scroll();
             return;
         }
         if (key == 0xFF52) { /* Up */
@@ -434,49 +469,51 @@ void handle_key(uint32_t key) {
         }
         if (key == 0xFF55) { /* PageUp */
             g_fbrowse.scroll -= PL_ROWS;
-            if (g_fbrowse.scroll < 0) g_fbrowse.scroll = 0;
+            fb_clamp_scroll();
             g_fbrowse.sel = g_fbrowse.scroll;
             return;
         }
         if (key == 0xFF56) { /* PageDown */
-            int top = g_fbrowse.n - PL_ROWS;
-            if (top < 0) top = 0;
             g_fbrowse.scroll += PL_ROWS;
-            if (g_fbrowse.scroll > top) g_fbrowse.scroll = top;
+            fb_clamp_scroll();
             g_fbrowse.sel = g_fbrowse.scroll;
             return;
         }
-        if (key == 0xFF0D) { /* Enter */
-            fbrowse_activate(g_fbrowse.sel);
+        if (key == 0xFF0D) { fbrowse_activate(g_fbrowse.sel); return; }
+    }
+
+    if (g_lyrics_open && !bar) {
+        if (key == 0xFF52) { g_lyrics_scroll -= 2; return; }
+        if (key == 0xFF54) { g_lyrics_scroll += 2; return; }
+        if (key == 0xFF50) { g_lyrics_scroll = 0; return; }
+    }
+
+    if (g_conv.open && !bar) {
+        if (key == 0xFF0D) { gui_press(&R_CV_GO, ACT_CONV_GO); return; }
+        if (key == 0xFF51 && g_conv.state != CONV_RUNNING) {
+            int idx = 0;
+            for (int i = 0; i < FMT_COUNT; i++) if (FMT_ORDER[i] == g_conv.format) idx = i;
+            input_push(ACT_CONV_FMT + FMT_ORDER[(idx + FMT_COUNT - 1) % FMT_COUNT]);
+            return;
+        }
+        if (key == 0xFF53 && g_conv.state != CONV_RUNNING) {
+            int idx = 0;
+            for (int i = 0; i < FMT_COUNT; i++) if (FMT_ORDER[i] == g_conv.format) idx = i;
+            input_push(ACT_CONV_FMT + FMT_ORDER[(idx + 1) % FMT_COUNT]);
             return;
         }
     }
 
     if (g_eq_open && !bar) {
-        if (key == 0xFF1B) { /* Esc */
-            g_eq_open = 0;
+        if (key == 0xFF1B) { g_eq_open = 0; return; }
+        if (key == 0xFF51) { if (g_eq_sel_band > 0) g_eq_sel_band--; return; }
+        if (key == 0xFF53) { if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++; return; }
+        if (key == 0xFF52) {
+            if (g_eq.gain_db[g_eq_sel_band] < 12) { g_eq.gain_db[g_eq_sel_band]++; g_eq.dirty = 1; }
             return;
         }
-        if (key == 0xFF51) { /* Left */
-            if (g_eq_sel_band > 0) g_eq_sel_band--;
-            return;
-        }
-        if (key == 0xFF53) { /* Right */
-            if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++;
-            return;
-        }
-        if (key == 0xFF52) { /* Up */
-            if (g_eq.gain_db[g_eq_sel_band] < 12) {
-                g_eq.gain_db[g_eq_sel_band]++;
-                g_eq.dirty = 1;
-            }
-            return;
-        }
-        if (key == 0xFF54) { /* Down */
-            if (g_eq.gain_db[g_eq_sel_band] > -12) {
-                g_eq.gain_db[g_eq_sel_band]--;
-                g_eq.dirty = 1;
-            }
+        if (key == 0xFF54) {
+            if (g_eq.gain_db[g_eq_sel_band] > -12) { g_eq.gain_db[g_eq_sel_band]--; g_eq.dirty = 1; }
             return;
         }
         if (key == 'f' || key == 'F') {
@@ -484,24 +521,32 @@ void handle_key(uint32_t key) {
             g_eq.dirty = 1;
             return;
         }
+        if (key == 'b' || key == 'B') { g_eq.enabled = !g_eq.enabled; return; }
+        if (key >= '1' && key <= '4') {
+            static const int PRESETS[4][5] = {
+                { 6, 3, 0, 0, 1 }, { 4, 2, -1, 2, 5 }, { -2, 1, 4, 2, -1 }, { 5, 3, -1, 2, 4 }
+            };
+            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = PRESETS[key - '1'][b];
+            g_eq.dirty = 1;
+            return;
+        }
     }
 
     switch (key) {
-    case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, 1); break;
+    case ' ':        gui_press(bar ? &RB_PLAY : &R_PLAY, ACT_PLAY_PAUSE); break;
     case 'o':
-        if (bar) gui_press(&RB_OPEN, 6);
+        if (bar) gui_press(&RB_OPEN, ACT_OPEN_FILE);
         else {
-            g_fbrowse.open = !g_fbrowse.open;
+            int open = !g_fbrowse.open;
+            close_all_panels();
+            g_fbrowse.open = open;
             g_fbrowse.purpose = 0;
-            if (g_fbrowse.open) {
-                g_pl_open = g_conv.open = g_eq_open = g_lyrics_open = 0;
-                if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
-            }
+            if (g_fbrowse.open && !g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
         }
         break;
     case '/':
         if (!bar) {
-            if (!g_pl_open) { g_pl_open = 1; g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0; }
+            if (!g_pl_open) { close_all_panels(); g_pl_open = 1; }
             g_pl_filtering = 1;
             g_pl_filter[0] = '\0';
             pl_update_filter();
@@ -509,65 +554,77 @@ void handle_key(uint32_t key) {
         break;
     case 'e':
         if (!bar) {
-            g_eq_open = !g_eq_open;
-            if (g_eq_open) g_pl_open = g_conv.open = g_fbrowse.open = g_lyrics_open = 0;
+            int open = !g_eq_open;
+            close_all_panels();
+            g_eq_open = open;
         }
         break;
-    case 0xFF51:     input_push(3); break;                         /* Left = 5 s back */
-    case 0xFF53:     input_push(4); break;                         /* Right = 5 s forward */
-    case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, 40); break;  /* Previous track */
-    case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, 41); break;  /* Next track */
-    case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, 7); break; /* Mini bar */
-    case 'c':        if (!bar) gui_press(&R_CONV, 8); break;
-    case 'l':        if (!bar) gui_press(&R_LIST, 50); break;
-    case 'a':        if (!bar && g_albumart.ok) input_push(53); break; /* Big cover */
-    case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
-        g_lyrics_open = !g_lyrics_open;
-        if (g_lyrics_open && !bar) g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = 0;
-        if (bar) osd_show(!g_lyrics_open ? "LYRICS OFF" : !g_lyrics.n ? "NO LYRICS" : g_lyrics.synced ? "LYRICS ON" : "LYRICS NOT SYNCED");
+    case 0xFF51:     input_push(ACT_SEEK_BACK); break;                     /* Left = 5 s back */
+    case 0xFF53:     input_push(ACT_SEEK_FWD); break;                      /* Right = 5 s forward */
+    case 'p':        gui_press(bar ? &RB_PREV : &R_PREV, ACT_PREV); break; /* Previous track */
+    case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, ACT_NEXT); break; /* Next track */
+    case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, ACT_TOGGLE_BAR); break; /* Mini bar */
+    case 'v':        if (!bar) gui_push(&R_MUTE); toggle_mute(); break;    /* Mute */
+    case 'g':        input_push(ACT_REPLAYGAIN); break;                    /* ReplayGain mode */
+    case 'c':        if (!bar) gui_press(&R_CONV, ACT_TOGGLE_CONV); break;
+    case 'l':        if (!bar) gui_press(&R_LIST, ACT_TOGGLE_PL); break;
+    case 'a':
+        if (!bar && g_albumart.ok) {
+            if (!g_albumart.show_big) close_all_panels();
+            input_push(ACT_BIG_COVER);
+        }
         break;
-    case 'z':        input_push(60); break;                        /* Sleep timer */
-    case 'b':        input_push(61); break;                        /* A-B loop */
-    case '[':        input_push(62); break;                        /* Slower */
-    case ']':        input_push(63); break;                        /* Faster */
-    case 'x':        input_push(64); break;                        /* Crossfade */
+    case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
+        if (!bar) {
+            int open = !g_lyrics_open;
+            close_all_panels();
+            g_lyrics_open = open;
+            if (open) g_lyrics_scroll = 0;
+        } else {
+            g_lyrics_open = !g_lyrics_open;
+            osd_show(!g_lyrics_open ? "LYRICS OFF" : !g_lyrics.n ? "NO LYRICS" : g_lyrics.synced ? "LYRICS ON" : "LYRICS NOT SYNCED");
+        }
+        break;
+    case 'z':        input_push(ACT_SLEEP); break;                         /* Sleep timer */
+    case 'b':        input_push(ACT_AB_LOOP); break;                       /* A-B loop */
+    case '[':        input_push(ACT_SLOWER); break;                        /* Slower */
+    case ']':        input_push(ACT_FASTER); break;                        /* Faster */
+    case 'x':        input_push(ACT_XFADE); break;                         /* Crossfade */
     case 0xFF52: case '+': case '=': case 0xFFAB: set_volume(g_volume + 5); break; /* Up, +, keypad + */
     case 0xFF54: case '-': case 0xFFAD:           set_volume(g_volume - 5); break; /* Down, -, keypad - */
     case 'r':        if (!bar) gui_push(&R_REPEAT); cycle_repeat(); break;
     case 's':        if (!bar) gui_push(&R_SHUFFLE); toggle_shuffle(); break;
-    case 0xFF55:     if (g_pl_open) { g_pl.scroll -= PL_ROWS; pl_clamp_scroll(); } break; /* Page Up */
-    case 0xFF56:     if (g_pl_open) { g_pl.scroll += PL_ROWS; pl_clamp_scroll(); } break; /* Page Down */
     case 0xFFFF:     /* Delete: row under the pointer, else the keyboard selection */
         if (g_pl_open && !bar) {
             if (in_rect(&R_PL_LIST, g_mouse_x, g_mouse_y)) {
                 int row = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
-                if (row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
+                if (row >= 0 && row < g_pl_matched_n) input_push(-g_pl_matches[row] - 1);
             } else if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) {
                 input_push(-g_pl_matches[g_pl_sel] - 1);
             }
         }
         break;
-    case 0x1008FF14: input_push(1); break;                         /* Media keys, when they reach us */
-    case 0x1008FF16: input_push(40); break;
-    case 0x1008FF17: input_push(41); break;
+    case 0x1008FF14: input_push(ACT_PLAY_PAUSE); break;                    /* Media keys, when they reach us */
+    case 0x1008FF16: input_push(ACT_PREV); break;
+    case 0x1008FF17: input_push(ACT_NEXT); break;
     case 0xFF1B:     /* Esc closes a panel, else quits */
-        if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, 8);
+        if (g_conv.open && !bar) gui_press(&R_CV_CLOSE, ACT_TOGGLE_CONV);
         else if (g_pl_open && !bar) {
             if (g_pl_filtering || g_pl_filter[0]) {
                 g_pl_filtering = 0;
                 g_pl_filter[0] = '\0';
                 pl_update_filter();
             } else {
-                gui_press(&R_PL_CLOSE, 50);
+                gui_press(&R_PL_CLOSE, ACT_TOGGLE_PL);
             }
         } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
         else if (g_eq_open && !bar) g_eq_open = 0;
         else if (g_lyrics_open && !bar) g_lyrics_open = 0;
         else if (g_albumart.ok && g_albumart.show_big && !bar) g_albumart.show_big = 0;
-        else input_push(5);
+        else input_push(ACT_QUIT);
         break;
     case '?': case 0xFFBE: if (!bar) g_help_open = 1; break;     /* ? or F1: the keys */
-    case 'q':        input_push(5); break;
+    case 'q':        input_push(ACT_QUIT); break;
     default: break;
     }
 }

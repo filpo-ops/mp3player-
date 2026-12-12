@@ -46,6 +46,15 @@
 #include "writer.h"
 #include "x11.h"
 
+static void print_usage(FILE *out) {
+    fprintf(out,
+            "Usage:\n"
+            "  mp3_player [file|folder|playlist ...]\n"
+            "  mp3_player --convert <in> <out> [kbps|vbr|V0..V9]\n"
+            "  mp3_player --decode <in> <out.raw>\n"
+            "  mp3_player --help | --version\n");
+}
+
 /* Headless decode of any supported file to raw s16le PCM */
 static int decode_to_file(const char *in_path, const char *out_path) {
     Track trk;
@@ -54,26 +63,36 @@ static int decode_to_file(const char *in_path, const char *out_path) {
     FILE *out = fopen(out_path, "wb");
     if (!out) { fprintf(stderr, "cannot write %s\n", out_path); track_free(&trk); return 1; }
     Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
-    static int32_t blk[1152 * 2];
+    if (!dec) { fclose(out); track_free(&trk); return 1; }
+    int32_t blk[1152 * 2];
     int16_t pcm[1152 * 2];
-    for (int i = 0; i < trk.total_frames; i++) {
+    int ok = 1;
+    for (int i = 0; i < trk.total_frames && ok; i++) {
         int n = track_read_block(&trk, dec, i, blk);
+        if (n < 0) break;
         for (int k = 0; k < n * trk.channels; k++) pcm[k] = (int16_t)to16(blk[k]);
-        fwrite(pcm, sizeof(int16_t), (size_t)n * trk.channels, out);
+        if (n > 0 && fwrite(pcm, sizeof(int16_t), (size_t)n * (size_t)trk.channels, out) != (size_t)n * (size_t)trk.channels)
+            ok = 0;
     }
-    fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
-            trk.sample_rate, trk.channels);
-    fclose(out);
+    if (fclose(out) != 0) ok = 0;
+    if (ok)
+        fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
+                trk.sample_rate, trk.channels);
+    else
+        fprintf(stderr, "write failed: %s\n", out_path);
     free(dec);
     track_free(&trk);
-    return 0;
+    return ok ? 0 : 1;
 }
 
 /* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
 static int parse_mp3_quality(const char *s) {
     if (!strcasecmp(s, "vbr")) return MP3_VBR(2);
     if ((s[0] == 'v' || s[0] == 'V') && s[1] >= '0' && s[1] <= '9' && !s[2]) return MP3_VBR(s[1] - '0');
-    return atoi(s);
+    char *endp = NULL;
+    long v = strtol(s, &endp, 10);
+    if (endp == s || *endp != '\0' || v <= 0 || v > 1000) return 0;
+    return (int)v;
 }
 
 /* Headless conversion: the output format follows the output file's extension */
@@ -101,15 +120,22 @@ static int convert_cli(const char *in_path, const char *out_path, int kbps) {
 }
 
 static volatile sig_atomic_t g_quit = 0;
+static volatile sig_atomic_t g_suspend = 0;
 
 static void on_signal(int sig) {
     (void)sig;
     g_quit = 1;
 }
 
+static void on_tstp(int sig) {
+    (void)sig;
+    g_suspend = 1;
+}
+
 
 /* Find the lyrics for the track. The lock is let go while a .lrc file is read. */
 static void lyrics_track_changed(void) {
+    g_lyrics_scroll = 0;
     char path[1024];
     snprintf(path, sizeof(path), "%s", g_eng.trk.path);
     char *embedded = g_eng.trk.lyrics ? strdup(g_eng.trk.lyrics) : NULL;
@@ -121,8 +147,21 @@ static void lyrics_track_changed(void) {
 
 /* Bring the cover for the track up to date, for the window and the desktop. The
  * lock is let go while the picture is decoded. */
+static int write_all_fd(int fd, const uint8_t *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return 0;
+        off += (size_t)w;
+    }
+    return 1;
+}
+
 static void art_track_changed(void) {
     static unsigned file_no;
+    static char cached_dir[1024] = "";
+    static int cached_folder_checked = 0;
     const Track *t = &g_eng.trk;
     char path[1024], found[1100] = "";
     snprintf(path, sizeof(path), "%s", t->path);
@@ -136,7 +175,21 @@ static void art_track_changed(void) {
     }
     pthread_mutex_unlock(&g_lock);
 
-    if (!data && path[0]) data = art_folder_image(path, &len, found, sizeof(found));
+    if (!embedded && path[0]) {
+        const char *slash = strrchr(path, '/');
+        char dir[1024];
+        if (slash == path) snprintf(dir, sizeof(dir), "/");
+        else snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
+        if (cached_folder_checked && !strcmp(dir, cached_dir)) {
+            pthread_mutex_lock(&g_lock);
+            return;
+        }
+        data = art_folder_image(path, &len, found, sizeof(found));
+        snprintf(cached_dir, sizeof(cached_dir), "%s", dir);
+        cached_folder_checked = 1;
+    } else {
+        cached_folder_checked = 0;
+    }
     uint64_t hash = 14695981039346656037ULL; /* FNV-1a */
     for (size_t i = 0; i < len; i++) hash = (hash ^ data[i]) * 1099511628211ULL;
     /* The same picture as just now, as on any album: nothing to do */
@@ -153,9 +206,12 @@ static void art_track_changed(void) {
             const char *ext = (len > 2 && data[0] == 0xFF) ? "jpg" : "png";
             snprintf(g_albumart.file, sizeof(g_albumart.file), "%s/mp3_player-%d-%u.%s",
                      (runtime && runtime[0] == '/') ? runtime : "/tmp", (int)getpid(), ++file_no, ext);
-            int fd = open(g_albumart.file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
-            if (fd >= 0 && write(fd, data, len) == (ssize_t)len) g_albumart.file_is_temp = 1;
-            else g_albumart.file[0] = '\0';
+            int fd = open(g_albumart.file, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0 && write_all_fd(fd, data, len)) g_albumart.file_is_temp = 1;
+            else {
+                if (fd >= 0) unlink(g_albumart.file);
+                g_albumart.file[0] = '\0';
+            }
             if (fd >= 0) close(fd);
         } else if (g_albumart.ok) {
             snprintf(g_albumart.file, sizeof(g_albumart.file), "%s", found);
@@ -172,11 +228,26 @@ int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
 
-    if (argc >= 4 && strcmp(argv[1], "--decode") == 0) return decode_to_file(argv[2], argv[3]);
-    if (argc >= 4 && strcmp(argv[1], "--convert") == 0) return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
+    if (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) { print_usage(stdout); return 0; }
+    if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-V"))) { printf("mp3_player 1.0\n"); return 0; }
+    if (argc >= 2 && !strcmp(argv[1], "--decode")) {
+        if (argc < 4) { print_usage(stderr); return 2; }
+        return decode_to_file(argv[2], argv[3]);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "--convert")) {
+        if (argc < 4) { print_usage(stderr); return 2; }
+        return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
+    }
+    if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] != '\0') {
+        fprintf(stderr, "Unknown option '%s'\n", argv[1]);
+        print_usage(stderr);
+        return 2;
+    }
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
+    signal(SIGHUP, on_signal);
+    signal(SIGTSTP, on_tstp);
 
     Track *trk = &g_eng.trk;
     Mp3Decoder *dec = &g_eng.dec;
@@ -195,9 +266,18 @@ int main(int argc, char *argv[]) {
     int resumed = 0;
     struct stat arg_st;
     if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
-        /* One file: it, with its folder as the list */
+        /* One file: it, with its folder as the list (or, for a playlist file, its first playable entry) */
         pl_set_folder(argv[1]);
-        if (g_pl.cur < 0 || !pl_load(g_pl.cur, trk, NULL))
+        int loaded = 0;
+        if (g_pl.cur >= 0 && pl_load(g_pl.cur, trk, NULL)) {
+            loaded = 1;
+        } else if (pl_is_list(argv[1])) {
+            for (int i = 0; i < g_pl.n; i++) {
+                if (pl_load(i, trk, NULL)) { g_pl.cur = i; loaded = 1; break; }
+                g_pl.it[i].bad = 1;
+            }
+        }
+        if (!loaded)
             fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", argv[1]);
     } else if (argc >= 2) {
         /* Several, or a folder: a list of exactly these */
@@ -237,37 +317,80 @@ int main(int argc, char *argv[]) {
     pthread_t engine;
     if (pthread_create(&engine, NULL, engine_main, NULL) != 0) {
         fprintf(stderr, "Could not start the playback thread\n");
+        if (g_eng.wake_fd[0] >= 0) close(g_eng.wake_fd[0]);
+        if (g_eng.wake_fd[1] >= 0) close(g_eng.wake_fd[1]);
         gui_close(&gui);
+        audio_close(&g_eng.ao);
+        bus_close();
+        track_free(trk);
         return 1;
     }
 
     static Mp3Decoder view;       /* what the window draws: the decoder as of this frame */
     static FilePicker picker = { .fd = -1 };
     unsigned seen_serial = g_eng.serial;
-    int first_pass = 1, probe_at = 0;
+    int first_pass = 1, probe_at = 0, need_draw = 1;
     double next_frame = 0.0, last_frame = 0.0;
 
     pthread_mutex_lock(&g_lock);
     while (!g_quit) {
-        /* Sleep until the next frame, or until something happens */
+        /* Sleep until the next frame, or indefinitely when paused & completely idle */
         double now = now_seconds();
-        int timeout = (next_frame > now) ? (int)((next_frame - now) * 1000.0) + 1 : 0;
-        struct pollfd fds[3] = {
-            { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 }
+        int has_unprobed = 0;
+        for (int i = 0; i < g_pl.n; i++) if (!g_pl.it[i].probed) { has_unprobed = 1; break; }
+        int active_ui = !g_eng.paused || need_draw || g_pressed_frames > 0 || g_dnd_over ||
+                        g_conv.running || g_pl_filtering || g_eng.sleep_at > 0 || has_unprobed ||
+                        (now < g_osd_until);
+        int timeout;
+        if (!active_ui) {
+            timeout = -1; /* fully idle: sleep until X11 / stdin / MPRIS / picker / engine wakes us */
+        } else if (!gui_is_visible(&gui) && !has_unprobed && !g_conv.running) {
+            /* Minimized or occluded while playing: wake at 4 Hz for sleep timer / gapless / MPRIS */
+            timeout = 250;
+        } else {
+            timeout = (next_frame > now) ? (int)((next_frame - now) * 1000.0) + 1 : 0;
+            if (g_eng.paused && !need_draw && now < g_osd_until) {
+                int osd_ms = (int)((g_osd_until - now) * 1000.0) + 5;
+                if (osd_ms > timeout) timeout = osd_ms;
+            }
+        }
+        struct pollfd fds[5] = {
+            { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 },
+            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }
         };
         pthread_mutex_unlock(&g_lock);
-        poll(fds, 3, timeout);
+        poll(fds, 5, timeout);
+        if (g_suspend) {
+            g_suspend = 0;
+            gui_tui_suspend(&gui);
+            signal(SIGTSTP, SIG_DFL);
+            raise(SIGTSTP);
+            signal(SIGTSTP, on_tstp);
+            gui_tui_resume(&gui);
+            next_frame = 0.0;
+            need_draw = 1;
+        }
+        if (g_quit) { pthread_mutex_lock(&g_lock); break; }
         pthread_mutex_lock(&g_lock);
         if (fds[1].revents & POLLIN) {
             char drain[64];
             while (read(g_eng.wake_fd[0], drain, sizeof(drain)) > 0) { }
+            need_draw = 1;
         }
+        if (fds[2].revents & POLLIN || fds[3].revents & (POLLIN | POLLHUP) || fds[4].revents & (POLLIN | POLLHUP))
+            need_draw = 1;
 
         gui_poll(&gui);
         bus_poll();
-        if (g_input_seen && last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
+        if (g_input_seen) {
+            need_draw = 1;
+            if (last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
+        }
         g_input_seen = 0;
+        pthread_mutex_unlock(&g_lock);
+        gui_sync(&gui);
         char *dropped = x11_dnd_fetch(&gui);
+        pthread_mutex_lock(&g_lock);
 
         if (g_mpris_raise && gui.mode == 1) {
             uint32_t data[5] = { 2 /* a pager-like source */, 0, 0, 0, 0 };
@@ -292,11 +415,24 @@ int main(int argc, char *argv[]) {
             if (act == 1) {
                 g_eng.paused = !g_eng.paused;
                 if (!g_eng.paused) g_eng.seek_fade = 256;
+            } else if (act == 65) {
+                if (g_eng.paused) { g_eng.paused = 0; g_eng.seek_fade = 256; }
+            } else if (act == 66) {
+                g_eng.paused = 1;
+            } else if (act == 67) {
+                g_eng.paused = 1;
+                target = 0;
+                do_seek = 1;
             }
             else if (act == 3) { target = g_eng.cur_frame - skip; do_seek = 1; }
             else if (act == 4) { target = g_eng.cur_frame + skip; do_seek = 1; }
             else if (act == 6) picker_open(&picker, 0, PICK_OPEN);
-            else if (act == 7) gui_set_bar(&gui, !g_bar_mode);
+            else if (act == 7) {
+                int want_bar = !g_bar_mode;
+                pthread_mutex_unlock(&g_lock);
+                gui_set_bar(&gui, want_bar);
+                pthread_mutex_lock(&g_lock);
+            }
             else if (act == 8) {
                 g_conv.open = !g_conv.open;
                 if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
@@ -331,13 +467,16 @@ int main(int argc, char *argv[]) {
                     pl_select_current();
                     pl_show_current();
                 }
-            } else if (act == 51) {
+            } else if (act == ACT_PL_CLEAR) {
                 pl_clear();
-            } else if (act == 52) {
-                picker_open(&picker, 1, PICK_ADD);
-            } else if (act == 53) {
+                pl_update_filter();
+            } else if (act == ACT_BIG_COVER) {
                 g_albumart.show_big = !g_albumart.show_big;
-            } else if (act == 61 && trk->total_frames > 0) {
+            } else if (act == ACT_REPLAYGAIN) {
+                static const char *const RG_OSD[3] = { "REPLAYGAIN: OFF", "REPLAYGAIN: TRACK", "REPLAYGAIN: ALBUM" };
+                g_replay_gain = (g_replay_gain + 1) % 3;
+                osd_show(RG_OSD[g_replay_gain]);
+            } else if (act == ACT_AB_LOOP && trk->total_frames > 0) {
                 /* The A-B loop: a press marks A, the next B and loops, the next ends it */
                 char note[40], a[16], b[16];
                 int here = g_eng.cur_frame;
@@ -399,6 +538,7 @@ int main(int argc, char *argv[]) {
                 else osd_show("CANNOT READ THAT FILE");
             } else if (act < 0) {
                 pl_remove(-act - 1);
+                pl_update_filter();
                 pl_clamp_scroll();
             } else if (act >= 1000 && act < 2000) {
                 target = (int)(((long)total * (act - 1000)) / 1000);
@@ -504,6 +644,7 @@ int main(int argc, char *argv[]) {
         }
 
         /* The sleep timer: as it goes off the sound fades out over 8 s, then pauses */
+        now = now_seconds();
         if (g_eng.sleep_at > 0 && now >= g_eng.sleep_at) {
             float faded = g_eng.paused ? 1.0f : (float)((now - g_eng.sleep_at) / 8.0);
             if (faded >= 1.0f) {
@@ -602,7 +743,12 @@ int main(int argc, char *argv[]) {
         pthread_cond_signal(&g_cond);
 
         now = now_seconds();
-        if (now >= next_frame) {
+        int should_draw = gui_is_visible(&gui) && (need_draw || (!g_eng.paused && now >= next_frame) ||
+                          (g_pressed_frames > 0 && now >= next_frame) ||
+                          (g_pl_filtering && now >= next_frame) ||
+                          (g_conv.running && now >= next_frame) ||
+                          (g_osd_until > 0.0 && now >= g_osd_until && last_frame < g_osd_until));
+        if (should_draw) {
             int total = (trk->total_frames > 0) ? trk->total_frames : g_eng.demo_frames;
             Mp3FrameHeader hdr = g_eng.hdr;
             memcpy(&view, dec, sizeof(view));
@@ -611,6 +757,7 @@ int main(int argc, char *argv[]) {
             else                 render_gui_frame(&view, &hdr, trk, g_eng.cur_frame, total, g_eng.paused, picker.pid > 0 && picker.purpose == PICK_OPEN);
             last_frame = now;
             next_frame = now + (g_eng.paused ? 0.1 : 0.05);
+            need_draw = 0;
             pthread_mutex_unlock(&g_lock);
             gui_present(&gui);
             pthread_mutex_lock(&g_lock);
@@ -629,6 +776,8 @@ int main(int argc, char *argv[]) {
     if (g_albumart.file_is_temp) unlink(g_albumart.file);
 
     gui_close(&gui);
+    if (g_eng.wake_fd[0] >= 0) close(g_eng.wake_fd[0]);
+    if (g_eng.wake_fd[1] >= 0) close(g_eng.wake_fd[1]);
     audio_close(&g_eng.ao);
     bus_close();
     track_free(trk);
