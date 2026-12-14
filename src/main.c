@@ -31,6 +31,7 @@
 #include "engine.h"
 #include "gui.h"
 #include "input.h"
+#include "ipc.h"
 #include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
@@ -50,7 +51,7 @@
 static void print_usage(FILE *out) {
     fprintf(out,
             "Usage:\n"
-            "  mp3_player [file|folder|playlist ...]\n"
+            "  mp3_player [--enqueue] [--new-instance] [file|folder|playlist ...]\n"
             "  mp3_player --convert <in> <out> [kbps|vbr|V0..V9]\n"
             "  mp3_player --decode <in> <out.raw>\n"
             "  mp3_player --replaygain <file ...>\n"
@@ -281,11 +282,22 @@ int main(int argc, char *argv[]) {
         if (argc < 3) { print_usage(stderr); return 2; }
         return replaygain_cli(argc - 2, argv + 2);
     }
-    if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] != '\0') {
-        fprintf(stderr, "Unknown option '%s'\n", argv[1]);
+
+    int opt_enqueue = 0, opt_new_instance = 0, arg_i = 1;
+    while (arg_i < argc && argv[arg_i][0] == '-' && argv[arg_i][1] != '\0') {
+        if (!strcmp(argv[arg_i], "--")) { arg_i++; break; }
+        if (!strcmp(argv[arg_i], "--enqueue") || !strcmp(argv[arg_i], "-e")) { opt_enqueue = 1; arg_i++; continue; }
+        if (!strcmp(argv[arg_i], "--new-instance")) { opt_new_instance = 1; arg_i++; continue; }
+        fprintf(stderr, "Unknown option '%s'\n", argv[arg_i]);
         print_usage(stderr);
         return 2;
     }
+    int n_files = argc - arg_i;
+    char **file_args = argv + arg_i;
+
+    /* Single-instance forwarding: hand paths (or raise) to an already-running player */
+    if (!opt_new_instance && ipc_forward(opt_enqueue, n_files, file_args))
+        return 0;
 
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
@@ -308,28 +320,31 @@ int main(int argc, char *argv[]) {
     state_load(resume, sizeof(resume), &resume_at, &resume_item);
     int resumed = 0;
     struct stat arg_st;
-    if (argc == 2 && stat(argv[1], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
+    if (n_files == 1 && !opt_enqueue && stat(file_args[0], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
         /* One file: it, with its folder as the list (or, for a playlist file, its first playable entry) */
-        pl_set_folder(argv[1]);
+        pl_set_folder(file_args[0]);
         int loaded = 0;
         if (g_pl.cur >= 0 && pl_load(g_pl.cur, trk, NULL)) {
             loaded = 1;
-        } else if (pl_is_list(argv[1])) {
+        } else if (pl_is_list(file_args[0])) {
             for (int i = 0; i < g_pl.n; i++) {
                 if (pl_load(i, trk, NULL)) { g_pl.cur = i; loaded = 1; break; }
                 g_pl.it[i].bad = 1;
             }
         }
         if (!loaded)
-            fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", argv[1]);
-    } else if (argc >= 2) {
-        /* Several, or a folder: a list of exactly these */
-        for (int i = 1; i < argc; i++) {
+            fprintf(stderr, "Could not load '%s' (MP3, Ogg Vorbis, FLAC, WAV, AIFF, and M3U, PLS and CUE lists, are supported)\n", file_args[0]);
+    } else if (n_files >= 1) {
+        /* Several, a folder, or --enqueue: build a list of these (appending to saved list if --enqueue) */
+        if (opt_enqueue) pl_load_saved();
+        int start_idx = g_pl.n;
+        for (int i = 0; i < n_files; i++) {
             char abs_path[1024];
-            pl_absolute(argv[i], abs_path, sizeof(abs_path));
-            if (!pl_add_path(abs_path, 1, 0, 0)) fprintf(stderr, "Nothing to play in '%s'\n", argv[i]);
+            pl_absolute(file_args[i], abs_path, sizeof(abs_path));
+            if (!pl_add_path(abs_path, 1, 0, 0)) fprintf(stderr, "Nothing to play in '%s'\n", file_args[i]);
         }
-        for (int i = 0; i < g_pl.n; i++) {
+        int load_from = (opt_enqueue && start_idx < g_pl.n) ? start_idx : 0;
+        for (int i = load_from; i < g_pl.n; i++) {
             if (pl_load(i, trk, NULL)) { g_pl.cur = i; break; }
             g_pl.it[i].bad = 1;
         }
@@ -351,6 +366,7 @@ int main(int argc, char *argv[]) {
     fbrowse_init();
     pl_update_filter();
     mpris_init();
+    if (!opt_new_instance) ipc_listen();
 
     if (resumed) {
         /* Back where it stopped, paused: one press of play carries on */
@@ -374,7 +390,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Could not start the playback thread\n");
         if (g_eng.wake_fd[0] >= 0) close(g_eng.wake_fd[0]);
         if (g_eng.wake_fd[1] >= 0) close(g_eng.wake_fd[1]);
-        gui_close(&gui);
+        ipc_close();
+    gui_close(&gui);
         audio_close(&g_eng.ao);
         bus_close();
         track_free(trk);
@@ -411,12 +428,12 @@ int main(int argc, char *argv[]) {
                 if (osd_ms > timeout) timeout = osd_ms;
             }
         }
-        struct pollfd fds[5] = {
+        struct pollfd fds[6] = {
             { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 },
-            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }
+            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }, { ipc_fd(), POLLIN, 0 }
         };
         pthread_mutex_unlock(&g_lock);
-        poll(fds, 5, timeout);
+        poll(fds, 6, timeout);
         if (g_suspend) {
             g_suspend = 0;
             gui_tui_suspend(&gui);
@@ -434,11 +451,14 @@ int main(int argc, char *argv[]) {
             while (read(g_eng.wake_fd[0], drain, sizeof(drain)) > 0) { }
             need_draw = 1;
         }
-        if (fds[2].revents & POLLIN || fds[3].revents & (POLLIN | POLLHUP) || fds[4].revents & (POLLIN | POLLHUP))
+        if (fds[2].revents & POLLIN || fds[3].revents & (POLLIN | POLLHUP) || fds[4].revents & (POLLIN | POLLHUP) || fds[5].revents & POLLIN)
             need_draw = 1;
 
         gui_poll(&gui);
         bus_poll();
+        int ipc_enqueue = 0, ipc_raise = 0;
+        char *ipc_paths = (fds[5].revents & POLLIN) ? ipc_poll(&ipc_enqueue, &ipc_raise) : NULL;
+        if (ipc_raise) g_mpris_raise = 1;
         if (g_input_seen) {
             need_draw = 1;
             if (last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
@@ -713,6 +733,61 @@ int main(int argc, char *argv[]) {
             free(dropped);
         }
 
+        /* Single-instance CLI forwarding: open or enqueue paths sent by another invocation */
+        if (ipc_paths) {
+            int nlines = 0;
+            char *first_line = NULL;
+            for (char *p = ipc_paths; *p; ) {
+                char *nl = strchr(p, '\n');
+                size_t l = nl ? (size_t)(nl - p) : strlen(p);
+                if (l > 0) {
+                    if (!first_line) first_line = p;
+                    nlines++;
+                }
+                if (nl) p = nl + 1; else break;
+            }
+            struct stat ist;
+            if (!ipc_enqueue && nlines == 1 && first_line) {
+                char *nl = strchr(first_line, '\n');
+                if (nl) *nl = '\0';
+                if (stat(first_line, &ist) == 0 && !S_ISDIR(ist.st_mode)) {
+                    pl_set_folder(first_line);
+                    if (g_pl.cur >= 0 && engine_jump(g_pl.cur, 0)) g_eng.paused = 0;
+                    else osd_show("CANNOT READ THAT FILE");
+                } else {
+                    pl_clear();
+                    int added = pl_add_path(first_line, 1, 0, 0);
+                    pl_update_filter();
+                    if (added > 0) { pl_set_cur(0); if (engine_jump(0, 1)) g_eng.paused = 0; }
+                    else osd_show("NOTHING TO PLAY THERE");
+                }
+            } else if (nlines > 0) {
+                int before = ipc_enqueue ? g_pl.n : 0;
+                if (!ipc_enqueue) pl_clear();
+                int added = 0;
+                for (char *p = ipc_paths; *p; ) {
+                    char *nl = strchr(p, '\n');
+                    if (nl) *nl = '\0';
+                    if (*p) added += pl_add_path(p, 1, 0, 0);
+                    if (nl) p = nl + 1; else break;
+                }
+                pl_update_filter();
+                if (added > 0) {
+                    char note[32];
+                    snprintf(note, sizeof(note), ipc_enqueue ? "%d ENQUEUED" : "%d TRACKS", added);
+                    osd_show(note);
+                    if (!ipc_enqueue || !trk->path[0]) {
+                        pl_set_cur(before);
+                        if (engine_jump(before, 1)) g_eng.paused = 0;
+                    }
+                } else {
+                    osd_show("NOTHING TO PLAY THERE");
+                }
+            }
+            free(ipc_paths);
+            need_draw = 1;
+        }
+
         if (to_load) {
             char path[1024];
             snprintf(path, sizeof(path), "%.*s", (int)sizeof(path) - 1, to_load);
@@ -878,6 +953,7 @@ int main(int argc, char *argv[]) {
     conv_cancel(&g_conv);
     if (g_albumart.file_is_temp) unlink(g_albumart.file);
 
+    ipc_close();
     gui_close(&gui);
     if (g_eng.wake_fd[0] >= 0) close(g_eng.wake_fd[0]);
     if (g_eng.wake_fd[1] >= 0) close(g_eng.wake_fd[1]);
