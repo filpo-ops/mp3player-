@@ -547,7 +547,14 @@ void gui_init(GuiWindow *win) {
     memset(win, 0, sizeof(*win));
     win->x11_fd = -1;
     win->scale = 1;
-    if (x11_raw_connect(win)) {
+    const char *pref = getenv("MP3_PLAYER_BACKEND");
+    int try_wl = !pref || !strcasecmp(pref, "wayland") || !strcasecmp(pref, "auto");
+    int try_x11 = !pref || !strcasecmp(pref, "x11") || !strcasecmp(pref, "auto");
+    if (try_wl && wl_init(&win->wl)) {
+        win->mode = 2;
+        return;
+    }
+    if (try_x11 && x11_raw_connect(win)) {
         struct timeval tv = { 2, 0 };
         setsockopt(win->x11_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(win->x11_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -888,6 +895,7 @@ char *x11_dnd_fetch(GuiWindow *win) {
  * above other windows and on every desktop; restore puts the player back where
  * it was. Both are plain windows, so each keeps its own size and shape. */
 void gui_set_bar(GuiWindow *win, int on) {
+    if (win->mode == 2) { wl_set_bar(win->wl, on); return; }
     if (win->mode != 1 || on == g_bar_mode) return;
     int fd = win->x11_fd, s = win->scale;
     g_mouse_x = g_mouse_y = -1;
@@ -1033,6 +1041,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
 }
 
 void gui_present(GuiWindow *win) {
+    if (win->mode == 2) { wl_present(win->wl); return; }
     if (win->mode == 1) {
         if (!win->mapped) {
             x11_apply_shape(win);
@@ -1094,11 +1103,13 @@ void gui_present(GuiWindow *win) {
 /* What the main loop waits on for input; -1 when there is nothing to wait for */
 int gui_fd(const GuiWindow *win) {
     if (win->mode == 1) return win->x11_fd;
+    if (win->mode == 2) return wl_fd(win->wl);
     if (win->mode == 3 && !win->stdin_eof) return STDIN_FILENO;
     return -1;
 }
 
 void gui_poll(GuiWindow *win) {
+    if (win->mode == 2) { wl_poll(win->wl); return; }
     if (win->mode == 1) {
         if (win->x11_fd < 0) return;
         for (;;) {
@@ -1164,6 +1175,7 @@ void gui_poll(GuiWindow *win) {
     }
 }
 void gui_close(GuiWindow *win) {
+    if (win->mode == 2 && win->wl) { wl_close(win->wl); win->wl = NULL; }
     if (win->mode == 1 && win->x11_fd >= 0) { close(win->x11_fd); win->x11_fd = -1; }
     if (win->mode == 3) {
         printf("\033[0m\033[?25h\n");

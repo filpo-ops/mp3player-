@@ -3,9 +3,11 @@
 #define X11_H
 
 #include "common.h"
+#include "wayland.h"
 
 typedef struct {
-    int mode;
+    int mode;                  /* 1 = X11, 2 = native Wayland, 3 = ANSI terminal TUI */
+    WlState *wl;
     int x11_fd;
     uint32_t wid;
     uint32_t gcid;
