@@ -46,6 +46,7 @@ int wav_open(Track *t) {
                     utf8_copy(b + p + 8, sl, t->tags.artist, sizeof(t->tags.artist));
                 }
                 if (!memcmp(b + p, "IPRD", 4)) utf8_copy(b + p + 8, sl, t->tags.album, sizeof(t->tags.album));
+                if (!memcmp(b + p, "ICRD", 4) && !t->tags.year[0]) text_utf8(b + p + 8, sl, t->tags.year, sizeof(t->tags.year));
                 if (!memcmp(b + p, "ITRK", 4)) {
                     char num[16];
                     text_utf8(b + p + 8, sl, num, sizeof(num));
@@ -424,6 +425,8 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.title, sizeof(t->tags.title));
         if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) utf8_copy(d + p + 7, cl - 7, t->tags.artist, sizeof(t->tags.artist));
         if (cl > 6 && !strncasecmp(c, "ALBUM=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.album, sizeof(t->tags.album));
+        if (cl > 5 && (!strncasecmp(c, "DATE=", 5) || !strncasecmp(c, "YEAR=", 5)) && !t->tags.year[0])
+            text_utf8(d + p + 5, cl - 5, t->tags.year, sizeof(t->tags.year));
         if (cl > 12 && !strncasecmp(c, "TRACKNUMBER=", 12)) {
             char num[16];
             text_utf8(d + p + 12, cl - 12, num, sizeof(num));

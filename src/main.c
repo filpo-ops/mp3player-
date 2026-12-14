@@ -479,7 +479,7 @@ int main(int argc, char *argv[]) {
             }
             else if (act == 8) {
                 g_conv.open = !g_conv.open;
-                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
             }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
@@ -506,7 +506,7 @@ int main(int argc, char *argv[]) {
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
                 if (g_pl_open) {
-                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
                     pl_update_filter();
                     pl_select_current();
                     pl_show_current();

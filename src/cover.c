@@ -62,7 +62,9 @@ int art_set_image(const uint8_t *data, size_t len) {
     int w = 0, h = 0;
     uint8_t *rgb = jpeg_decode(data, len, &w, &h);
     if (!rgb) rgb = png_decode(data, len, &w, &h);
-    if (!rgb) return 0;
+    if (!rgb) { g_albumart.orig_w = g_albumart.orig_h = 0; return 0; }
+    g_albumart.orig_w = w;
+    g_albumart.orig_h = h;
     art_pixelate(rgb, w, h, ART_THUMB, g_albumart.thumb);
     art_pixelate(rgb, w, h, ART_BIG, g_albumart.big);
     free(rgb);

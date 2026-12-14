@@ -27,4 +27,9 @@ extern int g_lyrics_scroll;
 extern const GuiRect R_LYRICS_PANEL, R_LYRICS_CLOSE;
 void gui_lyrics(double sec, double progress);
 
+/* Read-only metadata inspector overlay */
+extern int g_info_open;
+extern const GuiRect R_INFO_PANEL, R_INFO_CLOSE;
+void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr);
+
 #endif

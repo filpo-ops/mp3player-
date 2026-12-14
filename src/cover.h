@@ -10,6 +10,7 @@
 /* The cover of the playing track, as pixel art, and as a file for the desktop */
 typedef struct {
     int ok, show_big;
+    int orig_w, orig_h;                   /* decoded source image dimensions */
     uint64_t hash;                        /* of the image file, to skip one seen just before */
     uint32_t thumb[ART_THUMB * ART_THUMB];
     uint32_t big[ART_BIG * ART_BIG];

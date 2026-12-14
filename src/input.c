@@ -34,7 +34,7 @@ void input_push(int action) {
 }
 
 static void close_all_panels(void) {
-    g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = 0;
+    g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
 }
 
 int input_pop(void) {
@@ -156,6 +156,9 @@ int handle_mouse_click(int button, int mx, int my) {
         if (!g_albumart.show_big) close_all_panels();
         input_push(ACT_BIG_COVER);
         return 1;
+    }
+    if (g_info_open) {
+        if (in_rect(&R_INFO_CLOSE, mx, my)) { g_info_open = 0; return 1; }
     }
     if (g_lyrics_open) {
         if (in_rect(&R_LYRICS_CLOSE, mx, my)) { g_lyrics_open = 0; return 1; }
@@ -576,6 +579,13 @@ void handle_key(uint32_t key) {
             input_push(ACT_BIG_COVER);
         }
         break;
+    case 'i':        /* Metadata inspector overlay */
+        if (!bar) {
+            int open = !g_info_open;
+            close_all_panels();
+            g_info_open = open;
+        }
+        break;
     case 'y':        /* Lyrics: a panel, or in the mini bar the line being sung */
         if (!bar) {
             int open = !g_lyrics_open;
@@ -622,6 +632,7 @@ void handle_key(uint32_t key) {
         } else if (g_fbrowse.open && !bar) g_fbrowse.open = 0;
         else if (g_eq_open && !bar) g_eq_open = 0;
         else if (g_lyrics_open && !bar) g_lyrics_open = 0;
+        else if (g_info_open && !bar) g_info_open = 0;
         else if (g_albumart.ok && g_albumart.show_big && !bar) g_albumart.show_big = 0;
         else input_push(ACT_QUIT);
         break;

@@ -101,6 +101,22 @@ int main(void) {
     render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
     CHECK(strstr(g_tui_buf, "dB") != NULL, "TUI VU mode renders dB readout");
     g_viz_mode = VIZ_SPECTRUM;
+
+    /* Metadata inspector overlay renders cleanly with full tags & path */
+    snprintf(trk.tags.title, sizeof(trk.tags.title), "Caf\xC3\xA9 de Flore");
+    snprintf(trk.tags.artist, sizeof(trk.tags.artist), "Bj\xC3\xB6rk");
+    snprintf(trk.tags.album, sizeof(trk.tags.album), "Homogenic");
+    snprintf(trk.tags.year, sizeof(trk.tags.year), "1997");
+    trk.tags.track_no = 4;
+    trk.has_replay_gain = 1; trk.replay_gain = -4.25f;
+    trk.tags.has_replay_peak = 1; trk.tags.replay_peak = 0.9123f;
+    snprintf(trk.path, sizeof(trk.path), "/music/very/long/path/to/album/04 - Caf\xC3\xA9 de Flore.flac");
+    memset(g_fb, 0, sizeof(g_fb));
+    gui_info_panel(&trk, &hdr);
+    int info_px = 0;
+    for (int i = 0; i < GUI_W * GUI_H; i++) if (g_fb[i]) info_px++;
+    CHECK(info_px > 40000, "metadata inspector rendered %d pixels", info_px);
+
     free(dec);
 
     return test_done("gui");

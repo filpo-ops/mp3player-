@@ -613,3 +613,129 @@ void gui_lyrics(double sec, double progress) {
     }
     g_clip = FULL_CLIP;
 }
+
+int g_info_open = 0;
+const GuiRect R_INFO_PANEL = PANEL_RECT(12, 132, 696, 178);
+const GuiRect R_INFO_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
+/* Clipped label + value row for the metadata inspector */
+static void info_row(int x, int y, int w, const char *label, const char *val, uint32_t col) {
+    gui_small(x, y, label, C_MUTED);
+    int vx = x + 68;
+    int vw = w - 68;
+    if (vw <= 0) return;
+    GuiRect saved = g_clip;
+    g_clip = (GuiRect){ vx, y - 1, vw, 11 };
+    gui_small(vx, y, val[0] ? val : "-", val[0] ? col : C_MUTED);
+    g_clip = saved;
+}
+
+/* Compact read-only metadata inspector overlay showing tags, audio properties,
+ * ReplayGain, cover art dimensions, and full file path */
+void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 640, "TRACK INFO", trk->kind[0] ? trk->kind : "METADATA INSPECTOR");
+    int push = gui_button(&R_INFO_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_INFO_CLOSE.x + 7 + push, R_INFO_CLOSE.y + 3 + push, C_ICE, 2);
+    gui_screen(ox + 22, oy + 156, 676, 148);
+
+    const int lx = ox + 32, lw = 320, rx = ox + 368, rw = 320;
+    gui_rect(ox + 358, oy + 162, 2, 118, C_PANEL_LO);
+
+    /* Left column: tags, ReplayGain, cover art */
+    const char *title = trk->tags.title[0] ? trk->tags.title : trk->title;
+    const char *artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
+    info_row(lx, oy + 164, lw, "TITLE", title, C_WHITE);
+    info_row(lx, oy + 178, lw, "ARTIST", artist, C_CYAN);
+    info_row(lx, oy + 192, lw, "ALBUM", trk->tags.album, C_YELLOW);
+
+    char ty[64] = "";
+    if (trk->tags.track_no > 0 && trk->tags.year[0])
+        snprintf(ty, sizeof(ty), "#%d   YEAR %s", trk->tags.track_no, trk->tags.year);
+    else if (trk->tags.track_no > 0)
+        snprintf(ty, sizeof(ty), "#%d", trk->tags.track_no);
+    else if (trk->tags.year[0])
+        snprintf(ty, sizeof(ty), "YEAR %s", trk->tags.year);
+    info_row(lx, oy + 206, lw, "TRACK/YR", ty, C_ICE);
+
+    char rg_t[64] = "", rg_a[64] = "";
+    if (trk->has_replay_gain) {
+        if (trk->tags.has_replay_peak)
+            snprintf(rg_t, sizeof(rg_t), "%+.2f dB  PK %.4f", trk->replay_gain, trk->tags.replay_peak);
+        else
+            snprintf(rg_t, sizeof(rg_t), "%+.2f dB", trk->replay_gain);
+    }
+    if (trk->tags.has_album_gain) {
+        if (trk->tags.has_album_peak)
+            snprintf(rg_a, sizeof(rg_a), "%+.2f dB  PK %.4f", trk->tags.album_gain, trk->tags.album_peak);
+        else
+            snprintf(rg_a, sizeof(rg_a), "%+.2f dB", trk->tags.album_gain);
+    }
+    info_row(lx, oy + 220, lw, "RG TRACK", rg_t, C_LIME);
+    info_row(lx, oy + 234, lw, "RG ALBUM", rg_a, C_LIME);
+
+    char art_str[64] = "NONE";
+    if (g_albumart.ok && g_albumart.orig_w > 0 && g_albumart.orig_h > 0) {
+        snprintf(art_str, sizeof(art_str), "%d x %d (%s)", g_albumart.orig_w, g_albumart.orig_h,
+                 g_albumart.file_is_temp ? "EMBEDDED" : "FOLDER");
+    } else if (g_albumart.ok) {
+        snprintf(art_str, sizeof(art_str), "PRESENT");
+    }
+    info_row(lx, oy + 248, lw, "COVER", art_str, g_albumart.ok ? C_PINK : C_MUTED);
+
+    /* Right column: codec, audio format, file size, lyrics */
+    info_row(rx, oy + 164, rw, "CODEC", trk->kind, C_WHITE);
+    char depth[32];
+    if (trk->format == FMT_MP3 || trk->format == FMT_OGG) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
+    else if (trk->is_float) snprintf(depth, sizeof(depth), "32-BIT FLOAT");
+    else snprintf(depth, sizeof(depth), "%d-BIT PCM", trk->bits ? trk->bits : 16);
+    info_row(rx, oy + 178, rw, "FORMAT", depth, C_CYAN);
+
+    int rate = trk->sample_rate > 0 ? trk->sample_rate : (hdr->sample_rate ? hdr->sample_rate : 44100);
+    int ch = trk->channels > 0 ? trk->channels : hdr->channels;
+    char sr[48];
+    snprintf(sr, sizeof(sr), "%d HZ  %s", rate, ch == 1 ? "MONO" : "STEREO");
+    info_row(rx, oy + 192, rw, "SAMPLE", sr, C_ICE);
+
+    char br[48];
+    int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
+    snprintf(br, sizeof(br), "%d KBPS", kbps);
+    info_row(rx, oy + 206, rw, "BITRATE", br, C_YELLOW);
+
+    char dur[64], tstr[16], sz[24];
+    int tot_sec = (rate > 0 && trk->total_samples > 0) ? (int)(trk->total_samples / rate) : 0;
+    fmt_time(tstr, sizeof(tstr), tot_sec);
+    fmt_size(sz, sizeof(sz), (double)trk->size);
+    snprintf(dur, sizeof(dur), "%s   (%s)", tstr, sz);
+    info_row(rx, oy + 220, rw, "LENGTH", dur, C_ICE);
+
+    char lyr[48];
+    if (g_lyrics.n > 0) snprintf(lyr, sizeof(lyr), "%s (%d LINES)", g_lyrics.synced ? "SYNCED" : "PLAIN", g_lyrics.n);
+    else                snprintf(lyr, sizeof(lyr), "NONE");
+    info_row(rx, oy + 234, rw, "LYRICS", lyr, g_lyrics.n > 0 ? C_LIME : C_MUTED);
+
+    char frames[48];
+    snprintf(frames, sizeof(frames), "%d BLOCKS  (%ld SAMPLES)", trk->total_frames, trk->total_samples);
+    info_row(rx, oy + 248, rw, "FRAMES", frames, C_DIM);
+
+    /* Bottom bar: full path */
+    gui_rect(ox + 28, oy + 266, 664, 2, C_PANEL_LO);
+    gui_small(lx, oy + 276, "PATH", C_MUTED);
+    const char *path = trk->path[0] ? trk->path : "(SYNTH DEMO)";
+    char disp[512];
+    utf8_copy((const uint8_t *)path, strlen(path), disp, sizeof(disp));
+    const char *show_p = disp;
+    if (SMALL_W(show_p) > 610) {
+        while (*show_p && SMALL_W(show_p) > 590) gui_utf8_next(&show_p);
+        char ell[520];
+        snprintf(ell, sizeof(ell), "...%s", show_p);
+        g_clip = (GuiRect){ lx + 40, oy + 274, 616, 12 };
+        gui_small(lx + 40, oy + 276, ell, C_DIM);
+        g_clip = FULL_CLIP;
+    } else {
+        g_clip = (GuiRect){ lx + 40, oy + 274, 616, 12 };
+        gui_small(lx + 40, oy + 276, show_p, C_DIM);
+        g_clip = FULL_CLIP;
+    }
+}
