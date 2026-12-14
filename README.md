@@ -3,10 +3,12 @@
 A music player and audio converter for Linux written from scratch in plain C. It
 has no third-party libraries: it uses only libc, libm and pthreads. The MP3 and
 Vorbis decoders, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG
-decoders, the X11 client and the D-Bus client are all in `src/`.
+decoders, the Wayland and X11 clients, and the D-Bus client are all in `src/`.
 
-The window is a frameless pixel-art player drawn by the program itself, with a
-32-band spectrum, an oscilloscope, a seven-segment clock and procedurally drawn art.
+The window is a frameless pixel-art player drawn by the program itself, with
+switchable color themes, 4 visualizers (32-band spectrum, stereo VU meters,
+waterfall spectrogram, Lissajous X-Y scope), an oscilloscope, a seven-segment
+clock, extended Unicode bitmap fonts, and procedurally drawn art.
 
 ## Features
 
@@ -14,9 +16,11 @@ The window is a frameless pixel-art player drawn by the program itself, with a
   WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder delay
   and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
-  and folders, or open an M3U / M3U8 / PLS playlist. The list has shuffle, repeat
-  (off / all / one) and search, and it is saved between runs, along with the
-  playing position. SAVE writes it out as an M3U8 file.
+  and folders, or open an M3U / M3U8 / PLS playlist. Supports track reordering
+  (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/title/duration/filename,
+  a "Play Next" queue, shuffle, repeat (off / all / one) and search. State, UI
+  preferences, and per-file resume positions for long mixes/podcasts are saved
+  between runs. SAVE writes out an M3U8 file.
 - **CUE sheets:** an album ripped to one file plays as its tracks, with their
   names, and runs from one into the next without a seam. A folder's sheet
   stands in for the file it splits, so opening either gives the tracks.
@@ -33,10 +37,13 @@ The window is a frameless pixel-art player drawn by the program itself, with a
 - **Lyrics:** synced (LRC) or plain, from a `song.lrc` beside `song.mp3` or from
   the tags (ID3 USLT and SYLT, Vorbis `LYRICS`). Synced lyrics keep the line
   being sung in the middle of the panel; plain ones scroll through the song.
-- **Desktop integration:** media keys and the desktop media widget through MPRIS,
-  drag and drop from the file manager (XDND), and a mini always-on-top bar mode.
-- **Fallbacks:** without an X server the player runs in the terminal; without a
-  sound server it keeps time with the clock.
+- **Desktop integration:** single-instance CLI forwarding (`--enqueue`,
+  `--new-instance`), native Wayland (`wl_shm` + `xdg_shell` + fractional scale)
+  and X11 backends, media keys and desktop media widget through MPRIS, drag and
+  drop (XDND), and a mini always-on-top bar mode.
+- **Fallbacks:** without Wayland or X11 the player runs in an ANSI terminal view
+  (with spectrum/VU meters and compact playlist view); without a sound server it
+  keeps time with the clock.
 
 ## Building
 
@@ -58,6 +65,8 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player song.flac                # that file, with its folder as the playlist
 ./mp3_player a.mp3 b.flac some/folder # a playlist of exactly these
 ./mp3_player album.m3u8               # the tracks a playlist file lists
+./mp3_player --enqueue extra.mp3                # forward & append to the running instance
+./mp3_player --new-instance song.mp3            # open a separate window
 ./mp3_player --convert in.flac out.mp3 [kbps|vbr|V0..V9]  # output format from the extension
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
 ./mp3_player --replaygain a.flac b.flac         # EBU R128 / ReplayGain 2.0 track & album scan
@@ -66,8 +75,8 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 
 At run time the player needs:
 
-- an X server (Xorg, or XWayland under a Wayland desktop) for the window;
-  otherwise it falls back to a terminal view;
+- a Wayland compositor or X server for the window (`MP3_PLAYER_BACKEND=wayland|x11|tui`
+  overrides auto-detection); otherwise it falls back to a terminal view;
 - `pw-cat`, `pacat` or `aplay` for sound (OSS `/dev/dsp` also works; `MP3_PLAYER_AUDIO=pipewire|pulse|alsa|oss|none` overrides auto-detection);
 - optionally `kdialog` or `zenity`, for the converter's file chooser and the
   OPEN button of the mini bar;
@@ -100,12 +109,15 @@ The volume, modes, equalizer, last track and playlist are saved in
 | [ / ] | Slower / faster: 0.5, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75 or 2 times, at the same pitch |
 | X | Crossfade between tracks: off, 2, 4, 6 or 8 seconds (kept between runs) |
 | O | Open the file browser |
-| L | Playlist (Page Up / Down scroll, Delete removes the row under the pointer) |
+| L | Playlist (Alt+Up/Down or drag to reorder, F to sort, U or middle-click for Play Next, Delete removes) |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
+| I | Metadata inspector overlay (tags, year, codec/depth, ReplayGain, cover size, full path) |
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
 | C | Converter |
 | A | Big cover view |
 | Y | Lyrics (in the mini bar: the line being sung, in place of the title) |
+| T | Cycle color theme (Space Blue, Amber CRT, Phosphor Green, Synthwave, Monochrome) |
+| W | Cycle visualizer mode (Spectrum, Stereo VU, Waterfall, Lissajous X-Y scope) |
 | M | Switch between the player and the mini bar |
 | ? or F1 | The keys, over the player (also the ? button in the title bar; any key or click closes them) |
 | Esc | Close the open panel, or quit |
@@ -117,7 +129,7 @@ M3U8 file: the tracks in that file's folder are named from it, so the folder
 can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
 
-In the terminal view the keys are Space, A / D or Left / Right (seek), P / N, + / - or Up / Down, V (mute), G (ReplayGain), R, S, Z, B, [ / ], X and Q.
+In the terminal view the keys are Space, A / D or Left / Right (seek), P / N, + / - or Up / Down, V (mute), G (ReplayGain), L (compact playlist), W (spectrum / VU meters), R, S, Z, B, [ / ], X and Q.
 
 The sleep timer shows in the title bar with the minutes left. When it goes off the
 sound fades out over 8 seconds and pauses; set to the end of the track, it
@@ -129,7 +141,7 @@ is shown in the title bar too, and the desktop's media controls can set it.
 
 - MP3 means Layer III: Layer I and II files are not supported, nor is Opus. The
   converter reads Ogg Vorbis but does not write it.
-- Lyrics are drawn in the player's pixel fonts: accented letters lose their
-  accents, and other scripts show as `?`.
+- The bitmap pixel font covers ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
+  and common symbols; other scripts (e.g. CJK) render as a placeholder box.
 - The MP3 encoder supports CBR and VBR (`V0` to `V9`), though its
   psychoacoustic model is simpler than LAME's.
