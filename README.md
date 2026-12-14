@@ -60,6 +60,7 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player album.m3u8               # the tracks a playlist file lists
 ./mp3_player --convert in.flac out.mp3 [kbps|vbr|V0..V9]  # output format from the extension
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
+./mp3_player --replaygain a.flac b.flac         # EBU R128 / ReplayGain 2.0 track & album scan
 ./mp3_player --help                             # usage summary
 ```
 
@@ -67,7 +68,7 @@ At run time the player needs:
 
 - an X server (Xorg, or XWayland under a Wayland desktop) for the window;
   otherwise it falls back to a terminal view;
-- `pw-cat`, `pacat` or `aplay` for sound (OSS `/dev/dsp` also works);
+- `pw-cat`, `pacat` or `aplay` for sound (OSS `/dev/dsp` also works; `MP3_PLAYER_AUDIO=pipewire|pulse|alsa|oss|none` overrides auto-detection);
 - optionally `kdialog` or `zenity`, for the converter's file chooser and the
   OPEN button of the mini bar;
 - optionally a D-Bus session bus, for media keys and the desktop media widget.

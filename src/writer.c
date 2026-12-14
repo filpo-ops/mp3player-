@@ -2,63 +2,16 @@
 #include "writer.h"
 #include "track.h"
 
-static void rs_init(Resampler *r, int channels, int from, int to) {
-    memset(r, 0, sizeof(*r));
-    r->channels = channels;
-    r->step = (double)from / to;
-    /* Scale tap count with decimation factor so 192/384 kHz -> 48 kHz keeps a sharp cutoff */
-    int dec = (from > to) ? (from + to - 1) / to : 1;
-    int taps = 32 * dec;
-    if (taps > RS_MAX_TAPS) taps = RS_MAX_TAPS;
-    taps = (taps + 1) & ~1; /* even */
-    r->taps = taps;
-    int half = taps / 2;
-    double fc = 0.46 * (to < from ? (double)to / from : 1.0); /* cutoff, cycles per input sample */
-    for (int p = 0; p < RS_PHASES; p++) {
-        double sum = 0.0;
-        for (int j = 0; j < taps; j++) {
-            double t = j - (half - 1) - (double)p / RS_PHASES;
-            double sinc = (t == 0.0) ? 2.0 * fc : sin(2.0 * M_PI * fc * t) / (M_PI * t);
-            double win = 0.42 + 0.5 * cos(M_PI * t / half) + 0.08 * cos(2.0 * M_PI * t / half);
-            r->kernel[p][j] = (float)(sinc * win);
-            sum += sinc * win;
-        }
-        for (int j = 0; j < taps; j++) r->kernel[p][j] = (float)((double)r->kernel[p][j] / sum);
-    }
-    r->len = half - 1; /* history of silence before the first sample */
-    r->pos = r->len;
-}
-
-/* Feed n interleaved samples (n <= 1152); emits batched frames through the MP3 encoder */
+/* Feed n interleaved samples (any count); emits batched frames through the MP3 encoder */
 static void rs_push(Resampler *r, const float *in, int n, Mp3Enc *e) {
-    int taps = r->taps, half = taps / 2;
-    for (int i = 0; i < n; i++)
-        for (int c = 0; c < r->channels; c++) r->hist[c][r->len + i] = in[i * r->channels + c];
-    r->len += n;
     float out[256 * 2];
-    int out_n = 0;
-    while ((int)r->pos + half + 1 < r->len) {
-        int base = (int)r->pos;
-        const float *k = r->kernel[(int)((r->pos - base) * RS_PHASES)];
-        for (int c = 0; c < r->channels; c++) {
-            const float *h = &r->hist[c][base - (half - 1)];
-            float sum = 0.0f;
-            for (int j = 0; j < taps; j++) sum += h[j] * k[j];
-            out[out_n * r->channels + c] = sum;
-        }
-        if (++out_n == 256) {
-            mp3enc_push(e, out, out_n);
-            out_n = 0;
-        }
-        r->pos += r->step;
-    }
-    if (out_n > 0) mp3enc_push(e, out, out_n);
-    int drop = (int)r->pos - (half - 1);
-    if (drop > 0) {
-        if (drop > r->len) drop = r->len;
-        for (int c = 0; c < r->channels; c++) memmove(r->hist[c], r->hist[c] + drop, sizeof(float) * (size_t)(r->len - drop));
-        r->len -= drop;
-        r->pos -= drop;
+    int off = 0;
+    while (off < n) {
+        int fed = rs_feed_f32(r, in + (size_t)off * (size_t)r->channels, n - off);
+        if (fed <= 0) break;
+        off += fed;
+        int got;
+        while ((got = rs_drain_f32(r, out, 256)) > 0) mp3enc_push(e, out, got);
     }
 }
 

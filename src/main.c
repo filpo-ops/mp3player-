@@ -38,6 +38,7 @@
 #include "picker.h"
 #include "playlist.h"
 #include "plpanel.h"
+#include "rg.h"
 #include "screen.h"
 #include "sound.h"
 #include "state.h"
@@ -52,6 +53,7 @@ static void print_usage(FILE *out) {
             "  mp3_player [file|folder|playlist ...]\n"
             "  mp3_player --convert <in> <out> [kbps|vbr|V0..V9]\n"
             "  mp3_player --decode <in> <out.raw>\n"
+            "  mp3_player --replaygain <file ...>\n"
             "  mp3_player --help | --version\n");
 }
 
@@ -117,6 +119,43 @@ static int convert_cli(const char *in_path, const char *out_path, int kbps) {
                 in_st.st_size / 1048576.0, out_st.st_size / 1048576.0,
                 100.0 * out_st.st_size / (in_st.st_size ? in_st.st_size : 1), now_seconds() - t0);
     return 0;
+}
+
+/* Headless EBU R128 / ReplayGain 2.0 (-18 LUFS) loudness scan for one or more files */
+static int replaygain_cli(int nfiles, char *files[]) {
+    RgScanner **scanners = (RgScanner **)calloc((size_t)nfiles, sizeof(RgScanner *));
+    if (!scanners) return 1;
+    int scanned = 0, failed = 0;
+    for (int i = 0; i < nfiles; i++) {
+        RgScanner *s = (RgScanner *)calloc(1, sizeof(RgScanner));
+        if (!s) { failed++; continue; }
+        RgResult r;
+        if (!rg_scan_file(files[i], s, &r)) {
+            fprintf(stderr, "cannot scan %s\n", files[i]);
+            free(s);
+            failed++;
+            continue;
+        }
+        if (r.valid)
+            printf("%+6.2f dB  peak %.6f  (%6.2f LUFS)  %s\n", r.gain_db, r.peak, r.lufs, files[i]);
+        else
+            printf("   n/a     peak %.6f  (  silent  )  %s\n", r.peak, files[i]);
+        scanners[scanned++] = s;
+    }
+    if (scanned > 1) {
+        RgResult alb = rg_album_finish((const RgScanner *const *)scanners, scanned);
+        if (alb.valid)
+            printf("%+6.2f dB  peak %.6f  (%6.2f LUFS)  [Album: %d tracks]\n",
+                   alb.gain_db, alb.peak, alb.lufs, scanned);
+        else
+            printf("   n/a     peak %.6f  (  silent  )  [Album: %d tracks]\n", alb.peak, scanned);
+    }
+    for (int i = 0; i < scanned; i++) {
+        rg_free(scanners[i]);
+        free(scanners[i]);
+    }
+    free(scanners);
+    return (scanned > 0 && failed == 0) ? 0 : 1;
 }
 
 static volatile sig_atomic_t g_quit = 0;
@@ -238,6 +277,10 @@ int main(int argc, char *argv[]) {
         if (argc < 4) { print_usage(stderr); return 2; }
         return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
     }
+    if (argc >= 2 && !strcmp(argv[1], "--replaygain")) {
+        if (argc < 3) { print_usage(stderr); return 2; }
+        return replaygain_cli(argc - 2, argv + 2);
+    }
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] != '\0') {
         fprintf(stderr, "Unknown option '%s'\n", argv[1]);
         print_usage(stderr);
@@ -301,7 +344,8 @@ int main(int argc, char *argv[]) {
     GuiWindow gui;
     g_eng.demo_frames = 2000;
     g_eng.hdr = trk->first_hdr;
-    audio_init(&g_eng.ao, trk->sample_rate, trk->channels);
+    g_eng.ao.oss_fd = -1;
+    g_eng.ao.pipe_fd = -1;
     gui_init(&gui);
     fbrowse_init();
     pl_update_filter();

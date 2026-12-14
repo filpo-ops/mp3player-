@@ -64,14 +64,7 @@ static int socket_exists(const char *path) {
     return path && path[0] && stat(path, &st) == 0;
 }
 
-void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
-    memset(ao, 0, sizeof(*ao));
-    ao->oss_fd = -1;
-    ao->pipe_fd = -1;
-    ao->sample_rate = sample_rate;
-    ao->channels = channels;
-    ao->bits = 32;
-    ao->dither = 0x9E3779B9u;
+static int audio_try_oss(RawAudioOut *ao, int sample_rate, int channels) {
 #ifdef __linux__
     ao->oss_fd = open("/dev/dsp", O_WRONLY | O_CLOEXEC);
     if (ao->oss_fd >= 0) {
@@ -89,15 +82,62 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
             ao->oss_fd = -1;
             ao->bits = 32;
         } else {
-            return;
+            return 1;
         }
     }
+#else
+    (void)ao; (void)sample_rate; (void)channels;
 #endif
-    char ch_s[16], rate_s[16], ch_eq[32], rate_eq[32], exe[512];
+    return 0;
+}
+
+static int audio_try_pw(RawAudioOut *ao, char *ch_eq, char *rate_eq) {
+    char exe[512];
+    if (!find_exec("pw-cat", exe, sizeof(exe))) return 0;
+    char *argv[] = { "pw-cat", "-p", "--raw", "--format=s32", "--latency=30ms", ch_eq, rate_eq, "-", NULL };
+    return spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid);
+}
+
+static int audio_try_pa(RawAudioOut *ao, char *ch_eq, char *rate_eq) {
+    char exe[512];
+    if (!find_exec("pacat", exe, sizeof(exe))) return 0;
+    char *argv[] = { "pacat", "--format=s32le", "--latency-msec=30", ch_eq, rate_eq, NULL };
+    return spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid);
+}
+
+static int audio_try_alsa(RawAudioOut *ao, char *ch_s, char *rate_s) {
+    char exe[512];
+    if (!find_exec("aplay", exe, sizeof(exe))) return 0;
+    char *argv[] = { "aplay", "-q", "-D", "plug:default", "-B", "40000", "-f", "S32_LE", "-c", ch_s, "-r", rate_s, "-", NULL };
+    return spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid);
+}
+
+void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
+    memset(ao, 0, sizeof(*ao));
+    ao->oss_fd = -1;
+    ao->pipe_fd = -1;
+    ao->sample_rate = sample_rate;
+    ao->channels = channels;
+    ao->bits = 32;
+    ao->dither = 0x9E3779B9u;
+
+    char ch_s[16], rate_s[16], ch_eq[32], rate_eq[32];
     snprintf(ch_s, sizeof(ch_s), "%d", channels);
     snprintf(rate_s, sizeof(rate_s), "%d", sample_rate);
     snprintf(ch_eq, sizeof(ch_eq), "--channels=%d", channels);
     snprintf(rate_eq, sizeof(rate_eq), "--rate=%d", sample_rate);
+
+    /* Optional backend override: MP3_PLAYER_AUDIO=pipewire|pulse|alsa|oss|none */
+    const char *pref = getenv("MP3_PLAYER_AUDIO");
+    if (pref && pref[0]) {
+        if (!strcasecmp(pref, "none") || !strcasecmp(pref, "null")) { ao->broken = 1; return; }
+        if (!strcasecmp(pref, "oss")) { if (audio_try_oss(ao, sample_rate, channels)) return; ao->broken = 1; return; }
+        if (!strcasecmp(pref, "pipewire") || !strcasecmp(pref, "pw-cat")) { if (audio_try_pw(ao, ch_eq, rate_eq)) return; ao->broken = 1; return; }
+        if (!strcasecmp(pref, "pulse") || !strcasecmp(pref, "pacat")) { if (audio_try_pa(ao, ch_eq, rate_eq)) return; ao->broken = 1; return; }
+        if (!strcasecmp(pref, "alsa") || !strcasecmp(pref, "aplay")) { if (audio_try_alsa(ao, ch_s, rate_s)) return; ao->broken = 1; return; }
+    }
+
+    if (audio_try_oss(ao, sample_rate, channels)) return;
 
     /* Prefer whichever sound server is actually running: PipeWire -> PulseAudio -> ALSA */
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -109,26 +149,11 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels) {
     int have_pw = getenv("PIPEWIRE_REMOTE") || socket_exists(pw_sock);
     int have_pa = getenv("PULSE_SERVER") || socket_exists(pa_sock);
 
-    if (have_pw && find_exec("pw-cat", exe, sizeof(exe))) {
-        char *argv[] = { "pw-cat", "-p", "--raw", "--format=s32", ch_eq, rate_eq, "-", NULL };
-        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
-    }
-    if (have_pa && find_exec("pacat", exe, sizeof(exe))) {
-        char *argv[] = { "pacat", "--format=s32le", ch_eq, rate_eq, NULL };
-        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
-    }
-    if (!have_pw && find_exec("pw-cat", exe, sizeof(exe))) {
-        char *argv[] = { "pw-cat", "-p", "--raw", "--format=s32", ch_eq, rate_eq, "-", NULL };
-        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
-    }
-    if (!have_pa && find_exec("pacat", exe, sizeof(exe))) {
-        char *argv[] = { "pacat", "--format=s32le", ch_eq, rate_eq, NULL };
-        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
-    }
-    if (find_exec("aplay", exe, sizeof(exe))) {
-        char *argv[] = { "aplay", "-q", "-D", "plug:default", "-f", "S32_LE", "-c", ch_s, "-r", rate_s, "-", NULL };
-        if (spawn_sink(exe, argv, &ao->pipe_fd, &ao->pid)) return;
-    }
+    if (have_pw && audio_try_pw(ao, ch_eq, rate_eq)) return;
+    if (have_pa && audio_try_pa(ao, ch_eq, rate_eq)) return;
+    if (!have_pw && audio_try_pw(ao, ch_eq, rate_eq)) return;
+    if (!have_pa && audio_try_pa(ao, ch_eq, rate_eq)) return;
+    if (audio_try_alsa(ao, ch_s, rate_s)) return;
     ao->broken = 1;
 }
 
@@ -168,27 +193,47 @@ int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels) 
     return 1;
 }
 
-void audio_close(RawAudioOut *ao) {
-    if (ao->oss_fd >= 0) { close(ao->oss_fd); ao->oss_fd = -1; }
+static void audio_shutdown(RawAudioOut *ao, int drain) {
+    if (ao->oss_fd >= 0) {
+#ifdef __linux__
+        if (!drain) ioctl(ao->oss_fd, SNDCTL_DSP_RESET, 0);
+#endif
+        close(ao->oss_fd);
+        ao->oss_fd = -1;
+    }
     if (ao->pid > 0) {
         if (ao->pipe_fd >= 0) { close(ao->pipe_fd); ao->pipe_fd = -1; }
-        /* Give the sink up to ~200 ms to drain buffered audio, then terminate it cleanly */
         int reaped = 0;
-        for (int tries = 0; tries < 20; tries++) {
-            pid_t w = waitpid(ao->pid, NULL, WNOHANG);
-            if (w == ao->pid || (w < 0 && errno == ECHILD)) { reaped = 1; break; }
-            usleep(10000);
-        }
-        if (!reaped) {
-            kill(ao->pid, SIGTERM);
+        if (drain) {
+            /* Give the sink up to ~200 ms to drain buffered audio, then terminate it cleanly */
             for (int tries = 0; tries < 20; tries++) {
                 pid_t w = waitpid(ao->pid, NULL, WNOHANG);
                 if (w == ao->pid || (w < 0 && errno == ECHILD)) { reaped = 1; break; }
                 usleep(10000);
             }
+        }
+        if (!reaped) {
+            kill(ao->pid, SIGTERM);
+            int limit = drain ? 20 : 10;
+            for (int tries = 0; tries < limit; tries++) {
+                pid_t w = waitpid(ao->pid, NULL, WNOHANG);
+                if (w == ao->pid || (w < 0 && errno == ECHILD)) { reaped = 1; break; }
+                usleep(drain ? 10000 : 5000);
+            }
             if (!reaped) { kill(ao->pid, SIGKILL); waitpid(ao->pid, NULL, 0); }
         }
         ao->pid = 0;
     }
+    ao->sample_rate = 0;
+    ao->channels = 0;
+    ao->broken = 0;
+}
+
+void audio_close(RawAudioOut *ao) {
+    audio_shutdown(ao, 1);
+}
+
+void audio_drop(RawAudioOut *ao) {
+    audio_shutdown(ao, 0);
 }
 

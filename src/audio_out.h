@@ -19,6 +19,9 @@ void audio_init(RawAudioOut *ao, int sample_rate, int channels);
 /* samples x channels of 24-bit sound; 0 when there is no working sink, so the
  * caller must keep time itself */
 int audio_write(RawAudioOut *ao, const int32_t *pcm, int samples, int channels);
+/* Graceful close: lets buffered audio finish draining (up to ~200 ms) */
 void audio_close(RawAudioOut *ao);
+/* Immediate drop: discards buffered audio right away for snappy pause/seek */
+void audio_drop(RawAudioOut *ao);
 
 #endif
