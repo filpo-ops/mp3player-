@@ -58,6 +58,7 @@ void gui_init(GuiWindow *win);
 void gui_sync(GuiWindow *win);
 char *x11_dnd_fetch(GuiWindow *win);
 void gui_set_bar(GuiWindow *win, int on);
+void gui_save_pos(GuiWindow *win);
 void gui_present(GuiWindow *win);
 int gui_is_visible(const GuiWindow *win);
 int gui_fd(const GuiWindow *win);

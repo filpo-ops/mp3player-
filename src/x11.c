@@ -4,8 +4,10 @@
 #include "gui.h"
 #include "input.h"
 #include "playlist.h"
+#include "plpanel.h"
 #include "screen.h"
 #include "sound.h"
+#include "state.h"
 
 /* ============================================================================
  * X11 WINDOW DRIVER: THE RAW PROTOCOL OVER A UNIX SOCKET (XORG OR XWAYLAND)
@@ -413,6 +415,17 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     win->scale = x11_choose_scale(win, fd, root_win);
     const int s = win->scale;
+    int init_x = 120, init_y = 120;
+    if (g_win_pos_valid) {
+        init_x = g_win_x;
+        init_y = g_win_y;
+        if (init_x < 0) init_x = 0;
+        if (init_y < 0) init_y = 0;
+        if (win->screen_w > 64 && init_x > win->screen_w - 64) init_x = win->screen_w - 64;
+        if (win->screen_h > 64 && init_y > win->screen_h - 64) init_y = win->screen_h - 64;
+    }
+    win->main_x = init_x;
+    win->main_y = init_y;
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
@@ -428,7 +441,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         int n = 8;
         pkt[1] = k ? win->bar_wid : win->wid;
         pkt[2] = root_win;
-        pkt[3] = k ? 0 : (120 | (120 << 16));
+        pkt[3] = k ? 0 : (((uint32_t)(uint16_t)init_x) | ((uint32_t)(uint16_t)init_y << 16));
         pkt[4] = k ? ((uint32_t)(BAR_W * s) | (uint32_t)(BAR_H * s) << 16) : ((uint32_t)(GUI_W * s) | (uint32_t)(GUI_H * s) << 16);
         pkt[5] = 0 | (1 << 16);    /* no border, InputOutput */
         pkt[6] = argb_visual ? argb_visual : root_visual;
@@ -461,7 +474,8 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         uint32_t w = k ? win->bar_wid : win->wid;
         x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
         x11_set_property(win, w, 67 /* WM_CLASS */, 31 /* STRING */, 8, "mp3_player\0MP3 Player", 22);
-        x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s, 0, 0, 0);
+        x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s,
+                       k ? 0 : init_x, k ? 0 : init_y, !k && g_win_pos_valid);
         if (atom_protocols && win->atom_delete)
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
@@ -887,6 +901,9 @@ void gui_set_bar(GuiWindow *win, int on) {
         if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
             win->main_x = *(int16_t *)&rep[12];
             win->main_y = *(int16_t *)&rep[14];
+            g_win_x = win->main_x;
+            g_win_y = win->main_y;
+            g_win_pos_valid = 1;
         }
         /* Centred over the player, at the top of its monitor (the whole desktop without RandR) */
         int left = 0, top = 0, right = win->screen_w;
@@ -921,6 +938,21 @@ void gui_set_bar(GuiWindow *win, int on) {
     g_bar_mode = on;
     win->obscured = 0;
     g_full_repaint = 1;
+}
+
+void gui_save_pos(GuiWindow *win) {
+    if (win->mode != 1 || win->x11_fd < 0) return;
+    if (!g_bar_mode && win->mapped) {
+        uint32_t tc[4] = { 40 | (4 << 16), win->wid, win->root, 0 };
+        uint8_t rep[32];
+        if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
+            win->main_x = *(int16_t *)&rep[12];
+            win->main_y = *(int16_t *)&rep[14];
+        }
+    }
+    g_win_x = win->main_x;
+    g_win_y = win->main_y;
+    g_win_pos_valid = 1;
 }
 
 int gui_is_visible(const GuiWindow *win) {
@@ -1116,6 +1148,8 @@ void gui_poll(GuiWindow *win) {
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
             else if (ch == 'v' || ch == 'V') toggle_mute();
+            else if (ch == 'w' || ch == 'W') input_push(ACT_VIZ_MODE);
+            else if (ch == 'l' || ch == 'L') input_push(ACT_TOGGLE_PL);
             else if (ch == 'g' || ch == 'G') input_push(ACT_REPLAYGAIN);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();

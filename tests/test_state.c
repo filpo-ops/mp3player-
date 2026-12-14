@@ -1,7 +1,9 @@
 /* State persistence and cover art unit tests */
 #include "test.h"
+#include "controls.h"
 #include "cover.h"
 #include "engine.h"
+#include "gui.h"
 #include "playlist.h"
 #include "sound.h"
 #include "state.h"
@@ -27,6 +29,12 @@ int main(void) {
     g_eq.gain_db[2] = -4;
     g_eq.gain_db[4] = 9;
     g_replay_gain = RG_ALBUM;
+    g_eng.speed_step = 2;
+    g_bar_mode = 1;
+    g_albumart.show_big = 1;
+    gui_set_theme(THEME_SYNTHWAVE);
+    g_viz_mode = VIZ_WATERFALL;
+    g_win_pos_valid = 1; g_win_x = 340; g_win_y = 180;
 
     Track trk;
     memset(&trk, 0, sizeof(trk));
@@ -36,7 +44,11 @@ int main(void) {
     /* Reset everything, then reload */
     pl_clear();
     g_volume = 0; g_muted = 0; g_repeat = REPEAT_OFF; g_shuffle = 0;
-    g_eng.xfade = 0; g_eq.enabled = 1; g_replay_gain = RG_OFF;
+    g_eng.xfade = 0; g_eng.speed_step = 0; g_eq.enabled = 1; g_replay_gain = RG_OFF;
+    g_bar_mode = 0; g_saved_bar_mode = 0; g_albumart.show_big = 0;
+    gui_set_theme(THEME_SPACE);
+    g_viz_mode = VIZ_SPECTRUM;
+    g_win_pos_valid = 0; g_win_x = 0; g_win_y = 0;
     memset(g_eq.gain_db, 0, sizeof(g_eq.gain_db));
 
     char file[1024];
@@ -48,8 +60,26 @@ int main(void) {
     CHECK(fabs(pos - 42.75) < 0.02 && item == 1, "state_load pos=%.2f item=%d", pos, item);
     CHECK(g_volume == 73 && g_muted == 1 && g_repeat == REPEAT_ALL && g_shuffle == 1,
           "state_load modes: vol=%d muted=%d rep=%d shuf=%d", g_volume, g_muted, g_repeat, g_shuffle);
-    CHECK(g_eng.xfade == 6 && g_eq.enabled == 0 && g_replay_gain == RG_ALBUM,
-          "state_load xfade=%d eq=%d rg=%d", g_eng.xfade, g_eq.enabled, g_replay_gain);
+    CHECK(g_eng.xfade == 6 && g_eng.speed_step == 2 && g_eq.enabled == 0 && g_replay_gain == RG_ALBUM,
+          "state_load xfade=%d speed=%d eq=%d rg=%d", g_eng.xfade, g_eng.speed_step, g_eq.enabled, g_replay_gain);
+    CHECK(g_saved_bar_mode == 1 && g_albumart.show_big == 1 && g_theme_idx == THEME_SYNTHWAVE && g_viz_mode == VIZ_WATERFALL,
+          "state_load UI: bar=%d big=%d theme=%d viz=%d", g_saved_bar_mode, g_albumart.show_big, g_theme_idx, g_viz_mode);
+    CHECK(g_win_pos_valid && g_win_x == 340 && g_win_y == 180,
+          "state_load win_pos: valid=%d (%d,%d)", g_win_pos_valid, g_win_x, g_win_y);
+
+    /* Per-file resume map: saves long tracks (>=10m), skips short tracks, clears near end */
+    state_resume_put("/music/short.mp3", 90.0, 240.0);
+    CHECK(state_resume_get("/music/short.mp3") == 0.0, "short track not stored in resume map");
+    state_resume_put("/music/mix_a.mp3", 1234.5, 3600.0);
+    state_resume_put("/music/podcast_b.flac", 450.25, 1800.0);
+    CHECK(fabs(state_resume_get("/music/mix_a.mp3") - 1234.5) < 0.02, "resume map hit mix_a");
+    CHECK(fabs(state_resume_get("/music/podcast_b.flac") - 450.25) < 0.02, "resume map hit podcast_b");
+    state_resume_put("/music/mix_a.mp3", 3592.0, 3600.0); /* within 15s of end -> cleared */
+    CHECK(state_resume_get("/music/mix_a.mp3") == 0.0, "resume map clears finished track");
+    CHECK(fabs(state_resume_get("/music/podcast_b.flac") - 450.25) < 0.02, "other resume entry preserved");
+
+    gui_set_theme(THEME_SPACE);
+    g_viz_mode = VIZ_SPECTRUM;
     CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[4] == 9,
           "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[4]);
     CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].path, "/music/a.mp3") && !strcmp(g_pl.it[1].path, "/music/b.flac"),
@@ -94,6 +124,9 @@ int main(void) {
         rmdir(covdir);
     }
 
+    char rpath[320];
+    snprintf(rpath, sizeof(rpath), "%s/mp3_player/resume", xdg);
+    unlink(rpath);
     unlink(spath);
     unlink(ppath);
     char sub[300];

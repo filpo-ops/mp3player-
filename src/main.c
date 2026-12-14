@@ -347,6 +347,7 @@ int main(int argc, char *argv[]) {
     g_eng.ao.oss_fd = -1;
     g_eng.ao.pipe_fd = -1;
     gui_init(&gui);
+    if (g_saved_bar_mode && gui.mode != 3) gui_set_bar(&gui, 1);
     fbrowse_init();
     pl_update_filter();
     mpris_init();
@@ -355,6 +356,16 @@ int main(int argc, char *argv[]) {
         /* Back where it stopped, paused: one press of play carries on */
         g_eng.cur_frame = seek_track(dec, trk, (int)(resume_at * trk->sample_rate / 1152.0));
         g_eng.paused = 1;
+    } else if (trk->path[0] && trk->sample_rate > 0) {
+        double dur = (double)trk->total_samples / trk->sample_rate;
+        double saved_pos = (dur >= RESUME_MIN_DURATION) ? state_resume_get(trk->path) : 0.0;
+        if (saved_pos >= 10.0 && saved_pos < dur - 15.0) {
+            g_eng.cur_frame = seek_track(dec, trk, (int)(saved_pos * trk->sample_rate / 1152.0));
+            char tbuf[16], note[32];
+            fmt_time(tbuf, sizeof(tbuf), (int)saved_pos);
+            snprintf(note, sizeof(note), "RESUMED AT %s", tbuf);
+            osd_show(note);
+        }
     }
     if (pipe2(g_eng.wake_fd, O_NONBLOCK | O_CLOEXEC) < 0) g_eng.wake_fd[0] = g_eng.wake_fd[1] = -1;
 
@@ -375,6 +386,8 @@ int main(int argc, char *argv[]) {
     unsigned seen_serial = g_eng.serial;
     int first_pass = 1, probe_at = 0, need_draw = 1;
     double next_frame = 0.0, last_frame = 0.0;
+    char prev_track_path[1024] = "";
+    double prev_track_pos = 0.0, prev_track_dur = 0.0;
 
     pthread_mutex_lock(&g_lock);
     while (!g_quit) {
@@ -760,8 +773,26 @@ int main(int argc, char *argv[]) {
         /* A different track from the one on screen, however it came about */
         if (g_eng.serial != seen_serial || first_pass) {
             seen_serial = g_eng.serial;
-            if (!first_pass) state_save(trk, 0.0);
+            if (!first_pass) {
+                if (prev_track_path[0] && prev_track_dur >= RESUME_MIN_DURATION)
+                    state_resume_put(prev_track_path, prev_track_pos, prev_track_dur);
+                if (trk->path[0] && trk->sample_rate > 0 && g_eng.cur_frame == 0) {
+                    double dur = (double)trk->total_samples / trk->sample_rate;
+                    double rp = (dur >= RESUME_MIN_DURATION) ? state_resume_get(trk->path) : 0.0;
+                    if (rp >= 10.0 && rp < dur - 15.0) {
+                        g_eng.cur_frame = seek_track(dec, trk, (int)(rp * trk->sample_rate / 1152.0));
+                        char tbuf[16], note[32];
+                        fmt_time(tbuf, sizeof(tbuf), (int)rp);
+                        snprintf(note, sizeof(note), "RESUMED AT %s", tbuf);
+                        osd_show(note);
+                    }
+                }
+                state_save(trk, (trk->sample_rate > 0) ? g_eng.cur_frame * 1152.0 / trk->sample_rate : 0.0);
+            }
             first_pass = 0;
+            snprintf(prev_track_path, sizeof(prev_track_path), "%s", trk->path);
+            prev_track_dur = (trk->sample_rate > 0) ? (double)trk->total_samples / trk->sample_rate : 0.0;
+            prev_track_pos = (trk->sample_rate > 0) ? g_eng.cur_frame * 1152.0 / trk->sample_rate : 0.0;
             if (g_conv.state == CONV_DONE || g_conv.state == CONV_FAILED) g_conv.state = CONV_IDLE;
             if (g_pl.cur >= 0 && trk->path[0]) {
                 PlItem *it = &g_pl.it[g_pl.cur];
@@ -772,6 +803,8 @@ int main(int argc, char *argv[]) {
             lyrics_track_changed();
             if (g_eng.serial != seen_serial) continue;
         }
+        if (trk->path[0] && trk->sample_rate > 0 && !strcmp(prev_track_path, trk->path))
+            prev_track_pos = g_eng.cur_frame * 1152.0 / trk->sample_rate;
 
         /* Read the next track ahead of time, so the two join without a gap */
         int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
@@ -833,9 +866,13 @@ int main(int argc, char *argv[]) {
     g_eng.stop = 1;
     pthread_cond_signal(&g_cond);
     double position = (trk->sample_rate > 0) ? g_eng.cur_frame * 1152.0 / trk->sample_rate : 0.0;
+    double duration = (trk->sample_rate > 0) ? (double)trk->total_samples / trk->sample_rate : 0.0;
     pthread_mutex_unlock(&g_lock);
     pthread_join(engine, NULL);
 
+    gui_save_pos(&gui);
+    if (trk->path[0] && duration >= RESUME_MIN_DURATION)
+        state_resume_put(trk->path, position, duration);
     state_save(trk, position);
     picker_cancel(&picker);
     conv_cancel(&g_conv);

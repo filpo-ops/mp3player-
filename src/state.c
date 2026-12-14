@@ -1,12 +1,20 @@
-/* What is kept between runs in $XDG_CONFIG_HOME/mp3_player: volume, modes, equalizer, the last track and position, and the list */
+/* What is kept between runs in $XDG_CONFIG_HOME/mp3_player: volume, modes, equalizer, theme, visualizer, speed, geometry, resume map, the last track and position, and the list */
 #include "state.h"
+#include "controls.h"
+#include "cover.h"
 #include "engine.h"
+#include "gui.h"
 #include "playlist.h"
 #include "sound.h"
+#include "tempo.h"
 
-/* The state file: $XDG_CONFIG_HOME (or ~/.config) /mp3_player/state, its folders
+int g_win_pos_valid;
+int g_win_x, g_win_y;
+int g_saved_bar_mode;
+
+/* The state file: $XDG_CONFIG_HOME (or ~/.config) /mp3_player/<name>, its folders
  * made first when create is set; 0 without a home */
-static int state_file(char *out, size_t out_max, int create) {
+static int config_file(const char *name, char *out, size_t out_max, int create) {
     const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
     char dir[1024];
     if (xdg && xdg[0] == '/') snprintf(dir, sizeof(dir), "%s", xdg);
@@ -16,8 +24,12 @@ static int state_file(char *out, size_t out_max, int create) {
     size_t len = strlen(dir);
     snprintf(dir + len, sizeof(dir) - len, "/mp3_player");
     if (create) mkdir(dir, 0755);
-    snprintf(out, out_max, "%s/state", dir);
+    snprintf(out, out_max, "%s/%s", dir, name);
     return 1;
+}
+
+static int state_file(char *out, size_t out_max, int create) {
+    return config_file("state", out, out_max, create);
 }
 
 static FILE *atomic_open(const char *path, char *tmp, size_t tmp_max) {
@@ -53,9 +65,13 @@ void state_save(const Track *trk, double position) {
     }
     if (trk->path[0] && pl_item_is(g_pl.cur, trk)) fprintf(f, "item=%d\n", g_pl.cur);   /* which, of a CUE sheet's tracks */
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
-    fprintf(f, "crossfade=%d\n", g_eng.xfade);
+    fprintf(f, "crossfade=%d\nspeed=%d\n", g_eng.xfade, g_eng.speed_step);
     fprintf(f, "eq_on=%d\neq_bands=%d,%d,%d,%d,%d\nreplaygain=%d\n",
             g_eq.enabled, g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2], g_eq.gain_db[3], g_eq.gain_db[4], g_replay_gain);
+    fprintf(f, "bar_mode=%d\nbig_cover=%d\ntheme=%s\nviz=%s\n",
+            g_bar_mode ? 1 : 0, g_albumart.show_big ? 1 : 0,
+            GUI_THEMES[g_theme_idx].key, VIZ_KEY[g_viz_mode]);
+    if (g_win_pos_valid) fprintf(f, "win_pos=%d,%d\n", g_win_x, g_win_y);
     atomic_finish(f, tmp, path);
 
     /* The list beside it, one path per line (skip rewriting if unchanged for the same config path) */
@@ -155,6 +171,24 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
         else if (!strcmp(line, "eq_on"))    g_eq.enabled = atoi(val) != 0;
         else if (!strcmp(line, "replaygain")) { int v = atoi(val); g_replay_gain = (v < 0) ? 0 : (v > 2) ? 2 : v; }
         else if (!strcmp(line, "crossfade")) g_eng.xfade = (atoi(val) / 2 * 2 < 0) ? 0 : (atoi(val) / 2 * 2 > 8) ? 8 : atoi(val) / 2 * 2;
+        else if (!strcmp(line, "speed")) {
+            int s = atoi(val);
+            if (s < -TEMPO_NORMAL) s = -TEMPO_NORMAL;
+            if (s >= TEMPO_STEPS - TEMPO_NORMAL) s = TEMPO_STEPS - TEMPO_NORMAL - 1;
+            g_eng.speed_step = s;
+        }
+        else if (!strcmp(line, "bar_mode"))  g_saved_bar_mode = atoi(val) != 0;
+        else if (!strcmp(line, "big_cover")) g_albumart.show_big = atoi(val) != 0;
+        else if (!strcmp(line, "theme"))     gui_set_theme(gui_theme_by_key(val));
+        else if (!strcmp(line, "viz"))       g_viz_mode = viz_mode_by_key(val);
+        else if (!strcmp(line, "win_pos")) {
+            int wx = 0, wy = 0;
+            if (sscanf(val, "%d,%d", &wx, &wy) == 2 && wx >= -4096 && wx <= 16384 && wy >= -4096 && wy <= 16384) {
+                g_win_x = wx;
+                g_win_y = wy;
+                g_win_pos_valid = 1;
+            }
+        }
         else if (!strcmp(line, "eq_bands")) {
             sscanf(val, "%d,%d,%d,%d,%d", &g_eq.gain_db[0], &g_eq.gain_db[1], &g_eq.gain_db[2], &g_eq.gain_db[3], &g_eq.gain_db[4]);
             for (int b = 0; b < EQ_BANDS; b++) {
@@ -168,4 +202,89 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
                 if (!strcmp(val, REPEAT_KEY[i])) g_repeat = i;
     }
     fclose(f);
+}
+
+/* Per-file resume map ($XDG_CONFIG_HOME/mp3_player/resume), LRU-capped at 256 entries */
+#define RESUME_MAX_ENTRIES 256
+
+typedef struct {
+    double pos;
+    char path[PATH_MAX];
+} ResumeEntry;
+
+static int resume_load_all(const char *rpath, ResumeEntry *entries, int cap) {
+    FILE *f = fopen(rpath, "r");
+    if (!f) return 0;
+    int n = 0;
+    char line[PATH_MAX + 64];
+    while (n < cap && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *tab = strchr(line, '\t');
+        if (!tab || tab == line || tab[1] != '/') continue;
+        *tab = '\0';
+        char *endp = NULL;
+        double pos = strtod(line, &endp);
+        if (endp == line || !isfinite(pos) || pos <= 0.0 || pos >= 1e9) continue;
+        entries[n].pos = pos;
+        snprintf(entries[n].path, sizeof(entries[n].path), "%s", tab + 1);
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
+void state_resume_put(const char *path, double position, double duration) {
+    if (!path || !path[0] || !isfinite(duration) || duration < RESUME_MIN_DURATION) return;
+    char abs_path[PATH_MAX], rpath[1100], tmp[1132];
+    pl_absolute(path, abs_path, sizeof(abs_path));
+    if (!abs_path[0] || strpbrk(abs_path, "\t\r\n")) return;
+    if (!config_file("resume", rpath, sizeof(rpath), 1)) return;
+
+    ResumeEntry *entries = (ResumeEntry *)calloc(RESUME_MAX_ENTRIES, sizeof(ResumeEntry));
+    if (!entries) return;
+    int n = resume_load_all(rpath, entries, RESUME_MAX_ENTRIES);
+
+    /* Remove any existing entry for this file */
+    int out_n = 0;
+    for (int i = 0; i < n; i++) {
+        if (strcmp(entries[i].path, abs_path) != 0) entries[out_n++] = entries[i];
+    }
+
+    int keep = isfinite(position) && position >= 10.0 && position < duration - 15.0;
+    FILE *f = atomic_open(rpath, tmp, sizeof(tmp));
+    if (f) {
+        int written = 0;
+        if (keep) {
+            fprintf(f, "%.2f\t%s\n", position, abs_path);
+            written++;
+        }
+        for (int i = 0; i < out_n && written < RESUME_MAX_ENTRIES; i++, written++)
+            fprintf(f, "%.2f\t%s\n", entries[i].pos, entries[i].path);
+        atomic_finish(f, tmp, rpath);
+    }
+    free(entries);
+}
+
+double state_resume_get(const char *path) {
+    if (!path || !path[0]) return 0.0;
+    char abs_path[PATH_MAX], rpath[1100];
+    pl_absolute(path, abs_path, sizeof(abs_path));
+    if (!abs_path[0] || !config_file("resume", rpath, sizeof(rpath), 0)) return 0.0;
+    FILE *f = fopen(rpath, "r");
+    if (!f) return 0.0;
+    double found = 0.0;
+    char line[PATH_MAX + 64];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *tab = strchr(line, '\t');
+        if (!tab || tab == line) continue;
+        if (strcmp(tab + 1, abs_path) != 0) continue;
+        *tab = '\0';
+        char *endp = NULL;
+        double pos = strtod(line, &endp);
+        if (endp != line && isfinite(pos) && pos > 0.0 && pos < 1e9) found = pos;
+        break;
+    }
+    fclose(f);
+    return found;
 }
