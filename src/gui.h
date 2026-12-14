@@ -62,8 +62,14 @@ typedef struct { int x, y, w, h; } GuiRect;
 #define BAR_W 720
 #define BAR_H 44
 
-#define TEXT_W(s, scale) ((int)strlen(s) * 9 * (scale) - (scale))
-#define SMALL_W(s)       ((int)strlen(s) * 6 - 1)
+int gui_text_w(const char *str, int scale);
+int gui_small_w(const char *str);
+uint32_t gui_utf8_next(const char **p);
+uint64_t gui_font8_glyph(uint32_t cp, uint32_t comb);
+uint64_t gui_font5_glyph(uint32_t cp, uint32_t comb);
+
+#define TEXT_W(s, scale) gui_text_w((s), (scale))
+#define SMALL_W(s)       gui_small_w((s))
 
 /* Monochrome icons, '#' = ink, drawn on the 2 px art grid */
 typedef struct { int w, h; const char *rows[9]; } Icon;

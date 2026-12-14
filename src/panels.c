@@ -88,25 +88,29 @@ void gui_spectrum_panel(void) {
     }
 }
 
-/* Text broken at spaces over up to max_lines lines of width w; returns the y below it */
+/* Text broken at spaces over up to max_lines lines of width w (UTF-8 aware); returns the y below it */
 static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int max_lines) {
     int per_line = (w + 1) / 9;
-    size_t len = strlen(text);
-    for (int line = 0; line < max_lines && len > 0; line++) {
-        size_t take = len;
-        if ((int)take > per_line) {
-            take = (size_t)per_line;
-            size_t sp = take;
-            while (sp > 0 && text[sp] != ' ') sp--;
-            if (sp > 0 && line + 1 < max_lines) take = sp;
+    if (per_line < 1) per_line = 1;
+    for (int line = 0; line < max_lines && *text; line++) {
+        const char *p = text, *last_sp = NULL, *take_end = text;
+        int cols = 0;
+        while (*p && cols < per_line) {
+            if (*p == ' ') last_sp = p;
+            gui_utf8_next(&p);
+            cols++;
+            take_end = p;
         }
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%.*s", (int)take, text);
+        if (*p && last_sp && line + 1 < max_lines) take_end = last_sp;
+        size_t bytes = (size_t)(take_end - text);
+        char buf[256];
+        if (bytes >= sizeof(buf)) bytes = sizeof(buf) - 1;
+        memcpy(buf, text, bytes);
+        buf[bytes] = '\0';
         gui_text(x, y, buf, col, 1);
         y += 11;
-        text += take;
-        len -= take;
-        while (*text == ' ') { text++; len--; }
+        text = take_end;
+        while (*text == ' ') text++;
     }
     return y;
 }
@@ -114,7 +118,7 @@ static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int 
 /* Left panel, cover view: the picture at its biggest and the tags beside it */
 void gui_cover_panel(const Track *trk) {
     const int ox = PANEL_X, oy = PANEL_Y;
-    char text[120];
+    char text[256];
     gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
     gui_heading(ox + 24, oy + 143, 320, "COVER", "");
     gui_screen(ox + 22, oy + 158, 140, 142);
@@ -122,16 +126,16 @@ void gui_cover_panel(const Track *trk) {
     int x = ox + 172, w = 176, y = oy + 160;
 
     gui_small(x, y, "TITLE", C_MUTED);
-    text_utf8((const uint8_t *)trk->tags.title, sizeof(trk->tags.title), text, sizeof(text));
+    utf8_copy((const uint8_t *)trk->tags.title, strnlen(trk->tags.title, sizeof(trk->tags.title)), text, sizeof(text));
     y = gui_wrapped(x, y + 10, w, text[0] ? text : trk->title, C_WHITE, 3) + 4;
     if (trk->tags.artist[0]) {
         gui_small(x, y, "ARTIST", C_MUTED);
-        text_utf8((const uint8_t *)trk->tags.artist, sizeof(trk->tags.artist), text, sizeof(text));
+        utf8_copy((const uint8_t *)trk->tags.artist, strnlen(trk->tags.artist, sizeof(trk->tags.artist)), text, sizeof(text));
         y = gui_wrapped(x, y + 10, w, text, C_CYAN, 2) + 4;
     }
     if (trk->tags.album[0]) {
         gui_small(x, y, "ALBUM", C_MUTED);
-        text_utf8((const uint8_t *)trk->tags.album, sizeof(trk->tags.album), text, sizeof(text));
+        utf8_copy((const uint8_t *)trk->tags.album, strnlen(trk->tags.album, sizeof(trk->tags.album)), text, sizeof(text));
         y = gui_wrapped(x, y + 10, w, text, C_YELLOW, 2) + 4;
     }
     if (trk->tags.track_no > 0 && y + 18 < oy + 300) {
@@ -385,11 +389,11 @@ void gui_help(void) {
 }
 
 /* One lyric line centered in the panel at y: the line being sung in the big font
- * when it fits, the others small. Text the fonts lack becomes ASCII or '?'. */
+ * when it fits, the others small. Renders UTF-8 directly via the extended bitmap fonts. */
 static void lyric_row(const char *utf8, int y, int big, uint32_t col) {
     const int left = PANEL_X + 28, width = 664;
-    char text[128];
-    text_utf8((const uint8_t *)utf8, strlen(utf8), text, sizeof(text));
+    char text[256];
+    utf8_copy((const uint8_t *)utf8, strlen(utf8), text, sizeof(text));
     if (!text[0] && g_lyrics.synced) snprintf(text, sizeof(text), "~ ~ ~");   /* a pause */
     if (big && TEXT_W(text, 1) <= width) {
         gui_text(left + (width - TEXT_W(text, 1)) / 2, y, text, col, 1);

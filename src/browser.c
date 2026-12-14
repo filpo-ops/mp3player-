@@ -175,11 +175,16 @@ void gui_file_browser(void) {
     fb_clamp_scroll();
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
 
-    char dir_ascii[256], heading[128];
-    text_utf8((const uint8_t *)g_fbrowse.dir, strlen(g_fbrowse.dir), dir_ascii, sizeof(dir_ascii));
-    size_t dlen = strlen(dir_ascii);
-    if (dlen > 42) snprintf(heading, sizeof(heading), "...%.39s", dir_ascii + dlen - 39);
-    else snprintf(heading, sizeof(heading), "%.42s", dir_ascii);
+    char dir_utf8[256], heading[264];
+    utf8_copy((const uint8_t *)g_fbrowse.dir, strlen(g_fbrowse.dir), dir_utf8, sizeof(dir_utf8));
+    if (SMALL_W(dir_utf8) > 42 * 6) {
+        /* Skip leading UTF-8 code points until tail fits in 39 columns */
+        const char *p = dir_utf8;
+        while (*p && SMALL_W(p) > 39 * 6) gui_utf8_next(&p);
+        snprintf(heading, sizeof(heading), "...%s", p);
+    } else {
+        snprintf(heading, sizeof(heading), "%s", dir_utf8);
+    }
     gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
 
     int push = gui_button(&R_FB_UP, &BTN_DARK);
@@ -238,11 +243,11 @@ void gui_file_browser(void) {
         }
 
         int name_x = chip_x + 44;
-        char name_ascii[128];
-        text_utf8((const uint8_t *)e->name, strlen(e->name), name_ascii, sizeof(name_ascii));
+        char name_utf8[256];
+        utf8_copy((const uint8_t *)e->name, strlen(e->name), name_utf8, sizeof(name_utf8));
         g_clip = (GuiRect){ name_x, y, right - name_x, PL_ROW_H };
         uint32_t name_col = e->is_dir ? (sel ? C_YELLOW : here ? C_WHITE : C_CYAN) : (sel ? C_YELLOW : here ? C_WHITE : C_ICE);
-        gui_text(name_x, y + 3, name_ascii, name_col, 1);
+        gui_text(name_x, y + 3, name_utf8, name_col, 1);
         g_clip = FULL_CLIP;
     }
 

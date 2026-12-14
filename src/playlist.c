@@ -57,7 +57,7 @@ int pl_append(const char *path) {
     const char *dot = strrchr(base, '.');
     size_t len = strlen(base);
     if (dot && dot != base && strlen(dot) <= 5) len = (size_t)(dot - base);
-    text_utf8((const uint8_t *)base, len, it->label, sizeof(it->label));
+    utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
     g_pl.n++;
     g_pl.order_n = 0;
     g_pl.rev++;
@@ -201,7 +201,7 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     int before = g_pl.n, added = pl_add_path(path, 0, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
         PlItem *it = &g_pl.it[before];
-        if (label[0]) text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+        if (label[0]) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
         if (secs >= 0) it->secs = secs;
     }
     return added;
@@ -374,7 +374,7 @@ int pl_append_cue(const char *path, const PlCue *src) {
     char label[200];
     if (cue->performer[0]) snprintf(label, sizeof(label), "%s - %s", cue->performer, cue->title);
     else                   snprintf(label, sizeof(label), "%s", cue->title);
-    text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+    utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
     it->secs = (cue->end >= 0) ? (cue->end - cue->start) / 75 : -1;
     it->probed = (cue->end >= 0);   /* only the last track's length needs the file's */
     return 1;
@@ -904,8 +904,17 @@ void pl_probe(PlItem *it) {
         if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
     } else {
         if (seconds >= 0) it->secs = (int)seconds;
-        if (t.song[0] && t.artist[0]) { snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song); g_pl.rev++; }
-        else if (t.song[0])           { snprintf(it->label, sizeof(it->label), "%s", t.song); g_pl.rev++; }
+        const char *title_u = t.tags.title[0] ? t.tags.title : t.song;
+        const char *artist_u = t.tags.artist[0] ? t.tags.artist : t.artist;
+        if (title_u[0] && artist_u[0]) {
+            char combined[520];
+            snprintf(combined, sizeof(combined), "%s - %s", artist_u, title_u);
+            utf8_copy((const uint8_t *)combined, strlen(combined), it->label, sizeof(it->label));
+            g_pl.rev++;
+        } else if (title_u[0]) {
+            utf8_copy((const uint8_t *)title_u, strlen(title_u), it->label, sizeof(it->label));
+            g_pl.rev++;
+        }
     }
     tags_free(&t.tags);
     free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */

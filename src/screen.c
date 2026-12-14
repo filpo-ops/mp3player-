@@ -130,12 +130,17 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     push = gui_button(&R_CLOSE, &BTN_RED);
     gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
 
-    /* Header: "ARTIST - TITLE" splits into a big title over the artist line */
+    /* Header: prefer full UTF-8 tags so accents/Unicode render cleanly, else split trk->title */
     gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
-    const char *title = trk->title, *dash = strstr(title, " - ");
-    char artist[100] = "", name[170];
-    if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
-    snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
+    char artist[256] = "", name[256] = "";
+    if (trk->tags.title[0]) {
+        snprintf(name, sizeof(name), "%s", trk->tags.title);
+        snprintf(artist, sizeof(artist), "%s", trk->tags.artist);
+    } else {
+        const char *title = trk->title, *dash = strstr(title, " - ");
+        if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
+        snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
+    }
     if (g_albumart.ok) {
         gui_rect(R_ART.x - 2, R_ART.y - 2, R_ART.w + 4, R_ART.h + 4, gui_hover(&R_ART) ? C_YELLOW : C_PANEL_HI);
         gui_bitmap(g_albumart.thumb, ART_THUMB, ART_THUMB, R_ART.x, R_ART.y, 2);
@@ -351,17 +356,32 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     /* With lyrics on, the line being sung stands in for the title */
     int sung = (g_lyrics_open && g_lyrics.synced) ? lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate)) : -1;
-    char line[128] = "";
-    if (sung >= 0) text_utf8((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
-    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space, with an ellipsis */
-        int cut = 364 / 6 - 3;
-        while (cut > 30 && line[cut] != ' ') cut--;
-        snprintf(line + cut, sizeof(line) - (size_t)cut, "...");
+    char line[256] = "";
+    if (sung >= 0) utf8_copy((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
+    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space on a UTF-8 boundary, with an ellipsis */
+        const char *p = line, *last_sp = NULL, *cut_p = line;
+        int cols = 0, limit = 364 / 6 - 3;
+        while (*p && cols < limit) {
+            if (*p == ' ') last_sp = p;
+            gui_utf8_next(&p);
+            cols++;
+            cut_p = p;
+        }
+        if (last_sp && last_sp > line + 20) cut_p = last_sp;
+        size_t pos = (size_t)(cut_p - line);
+        snprintf(line + pos, sizeof(line) - pos, "...");
     }
+    char bar_title[320];
+    if (trk->tags.title[0] && trk->tags.artist[0])
+        snprintf(bar_title, sizeof(bar_title), "%s - %s", trk->tags.artist, trk->tags.title);
+    else if (trk->tags.title[0])
+        snprintf(bar_title, sizeof(bar_title), "%s", trk->tags.title);
+    else
+        snprintf(bar_title, sizeof(bar_title), "%s", trk->title);
     if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
     else if (line[0] && TEXT_W(line, 1) <= 364) gui_text(164, 9, line, C_YELLOW, 1);
     else if (line[0]) gui_small(164, 9, line, C_YELLOW);
-    else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
+    else gui_marquee(164, 9, 364, bar_title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
     float loop_a, loop_b;
     loop_ends(total_frames, &loop_a, &loop_b);
     gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
