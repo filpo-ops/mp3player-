@@ -514,6 +514,18 @@ int main(int argc, char *argv[]) {
             } else if (act == ACT_PL_CLEAR) {
                 pl_clear();
                 pl_update_filter();
+            } else if (act == ACT_PL_SORT) {
+                static const char *const SORT_OSD[PL_SORT_COUNT] = {
+                    "SORT: ARTIST", "SORT: TITLE", "SORT: DURATION", "SORT: FILENAME"
+                };
+                static int next_sort = 0;
+                int mode = next_sort % PL_SORT_COUNT;
+                next_sort = (next_sort + 1) % PL_SORT_COUNT;
+                pl_sort(mode);
+                pl_update_filter();
+                pl_select_current();
+                pl_show_current();
+                osd_show(SORT_OSD[mode]);
             } else if (act == ACT_BIG_COVER) {
                 g_albumart.show_big = !g_albumart.show_big;
             } else if (act == ACT_REPLAYGAIN) {

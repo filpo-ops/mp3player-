@@ -693,7 +693,10 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
-        uint32_t sym = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
+        uint16_t state = *(const uint16_t *)&ev[28];
+        uint32_t sym = x11_keysym(win, ev[1], state);
+        if ((state & 0x08) && sym == 0xFF52) sym = KEY_ALT_UP;
+        else if ((state & 0x08) && sym == 0xFF54) sym = KEY_ALT_DOWN;
         if (sym) handle_key(sym);
     } else if (code == 12) {      /* Expose */
         win->obscured = 0;

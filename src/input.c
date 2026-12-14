@@ -59,6 +59,7 @@ static void gui_press(const GuiRect *r, int action) {
 /* Set while the left button, pressed on a draggable control, is held down */
 static int g_vol_drag, g_seek_drag, g_seek_last_pct = -1;
 static int g_pl_bar_drag, g_fb_bar_drag;
+static int g_pl_drag_start_y, g_pl_drag_real_idx = -1;
 
 static int seek_pct_at(const GuiRect *r, int mx) {
     int pct = ((mx - r->x) * 1000) / r->w;
@@ -75,6 +76,7 @@ static int bar_scroll_at(const GuiRect *r, int my, int count) {
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 int handle_mouse_click(int button, int mx, int my) {
     g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_pl_drag_row = -1; g_pl_dragging = 0; g_pl_drag_real_idx = -1;
     g_eq_drag = -1;
     if (button == 4 || button == 5) {
         if (!g_bar_mode && g_pl_open && in_rect(&R_PL_PANEL, mx, my)) {
@@ -112,6 +114,17 @@ int handle_mouse_click(int button, int mx, int my) {
             set_volume(g_volume + (button == 4 ? 5 : -5));
         else
             input_push((button == 4) ? 4 : 3);
+        return 1;
+    }
+    if (button == 2 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
+        int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+        if (row >= 0 && row < g_pl_matched_n) {
+            int pos = pl_queue_toggle(g_pl_matches[row]);
+            char note[32];
+            if (pos > 0) snprintf(note, sizeof(note), "PLAY NEXT #%d", pos);
+            else         snprintf(note, sizeof(note), "REMOVED FROM QUEUE");
+            osd_show(note);
+        }
         return 1;
     }
     if (button == 3 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
@@ -172,13 +185,25 @@ int handle_mouse_click(int button, int mx, int my) {
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             return 1;
         }
+        if (in_rect(&R_PL_SORT, mx, my))  { gui_press(&R_PL_SORT, ACT_PL_SORT); return 1; }
         if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, ACT_PL_CLEAR); return 1; }
         if (in_rect(&R_PL_SAVE, mx, my))  { gui_press(&R_PL_SAVE, ACT_PL_SAVE); return 1; }
         if (in_rect(&R_PL_LIST, mx, my)) {
             int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
             if (row >= 0 && row < g_pl_matched_n) {
                 int real_idx = g_pl_matches[row];
-                input_push((mx >= R_PL_LIST.x + R_PL_LIST.w - 16) ? -real_idx - 1 : 2000 + real_idx);
+                if (mx >= R_PL_LIST.x + R_PL_LIST.w - 16) {
+                    input_push(-real_idx - 1);
+                } else if (!g_pl_filter[0] && !g_pl_filtering && g_pl_matched_n == g_pl.n) {
+                    /* Defer play until mouse release so vertical dragging reorders the row */
+                    g_pl_drag_row = row;
+                    g_pl_drag_real_idx = real_idx;
+                    g_pl_drag_start_y = my;
+                    g_pl_dragging = 0;
+                    g_pl_sel = row;
+                } else {
+                    input_push(2000 + real_idx);
+                }
             }
             return 1;
         }
@@ -309,6 +334,27 @@ void handle_drag(int held) {
             g_seek_last_pct = -1;
         }
     }
+    if (g_pl_drag_row >= 0) {
+        if (held && g_pl_open && !g_pl_filter[0] && g_pl_matched_n == g_pl.n) {
+            if (!g_pl_dragging && abs(g_mouse_y - g_pl_drag_start_y) >= 6) g_pl_dragging = 1;
+            if (g_pl_dragging) {
+                int target = (g_mouse_y - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
+                if (g_mouse_y < R_PL_LIST.y) { g_pl.scroll--; pl_clamp_scroll(); target = g_pl.scroll; }
+                else if (g_mouse_y >= R_PL_LIST.y + R_PL_LIST.h) { g_pl.scroll++; pl_clamp_scroll(); target = g_pl.scroll + PL_ROWS - 1; }
+                if (target < 0) target = 0;
+                if (target >= g_pl.n) target = g_pl.n - 1;
+                if (target != g_pl_drag_row && pl_move(g_pl_drag_row, target)) {
+                    g_pl_drag_row = target;
+                    g_pl_sel = target;
+                    pl_update_filter();
+                }
+            }
+        } else {
+            g_pl_drag_row = -1;
+            g_pl_dragging = 0;
+            g_pl_drag_real_idx = -1;
+        }
+    }
     if (g_pl_bar_drag) {
         if (held && g_pl_open && g_pl_matched_n > PL_ROWS)
             g_pl.scroll = bar_scroll_at(&R_PL_BAR, g_mouse_y, g_pl_matched_n);
@@ -332,9 +378,14 @@ void handle_drag(int held) {
     }
 }
 
-/* A mouse button came up: any drag is over */
+/* A mouse button came up: any drag is over; a non-dragged playlist click plays the row */
 void handle_release(void) {
+    if (g_pl_drag_row >= 0 && !g_pl_dragging && g_pl_drag_real_idx >= 0 && g_pl_drag_real_idx < g_pl.n)
+        input_push(2000 + g_pl_drag_real_idx);
     g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_pl_drag_row = -1;
+    g_pl_dragging = 0;
+    g_pl_drag_real_idx = -1;
     g_seek_last_pct = -1;
     g_eq_drag = -1;
 }
@@ -400,6 +451,35 @@ void handle_key(uint32_t key) {
     }
 
     if (g_pl_open && !bar) {
+        if ((key == KEY_ALT_UP || key == KEY_ALT_DOWN) && !g_pl_filter[0] && g_pl_matched_n == g_pl.n && g_pl.n > 1) {
+            if (g_pl_sel < 0) pl_select_current();
+            int dir = (key == KEY_ALT_UP) ? -1 : 1;
+            int dst = g_pl_sel + dir;
+            if (g_pl_sel >= 0 && dst >= 0 && dst < g_pl.n && pl_move(g_pl_sel, dst)) {
+                g_pl_sel = dst;
+                if (g_pl_sel < g_pl.scroll) g_pl.scroll = g_pl_sel;
+                if (g_pl_sel >= g_pl.scroll + PL_ROWS) g_pl.scroll = g_pl_sel - PL_ROWS + 1;
+                pl_update_filter();
+            }
+            return;
+        }
+        if (key == 'f' || key == 'F') {
+            gui_press(&R_PL_SORT, ACT_PL_SORT);
+            return;
+        }
+        if (key == 'u' || key == 'U') {
+            if (g_pl_matched_n > 0) {
+                if (g_pl_sel < 0) pl_select_current();
+                if (g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) {
+                    int pos = pl_queue_toggle(g_pl_matches[g_pl_sel]);
+                    char note[32];
+                    if (pos > 0) snprintf(note, sizeof(note), "PLAY NEXT #%d", pos);
+                    else         snprintf(note, sizeof(note), "REMOVED FROM QUEUE");
+                    osd_show(note);
+                }
+            }
+            return;
+        }
         if (key == 0xFF52 || key == 0xFF54 || key == 0xFF50 || key == 0xFF57 ||
             key == 0xFF55 || key == 0xFF56 || key == 0xFF0D) {
             if (g_pl_matched_n <= 0) return;

@@ -22,13 +22,18 @@ typedef struct {
     uint8_t bad;       /* it would not load: playback steps over it */
 } PlItem;
 
-/* The list: its items, the playing one, and the shuffled order */
+enum { PL_SORT_ARTIST = 0, PL_SORT_TITLE, PL_SORT_DURATION, PL_SORT_FILENAME, PL_SORT_COUNT };
+
+/* The list: its items, the playing one, the shuffled order, and the Play Next queue */
 typedef struct {
     PlItem *it;
     int n, cap;
     int cur, gap;      /* the playing item; -1 once it was removed, with gap where it stood */
     int *order;        /* shuffle: every index in a random order, walked from pos */
     int order_n, pos;
+    int *queue;        /* "Play Next" queue of playlist indices, played ahead of normal/shuffle walk */
+    int queue_n, queue_cap;
+    int sort_mode;     /* last sort mode applied (0..PL_SORT_COUNT-1) */
     int scroll;
     uint64_t rev;      /* bumped whenever items or their labels change */
 } Playlist;
@@ -53,6 +58,13 @@ int pl_find(const char *path);
 int pl_walk(int step, int ended, int commit);
 void pl_set_cur(int i);
 void pl_remove(int i);
+int pl_move(int from, int to);
+void pl_sort(int mode);
+int pl_queue_pos(int idx);
+int pl_queue_add(int idx);
+void pl_queue_remove(int idx);
+int pl_queue_toggle(int idx);
+void pl_queue_clear(void);
 void pl_set_folder(const char *file);
 void pl_show_current(void);
 void pl_probe(PlItem *it);
