@@ -689,7 +689,7 @@ uint8_t *png_decode(const uint8_t *p, size_t len, int *out_w, int *out_h) {
                     for (int c = 0; c < 3; c++) v[c] = png_sample(row, k + c, depth, 0);
                     if (ctype == 6) v[3] = png_sample(row, k + 3, depth, 0);
                 }
-                static const int BG[3] = { (C_SCREEN >> 16) & 255, (C_SCREEN >> 8) & 255, C_SCREEN & 255 };
+                const int BG[3] = { (int)((C_SCREEN >> 16) & 255), (int)((C_SCREEN >> 8) & 255), (int)(C_SCREEN & 255) };
                 uint8_t *o = rgb + ((size_t)(y0 + y * dy) * w + (size_t)(x0 + x * dx)) * 3;
                 for (int c = 0; c < 3; c++) o[c] = (uint8_t)((v[c] * v[3] + BG[c] * (255 - v[3])) / 255);
             }

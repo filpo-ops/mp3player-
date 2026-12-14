@@ -1,6 +1,9 @@
-/* GUI renderer tests: UTF-8 decoding, extended Unicode pixel fonts, and layout metrics */
+/* GUI renderer tests: UTF-8 decoding, extended Unicode pixel fonts, themes, visualizers, and layout metrics */
 #include "test.h"
+#include "controls.h"
 #include "gui.h"
+#include "panels.h"
+#include "screen.h"
 
 int main(void) {
     /* UTF-8 decoding: ASCII, 2-byte, 3-byte, 4-byte, and malformed bytes */
@@ -57,6 +60,48 @@ int main(void) {
     int lit = 0;
     for (int i = 0; i < GUI_W * 40; i++) if (g_cover[i]) lit++;
     CHECK(lit > 200, "multilingual text drew %d pixels", lit);
+
+    /* Color themes: cycle through all themes, verify distinct palettes & key lookup */
+    CHECK(gui_theme_by_key("amber") == THEME_AMBER, "theme lookup amber");
+    CHECK(gui_theme_by_key("phosphor") == THEME_PHOSPHOR, "theme lookup phosphor");
+    CHECK(gui_theme_by_key("synthwave") == THEME_SYNTHWAVE, "theme lookup synthwave");
+    CHECK(gui_theme_by_key("mono") == THEME_MONO, "theme lookup mono");
+    CHECK(gui_theme_by_key("unknown") == THEME_SPACE, "theme lookup fallback");
+    uint32_t space_cyan = C_CYAN;
+    gui_set_theme(THEME_AMBER);
+    CHECK(g_theme_idx == THEME_AMBER && C_CYAN != space_cyan && BTN_DARK.face == C_PANEL, "theme switch updates palette & buttons");
+    gui_set_theme(THEME_SPACE);
+    CHECK(C_CYAN == space_cyan, "theme restored to space blue");
+
+    /* Visualizers: render all 4 modes and TUI spectrum/VU without UB or crash */
+    CHECK(viz_mode_by_key("vu") == VIZ_VU && viz_mode_by_key("waterfall") == VIZ_WATERFALL &&
+          viz_mode_by_key("lissajous") == VIZ_LISSAJOUS, "viz mode key lookup");
+    Mp3Decoder *dec = (Mp3Decoder *)calloc(1, sizeof(Mp3Decoder));
+    Mp3FrameHeader hdr = { 1, 3, 0, 192000, 44100, 0, 0, 0, 2, 2, 626, 32, 0 };
+    Track trk;
+    memset(&trk, 0, sizeof(trk));
+    trk.sample_rate = 44100;
+    trk.channels = 2;
+    snprintf(trk.title, sizeof(trk.title), "Test - Caf\xC3\xA9");
+    snprintf(trk.kind, sizeof(trk.kind), "MP3");
+    for (int i = 0; i < 32; i++) dec->subband_energy[i] = 0.5f;
+    for (int i = 0; i < 1152 * 2; i++) dec->pcm_out[i] = (int16_t)(16000.0 * sin(i * 0.05));
+    spectrum_update(dec);
+    vu_update(dec, 2);
+    CHECK(g_vu_rms[0] > 0.1f && g_vu_rms[1] > 0.1f, "VU RMS updated: %.3f %.3f", g_vu_rms[0], g_vu_rms[1]);
+    for (int m = 0; m < VIZ_COUNT; m++) {
+        g_viz_mode = m;
+        memset(g_fb, 0, sizeof(g_fb));
+        gui_visualizer_panel(dec, &hdr, 0);
+        int drawn = 0;
+        for (int i = 0; i < GUI_W * GUI_H; i++) if (g_fb[i]) drawn++;
+        CHECK(drawn > 10000, "visualizer mode %d rendered %d pixels", m, drawn);
+    }
+    g_viz_mode = VIZ_VU;
+    render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
+    CHECK(strstr(g_tui_buf, "dB") != NULL, "TUI VU mode renders dB readout");
+    g_viz_mode = VIZ_SPECTRUM;
+    free(dec);
 
     return test_done("gui");
 }

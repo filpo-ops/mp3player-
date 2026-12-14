@@ -6,6 +6,20 @@
 float g_spec_bar[32];
 float g_spec_peak[32];
 static int g_spec_hold[32];
+float g_vu_rms[2];
+float g_vu_peak[2];
+static int g_vu_hold[2];
+float g_vu_corr;
+int g_viz_mode = VIZ_SPECTRUM;
+const char *const VIZ_KEY[VIZ_COUNT]  = { "spectrum", "vu", "waterfall", "lissajous" };
+const char *const VIZ_NAME[VIZ_COUNT] = { "SPECTRUM", "STEREO VU", "WATERFALL", "LISSAJOUS" };
+
+int viz_mode_by_key(const char *key) {
+    if (!key || !key[0]) return VIZ_SPECTRUM;
+    for (int i = 0; i < VIZ_COUNT; i++)
+        if (!strcasecmp(VIZ_KEY[i], key)) return i;
+    return VIZ_SPECTRUM;
+}
 
 void spectrum_update(const Mp3Decoder *dec) {
     for (int sb = 0; sb < 32; sb++) {
@@ -15,6 +29,29 @@ void spectrum_update(const Mp3Decoder *dec) {
         else if (g_spec_hold[sb] > 0) g_spec_hold[sb]--;
         else *peak = fmaxf(0.0f, *peak - 0.4f);
     }
+}
+
+void vu_update(const Mp3Decoder *dec, int channels) {
+    int nch = (channels == 1) ? 1 : 2;
+    double sum2[2] = { 0.0, 0.0 }, dot = 0.0;
+    const int n = 576;
+    for (int i = 0; i < n; i++) {
+        double l = dec->pcm_out[i * nch] / 32768.0;
+        double r = (nch == 2) ? dec->pcm_out[i * nch + 1] / 32768.0 : l;
+        sum2[0] += l * l;
+        sum2[1] += r * r;
+        dot += l * r;
+    }
+    for (int c = 0; c < 2; c++) {
+        float rms = (float)sqrt(sum2[c] / n);
+        g_vu_rms[c] = (rms > g_vu_rms[c]) ? g_vu_rms[c] * 0.35f + rms * 0.65f : fmaxf(rms, g_vu_rms[c] * 0.86f);
+        if (g_vu_rms[c] >= g_vu_peak[c]) { g_vu_peak[c] = g_vu_rms[c]; g_vu_hold[c] = 18; }
+        else if (g_vu_hold[c] > 0) g_vu_hold[c]--;
+        else g_vu_peak[c] = fmaxf(0.0f, g_vu_peak[c] * 0.94f);
+    }
+    double denom = sqrt(sum2[0] * sum2[1]);
+    float corr = (denom > 1e-9) ? (float)(dot / denom) : 0.0f;
+    g_vu_corr = g_vu_corr * 0.8f + corr * 0.2f;
 }
 
 void fmt_time(char *out, size_t n, int sec) {

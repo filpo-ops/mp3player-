@@ -22,35 +22,56 @@ typedef struct {
     const char *const *rows;
 } Sprite;
 
-/* Palette lifted from the wallpaper: night-blue space, ice-white helmet glass,
- * and the yellow / pink / lime accents */
-#define C_VOID      0x05070F
-#define C_SHADOW    0x020308
-#define C_OUTLINE   0x060918
-#define C_SKY       0x14245C
-#define C_TITLEBAR  0x0B1638
-#define C_SCREEN    0x040818
-#define C_PANEL     0x0A1230
-#define C_PANEL_HOV 0x172A64
-#define C_PANEL_HI  0x2B4A8A
-#define C_PANEL_LO  0x060C24
-#define C_SEG_OFF   0x121E44
-#define C_RIM       0xA9C6F0
-#define C_RIM_LO    0x4A63A8
-#define C_WHITE     0xF2F8FF
-#define C_ICE       0xDDF3FF
-#define C_DIM       0x8FB3E8
-#define C_MUTED     0x5470B0
-#define C_CYAN      0x68D1FA
-#define C_BLUE      0x2B6BE8
-#define C_BLUE_LO   0x1A3F9A
-#define C_YELLOW    0xF3E600
-#define C_YELLOW_HI 0xFFF7A0
-#define C_YELLOW_LO 0x9C8F00
-#define C_PINK      0xFF6FA8
-#define C_RED       0xD02A64
-#define C_RED_LO    0x7A0F38
-#define C_LIME      0xC6F45B
+/* Runtime color themes: Space Blue (default), Amber CRT, Phosphor Green, Synthwave, Monochrome */
+typedef struct {
+    const char *name;
+    const char *key;
+    uint32_t c_void, c_shadow, c_outline, c_sky, c_titlebar, c_screen;
+    uint32_t c_panel, c_panel_hov, c_panel_hi, c_panel_lo, c_seg_off;
+    uint32_t c_rim, c_rim_lo, c_white, c_ice, c_dim, c_muted;
+    uint32_t c_cyan, c_blue, c_blue_lo;
+    uint32_t c_yellow, c_yellow_hi, c_yellow_lo;
+    uint32_t c_pink, c_red, c_red_lo, c_lime;
+    uint32_t c_lcd_glow, c_lcd_off;
+    uint32_t c_btn_yellow_hov, c_btn_red_hov, c_btn_lit_face, c_btn_lit_hov;
+} GuiTheme;
+
+enum { THEME_SPACE = 0, THEME_AMBER, THEME_PHOSPHOR, THEME_SYNTHWAVE, THEME_MONO, THEME_COUNT };
+extern int g_theme_idx;
+extern GuiTheme g_theme;
+extern const GuiTheme GUI_THEMES[THEME_COUNT];
+void gui_set_theme(int idx);
+int gui_theme_by_key(const char *key);
+
+#define C_VOID      (g_theme.c_void)
+#define C_SHADOW    (g_theme.c_shadow)
+#define C_OUTLINE   (g_theme.c_outline)
+#define C_SKY       (g_theme.c_sky)
+#define C_TITLEBAR  (g_theme.c_titlebar)
+#define C_SCREEN    (g_theme.c_screen)
+#define C_PANEL     (g_theme.c_panel)
+#define C_PANEL_HOV (g_theme.c_panel_hov)
+#define C_PANEL_HI  (g_theme.c_panel_hi)
+#define C_PANEL_LO  (g_theme.c_panel_lo)
+#define C_SEG_OFF   (g_theme.c_seg_off)
+#define C_RIM       (g_theme.c_rim)
+#define C_RIM_LO    (g_theme.c_rim_lo)
+#define C_WHITE     (g_theme.c_white)
+#define C_ICE       (g_theme.c_ice)
+#define C_DIM       (g_theme.c_dim)
+#define C_MUTED     (g_theme.c_muted)
+#define C_CYAN      (g_theme.c_cyan)
+#define C_BLUE      (g_theme.c_blue)
+#define C_BLUE_LO   (g_theme.c_blue_lo)
+#define C_YELLOW    (g_theme.c_yellow)
+#define C_YELLOW_HI (g_theme.c_yellow_hi)
+#define C_YELLOW_LO (g_theme.c_yellow_lo)
+#define C_PINK      (g_theme.c_pink)
+#define C_RED       (g_theme.c_red)
+#define C_RED_LO    (g_theme.c_red_lo)
+#define C_LIME      (g_theme.c_lime)
+#define C_LCD_GLOW  (g_theme.c_lcd_glow)
+#define C_LCD_OFF   (g_theme.c_lcd_off)
 
 typedef struct { int x, y, w, h; } GuiRect;
 
@@ -165,10 +186,10 @@ extern const Icon ICON_HELP;
 /* 4x4 ordered-dither thresholds */
 extern const uint8_t BAYER4[4][4];
 
-extern const ButtonStyle BTN_DARK;
-extern const ButtonStyle BTN_YELLOW;
-extern const ButtonStyle BTN_RED;
-extern const ButtonStyle BTN_LIT;
+extern ButtonStyle BTN_DARK;
+extern ButtonStyle BTN_YELLOW;
+extern ButtonStyle BTN_RED;
+extern ButtonStyle BTN_LIT;
 
 int in_rect(const GuiRect *r, int x, int y);
 int gui_hover(const GuiRect *r);

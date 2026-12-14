@@ -8,8 +8,98 @@
 uint32_t g_fb[GUI_W * GUI_H];
 /* Set for every pixel ever drawn; becomes the window's shape */
 uint8_t g_cover[GUI_W * GUI_H];
-#define C_LCD_GLOW  0x383913
-#define C_LCD_OFF   0x10183A
+
+const GuiTheme GUI_THEMES[THEME_COUNT] = {
+    {   /* Space Blue (original) */
+        "SPACE BLUE", "space",
+        0x05070F, 0x020308, 0x060918, 0x14245C, 0x0B1638, 0x040818,
+        0x0A1230, 0x172A64, 0x2B4A8A, 0x060C24, 0x121E44,
+        0xA9C6F0, 0x4A63A8, 0xF2F8FF, 0xDDF3FF, 0x8FB3E8, 0x5470B0,
+        0x68D1FA, 0x2B6BE8, 0x1A3F9A,
+        0xF3E600, 0xFFF7A0, 0x9C8F00,
+        0xFF6FA8, 0xD02A64, 0x7A0F38, 0xC6F45B,
+        0x383913, 0x10183A,
+        0xFFF35A, 0xE8407A, 0x173A6E, 0x214C8C
+    },
+    {   /* Amber CRT */
+        "AMBER CRT", "amber",
+        0x0C0702, 0x050301, 0x120A03, 0x331B06, 0x221204, 0x0D0702,
+        0x1D1004, 0x38200A, 0x704214, 0x140A02, 0x2A1806,
+        0xF0C070, 0x8C5820, 0xFFF3D4, 0xFFE2A8, 0xD69C48, 0x8C6024,
+        0xFFB020, 0xC86A08, 0x6E3804,
+        0xFFE066, 0xFFF5B8, 0x996B14,
+        0xFF5E2B, 0xC43312, 0x6E1A08, 0xE0C848,
+        0x4A3308, 0x241506,
+        0xFFEC88, 0xE0441E, 0x4A280A, 0x66380E
+    },
+    {   /* Phosphor Green */
+        "PHOSPHOR GREEN", "phosphor",
+        0x030B04, 0x010502, 0x041006, 0x0C2E14, 0x07200D, 0x030C05,
+        0x071A0B, 0x113619, 0x246E34, 0x041207, 0x0D2813,
+        0x98F0AA, 0x388848, 0xE8FFE8, 0xC4FFD0, 0x70CC82, 0x3E7D4A,
+        0x33FF66, 0x18A83C, 0x0D5E22,
+        0xB8FF66, 0xE2FFB0, 0x589424,
+        0x40FFC8, 0x249E5A, 0x10542E, 0x80FF44,
+        0x1A4212, 0x0A200E,
+        0xCEFF88, 0x30B86A, 0x124420, 0x1B5E2D
+    },
+    {   /* Synthwave */
+        "SYNTHWAVE", "synthwave",
+        0x090414, 0x04020A, 0x100622, 0x2D0E54, 0x1B0A36, 0x0A0418,
+        0x16092C, 0x2D1357, 0x622B9E, 0x0E051E, 0x231042,
+        0xE0B0FF, 0x7A42B8, 0xFFF4FF, 0xF0D8FF, 0xB88CE8, 0x7850A8,
+        0x00F5FF, 0x7B2CBF, 0x451578,
+        0xFFE600, 0xFFF58A, 0x998600,
+        0xFF2E97, 0xD91A78, 0x7A0C42, 0x50FA7B,
+        0x42380B, 0x1E0D38,
+        0xFFF04D, 0xF53896, 0x341566, 0x481E8A
+    },
+    {   /* Monochrome */
+        "MONOCHROME", "mono",
+        0x08080A, 0x030304, 0x0E0E12, 0x26282E, 0x181A1E, 0x090A0C,
+        0x14161A, 0x2A2D34, 0x545964, 0x0D0E11, 0x202228,
+        0xD8DCE4, 0x6C707C, 0xFFFFFF, 0xE4E8EE, 0xA8AEBA, 0x6C727E,
+        0xD0D6E0, 0x808694, 0x464A54,
+        0xFFFFFF, 0xFFFFFF, 0x8A8E96,
+        0xC0C4CE, 0x8A8E98, 0x4A4E56, 0xDCE0E8,
+        0x36383E, 0x1A1C20,
+        0xE8ECF2, 0xA4A8B2, 0x32353E, 0x444854
+    }
+};
+
+int g_theme_idx = THEME_SPACE;
+GuiTheme g_theme = {
+    "SPACE BLUE", "space",
+    0x05070F, 0x020308, 0x060918, 0x14245C, 0x0B1638, 0x040818,
+    0x0A1230, 0x172A64, 0x2B4A8A, 0x060C24, 0x121E44,
+    0xA9C6F0, 0x4A63A8, 0xF2F8FF, 0xDDF3FF, 0x8FB3E8, 0x5470B0,
+    0x68D1FA, 0x2B6BE8, 0x1A3F9A,
+    0xF3E600, 0xFFF7A0, 0x9C8F00,
+    0xFF6FA8, 0xD02A64, 0x7A0F38, 0xC6F45B,
+    0x383913, 0x10183A,
+    0xFFF35A, 0xE8407A, 0x173A6E, 0x214C8C
+};
+
+static void gui_refresh_buttons(void) {
+    BTN_DARK   = (ButtonStyle){ C_PANEL, C_PANEL_HOV, C_PANEL_HI, C_PANEL_LO, C_MUTED };
+    BTN_YELLOW = (ButtonStyle){ C_YELLOW, g_theme.c_btn_yellow_hov, C_YELLOW_HI, C_YELLOW_LO, C_YELLOW_LO };
+    BTN_RED    = (ButtonStyle){ C_RED, g_theme.c_btn_red_hov, C_PINK, C_RED_LO, C_RED_LO };
+    BTN_LIT    = (ButtonStyle){ g_theme.c_btn_lit_face, g_theme.c_btn_lit_hov, C_CYAN, C_PANEL_LO, C_DIM };
+}
+
+void gui_set_theme(int idx) {
+    if (idx < 0 || idx >= THEME_COUNT) idx = THEME_SPACE;
+    g_theme_idx = idx;
+    g_theme = GUI_THEMES[idx];
+    gui_refresh_buttons();
+}
+
+int gui_theme_by_key(const char *key) {
+    if (!key || !key[0]) return THEME_SPACE;
+    for (int i = 0; i < THEME_COUNT; i++)
+        if (!strcasecmp(GUI_THEMES[i].key, key)) return i;
+    return THEME_SPACE;
+}
 const GuiRect R_HELP  = PANEL_RECT(396,   8,  22, 18);
 const GuiRect R_MIN   = PANEL_RECT(422,   8,  22, 18);
 const GuiRect R_CLOSE = PANEL_RECT(448,   8,  22, 18);
@@ -851,10 +941,10 @@ void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale, int
     gui_text(x + split, y, str, C_PINK, scale);
     gui_text(x, y, str, col, scale);
 }
-const ButtonStyle BTN_DARK   = { C_PANEL, C_PANEL_HOV, C_PANEL_HI, C_PANEL_LO, C_MUTED };
-const ButtonStyle BTN_YELLOW = { C_YELLOW, 0xFFF35A, C_YELLOW_HI, C_YELLOW_LO, C_YELLOW_LO };
-const ButtonStyle BTN_RED    = { C_RED, 0xE8407A, C_PINK, C_RED_LO, C_RED_LO };
-const ButtonStyle BTN_LIT    = { 0x173A6E, 0x214C8C, C_CYAN, C_PANEL_LO, C_DIM };
+ButtonStyle BTN_DARK   = { 0x0A1230, 0x172A64, 0x2B4A8A, 0x060C24, 0x5470B0 };
+ButtonStyle BTN_YELLOW = { 0xF3E600, 0xFFF35A, 0xFFF7A0, 0x9C8F00, 0x9C8F00 };
+ButtonStyle BTN_RED    = { 0xD02A64, 0xE8407A, 0xFF6FA8, 0x7A0F38, 0x7A0F38 };
+ButtonStyle BTN_LIT    = { 0x173A6E, 0x214C8C, 0x68D1FA, 0x060C24, 0x8FB3E8 };
 
 /* Pixel button: dark outline with notched corners, light top-left bevel, dark
  * bottom-right; brighter under the pointer, bevel flipped while pushed in.

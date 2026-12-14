@@ -565,6 +565,8 @@ void handle_key(uint32_t key) {
     case 'n':        gui_press(bar ? &RB_NEXT : &R_NEXT, ACT_NEXT); break; /* Next track */
     case 'm':        gui_press(bar ? &RB_RESTORE : &R_MIN, ACT_TOGGLE_BAR); break; /* Mini bar */
     case 'v':        if (!bar) gui_push(&R_MUTE); toggle_mute(); break;    /* Mute */
+    case 't':        input_push(ACT_THEME); break;                         /* Cycle color theme */
+    case 'w': case 'V': input_push(ACT_VIZ_MODE); break;                   /* Cycle visualizer mode */
     case 'g':        input_push(ACT_REPLAYGAIN); break;                    /* ReplayGain mode */
     case 'c':        if (!bar) gui_press(&R_CONV, ACT_TOGGLE_CONV); break;
     case 'l':        if (!bar) gui_press(&R_LIST, ACT_TOGGLE_PL); break;

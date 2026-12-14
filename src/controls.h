@@ -10,12 +10,22 @@
  * gravity, peak caps hang for a moment and then drop */
 #define SPEC_SEGS 22
 
+enum { VIZ_SPECTRUM = 0, VIZ_VU, VIZ_WATERFALL, VIZ_LISSAJOUS, VIZ_COUNT };
+
 extern float g_spec_bar[32];
 extern float g_spec_peak[32];
+extern float g_vu_rms[2];
+extern float g_vu_peak[2];
+extern float g_vu_corr;
+extern int g_viz_mode;
+extern const char *const VIZ_KEY[VIZ_COUNT];
+extern const char *const VIZ_NAME[VIZ_COUNT];
 extern char g_osd[32];
 extern double g_osd_until;
 
 void spectrum_update(const Mp3Decoder *dec);
+void vu_update(const Mp3Decoder *dec, int channels);
+int viz_mode_by_key(const char *key);
 void fmt_time(char *out, size_t n, int sec);
 void fmt_size(char *out, size_t n, double bytes);
 void gui_seekbar(const GuiRect *sk, float progress, int tot_sec, float a, float b);

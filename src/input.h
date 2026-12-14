@@ -36,6 +36,8 @@ enum {
     ACT_PAUSE      = 66,
     ACT_STOP       = 67,
     ACT_REPLAYGAIN = 68,
+    ACT_THEME      = 69,
+    ACT_VIZ_MODE   = 70,
 };
 
 void input_push(int action);

@@ -520,6 +520,16 @@ int main(int argc, char *argv[]) {
                 static const char *const RG_OSD[3] = { "REPLAYGAIN: OFF", "REPLAYGAIN: TRACK", "REPLAYGAIN: ALBUM" };
                 g_replay_gain = (g_replay_gain + 1) % 3;
                 osd_show(RG_OSD[g_replay_gain]);
+            } else if (act == ACT_THEME) {
+                gui_set_theme((g_theme_idx + 1) % THEME_COUNT);
+                char note[32];
+                snprintf(note, sizeof(note), "THEME: %s", g_theme.name);
+                osd_show(note);
+            } else if (act == ACT_VIZ_MODE) {
+                g_viz_mode = (g_viz_mode + 1) % VIZ_COUNT;
+                char note[32];
+                snprintf(note, sizeof(note), "VIZ: %s", VIZ_NAME[g_viz_mode]);
+                osd_show(note);
             } else if (act == ACT_AB_LOOP && trk->total_frames > 0) {
                 /* The A-B loop: a press marks A, the next B and loops, the next ends it */
                 char note[40], a[16], b[16];

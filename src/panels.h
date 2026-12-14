@@ -13,6 +13,7 @@ extern int g_eq_drag;
 
 void gui_equalizer(void);
 void gui_spectrum_panel(void);
+void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int paused);
 void gui_cover_panel(const Track *trk);
 void gui_converter(const Track *trk, unsigned tick);
 
