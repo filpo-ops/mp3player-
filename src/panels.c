@@ -88,25 +88,185 @@ void gui_spectrum_panel(void) {
     }
 }
 
-/* Text broken at spaces over up to max_lines lines of width w; returns the y below it */
+/* Stereo VU meters with dBFS scale, peak hold, and stereo phase correlation bar */
+static void gui_vu_panel(void) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 320, "STEREO VU", "RMS + PEAK DBFS");
+    gui_screen(ox + 22, oy + 158, 324, 142);
+
+    static const char *const CH_NAME[2] = { "L", "R" };
+    const int segs = 36, bx0 = ox + 52;
+    /* dB scale ticks across top: -42 to 0 dB */
+    static const struct { const char *lbl; float db; } TICKS[] = {
+        { "-40", -40.0f }, { "-24", -24.0f }, { "-12", -12.0f }, { "-6", -6.0f }, { "0", 0.0f }
+    };
+    for (size_t i = 0; i < sizeof(TICKS) / sizeof(TICKS[0]); i++) {
+        float frac = (TICKS[i].db + 48.0f) / 48.0f;
+        int tx = bx0 + (int)(frac * (segs * 7 - 2));
+        gui_small(tx - SMALL_W(TICKS[i].lbl) / 2, oy + 166, TICKS[i].lbl, TICKS[i].db >= -3.0f ? C_PINK : C_MUTED);
+        gui_rect(tx, oy + 175, 2, 4, C_PANEL_HI);
+    }
+
+    for (int ch = 0; ch < 2; ch++) {
+        int ry = oy + 186 + ch * 36;
+        float db = (g_vu_rms[ch] > 1e-5f) ? 20.0f * log10f(g_vu_rms[ch]) : -60.0f;
+        float pk_db = (g_vu_peak[ch] > 1e-5f) ? 20.0f * log10f(g_vu_peak[ch]) : -60.0f;
+        int lit = (int)((db + 48.0f) / 48.0f * segs + 0.5f);
+        int pk = (int)((pk_db + 48.0f) / 48.0f * segs + 0.5f);
+        if (lit < 0) lit = 0;
+        if (lit > segs) lit = segs;
+        if (pk < 0) pk = 0;
+        if (pk > segs) pk = segs;
+
+        gui_text(ox + 32, ry + 5, CH_NAME[ch], C_CYAN, 1);
+        for (int k = 0; k < segs; k++) {
+            uint32_t col = C_SEG_OFF;
+            if (k < lit) col = (k >= 32) ? C_PINK : (k >= 27) ? C_YELLOW : (k >= 16) ? C_CYAN : C_BLUE;
+            else if (k == pk - 1 && pk > 0) col = C_WHITE;
+            gui_rect(bx0 + k * 7, ry, 5, 18, col);
+        }
+        char db_str[16];
+        if (db <= -59.0f) snprintf(db_str, sizeof(db_str), "-INF DB");
+        else              snprintf(db_str, sizeof(db_str), "%+5.1f DB", db);
+        gui_small(bx0 + segs * 7 - SMALL_W(db_str), ry + 21, db_str, db >= -3.0f ? C_PINK : C_DIM);
+    }
+
+    /* Stereo phase correlation bar (-1 .. 0 .. +1) */
+    int cy = oy + 266;
+    gui_small(ox + 32, cy + 2, "PHASE", C_MUTED);
+    gui_small(bx0 - 12, cy + 2, "-", C_PINK);
+    gui_small(bx0 + segs * 7 + 4, cy + 2, "+", C_LIME);
+    int pw = segs * 7 - 2, mid = bx0 + pw / 2;
+    gui_rect(bx0, cy + 3, pw, 8, C_PANEL_LO);
+    gui_rect(mid - 1, cy + 1, 2, 12, C_MUTED);
+    float c = g_vu_corr;
+    if (c < -1.0f) c = -1.0f;
+    if (c > 1.0f) c = 1.0f;
+    int px = mid + (int)(c * (pw / 2 - 4));
+    uint32_t pcol = (c < -0.2f) ? C_PINK : (c > 0.2f) ? C_LIME : C_YELLOW;
+    if (px >= mid) gui_rect(mid, cy + 4, px - mid + 2, 6, pcol);
+    else           gui_rect(px, cy + 4, mid - px, 6, pcol);
+    gui_rect(px - 1, cy + 2, 4, 10, C_WHITE);
+}
+
+/* Scrolling waterfall spectrogram (time x 32 polyphase subbands) */
+static void gui_waterfall_panel(int paused) {
+    static uint8_t hist[68][32];
+    static int head = 0;
+    const int ox = PANEL_X, oy = PANEL_Y;
+    if (!paused) {
+        head = (head + 67) % 68;
+        for (int sb = 0; sb < 32; sb++) {
+            float v = g_spec_bar[sb] * (255.0f / SPEC_SEGS);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 255.0f) v = 255.0f;
+            hist[head][sb] = (uint8_t)v;
+        }
+    }
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 320, "WATERFALL", "TIME X 32 SUBBANDS");
+    gui_screen(ox + 22, oy + 158, 324, 142);
+
+    const uint32_t ramp[7] = { C_SCREEN, C_PANEL_LO, C_BLUE_LO, C_BLUE, C_CYAN, C_YELLOW, C_PINK };
+    for (int row = 0; row < 68; row++) {
+        int idx = (head + row) % 68;
+        int py = oy + 161 + row * 2;
+        for (int sb = 0; sb < 32; sb++) {
+            int v = hist[idx][sb];
+            int stop = (v == 0) ? 0 : 1 + (v * 5) / 255;
+            if (stop > 6) stop = 6;
+            uint32_t col = (v > 235) ? C_WHITE : ramp[stop];
+            gui_rect(ox + 24 + sb * 10, py, 10, 2, col);
+        }
+    }
+}
+
+/* Lissajous X-Y stereo goniometer (Mid vertical, Side horizontal) with phosphor afterglow */
+static void gui_lissajous_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int paused) {
+    static int16_t pts[3][256][2];
+    static int has_pts = 0;
+    const int ox = PANEL_X, oy = PANEL_Y;
+    const int cx = ox + 184, cy = oy + 229, rad = 60;
+    gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 143, 320, "LISSAJOUS", "X-Y STEREO PHASE");
+    gui_screen(ox + 22, oy + 158, 324, 142);
+
+    /* Reticle: center crosshair + L/R 45-degree guide axes + diamond */
+    for (int d = -rad; d <= rad; d += 4) {
+        gui_rect(cx + d, cy, 2, 2, C_SEG_OFF);
+        gui_rect(cx, cy + d, 2, 2, C_SEG_OFF);
+        gui_rect(cx + (d * 7) / 10, cy - (d * 7) / 10, 2, 2, C_PANEL_LO);
+        gui_rect(cx - (d * 7) / 10, cy - (d * 7) / 10, 2, 2, C_PANEL_LO);
+    }
+    gui_small(cx - 48, cy - 56, "L", C_MUTED);
+    gui_small(cx + 44, cy - 56, "R", C_MUTED);
+    gui_small(cx - 3, oy + 162, "M", C_MUTED);
+
+    if (!paused || !has_pts) {
+        if (has_pts) memmove(pts[1], pts[0], sizeof(pts[0]) * 2);
+        int nch = (hdr->channels == 1) ? 1 : 2;
+        for (int i = 0; i < 256; i++) {
+            float l = dec->pcm_out[i * 2 * nch] / 32768.0f;
+            float r = (nch == 2) ? dec->pcm_out[i * 2 * nch + 1] / 32768.0f : l;
+            /* Rotate 45 deg: side = (r - l) * 0.707, mid = (l + r) * 0.707 */
+            int px = cx + (int)((r - l) * 0.7071f * rad);
+            int py = cy - (int)((l + r) * 0.7071f * rad);
+            if (px < ox + 26) px = ox + 26;
+            if (px > ox + 340) px = ox + 340;
+            if (py < oy + 162) py = oy + 162;
+            if (py > oy + 294) py = oy + 294;
+            pts[0][i][0] = (int16_t)(px & ~1);
+            pts[0][i][1] = (int16_t)(py & ~1);
+        }
+        if (!has_pts) {
+            memcpy(pts[1], pts[0], sizeof(pts[0]));
+            memcpy(pts[2], pts[0], sizeof(pts[0]));
+            has_pts = 1;
+        }
+    }
+    g_clip = (GuiRect){ ox + 24, oy + 160, 320, 138 };
+    for (int i = 0; i < 256; i++) gui_rect(pts[2][i][0], pts[2][i][1], 2, 2, C_SEG_OFF);
+    for (int i = 0; i < 256; i++) gui_rect(pts[1][i][0], pts[1][i][1], 2, 2, C_BLUE_LO);
+    for (int i = 0; i < 256; i++) {
+        gui_rect(pts[0][i][0] - 1, pts[0][i][1] - 1, 4, 4, C_BLUE);
+        gui_rect(pts[0][i][0], pts[0][i][1], 2, 2, C_ICE);
+    }
+    g_clip = FULL_CLIP;
+}
+
+void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int paused) {
+    switch (g_viz_mode) {
+        case VIZ_VU:        gui_vu_panel(); break;
+        case VIZ_WATERFALL: gui_waterfall_panel(paused); break;
+        case VIZ_LISSAJOUS: gui_lissajous_panel(dec, hdr, paused); break;
+        default:            gui_spectrum_panel(); break;
+    }
+}
+
+/* Text broken at spaces over up to max_lines lines of width w (UTF-8 aware); returns the y below it */
 static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int max_lines) {
     int per_line = (w + 1) / 9;
-    size_t len = strlen(text);
-    for (int line = 0; line < max_lines && len > 0; line++) {
-        size_t take = len;
-        if ((int)take > per_line) {
-            take = (size_t)per_line;
-            size_t sp = take;
-            while (sp > 0 && text[sp] != ' ') sp--;
-            if (sp > 0 && line + 1 < max_lines) take = sp;
+    if (per_line < 1) per_line = 1;
+    for (int line = 0; line < max_lines && *text; line++) {
+        const char *p = text, *last_sp = NULL, *take_end = text;
+        int cols = 0;
+        while (*p && cols < per_line) {
+            if (*p == ' ') last_sp = p;
+            gui_utf8_next(&p);
+            cols++;
+            take_end = p;
         }
-        char buf[64];
-        snprintf(buf, sizeof(buf), "%.*s", (int)take, text);
+        if (*p && last_sp && line + 1 < max_lines) take_end = last_sp;
+        size_t bytes = (size_t)(take_end - text);
+        char buf[256];
+        if (bytes >= sizeof(buf)) bytes = sizeof(buf) - 1;
+        memcpy(buf, text, bytes);
+        buf[bytes] = '\0';
         gui_text(x, y, buf, col, 1);
         y += 11;
-        text += take;
-        len -= take;
-        while (*text == ' ') { text++; len--; }
+        text = take_end;
+        while (*text == ' ') text++;
     }
     return y;
 }
@@ -114,7 +274,7 @@ static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int 
 /* Left panel, cover view: the picture at its biggest and the tags beside it */
 void gui_cover_panel(const Track *trk) {
     const int ox = PANEL_X, oy = PANEL_Y;
-    char text[120];
+    char text[256];
     gui_panel(ox + 12, oy + 132, 344, 178, C_PANEL, C_PANEL_HI, 8);
     gui_heading(ox + 24, oy + 143, 320, "COVER", "");
     gui_screen(ox + 22, oy + 158, 140, 142);
@@ -122,16 +282,16 @@ void gui_cover_panel(const Track *trk) {
     int x = ox + 172, w = 176, y = oy + 160;
 
     gui_small(x, y, "TITLE", C_MUTED);
-    text_utf8((const uint8_t *)trk->tags.title, sizeof(trk->tags.title), text, sizeof(text));
+    utf8_copy((const uint8_t *)trk->tags.title, strnlen(trk->tags.title, sizeof(trk->tags.title)), text, sizeof(text));
     y = gui_wrapped(x, y + 10, w, text[0] ? text : trk->title, C_WHITE, 3) + 4;
     if (trk->tags.artist[0]) {
         gui_small(x, y, "ARTIST", C_MUTED);
-        text_utf8((const uint8_t *)trk->tags.artist, sizeof(trk->tags.artist), text, sizeof(text));
+        utf8_copy((const uint8_t *)trk->tags.artist, strnlen(trk->tags.artist, sizeof(trk->tags.artist)), text, sizeof(text));
         y = gui_wrapped(x, y + 10, w, text, C_CYAN, 2) + 4;
     }
     if (trk->tags.album[0]) {
         gui_small(x, y, "ALBUM", C_MUTED);
-        text_utf8((const uint8_t *)trk->tags.album, sizeof(trk->tags.album), text, sizeof(text));
+        utf8_copy((const uint8_t *)trk->tags.album, strnlen(trk->tags.album, sizeof(trk->tags.album)), text, sizeof(text));
         y = gui_wrapped(x, y + 10, w, text, C_YELLOW, 2) + 4;
     }
     if (trk->tags.track_no > 0 && y + 18 < oy + 300) {
@@ -343,28 +503,30 @@ void gui_help(void) {
           { "B", "A-B LOOP" },
           { "[ ]", "SLOWER / FASTER" },
           { "X", "CROSSFADE" } },
-        { { NULL, "PANELS" },
-          { "O", "FILE BROWSER" },
-          { "L", "PLAYLIST" },
-          { "/", "SEARCH THE PLAYLIST" },
-          { "E", "EQUALIZER" },
-          { "C", "CONVERTER" },
-          { "A", "BIG COVER" },
-          { "Y", "LYRICS" },
+        { { NULL, "PANELS & VIEW" },
+          { "O L", "BROWSER / PLAYLIST" },
+          { "/ I", "SEARCH LIST / TRACK INFO" },
+          { "E C", "EQUALIZER / CONVERTER" },
+          { "A Y", "BIG COVER / LYRICS" },
+          { "T W", "THEME / VISUALIZER MODE" },
           { "M", "MINI BAR" },
           { "? F1", "THESE KEYS" },
-          { "ESC", "CLOSE THE PANEL, OR QUIT" },
-          { "Q", "QUIT" } },
-        { { NULL, "MOUSE" },
-          { "WHEEL", "SEEK; VOLUME OVER THE WEDGE" },
-          { "DRAG", "MOVE THE WINDOW" },
-          { "DROP", "PLAY FILES, OR ADD TO LIST" },
+          { "ESC", "CLOSE PANEL, OR QUIT" },
+          { "Q", "QUIT" },
+          { NULL, NULL },
+          { NULL, NULL } },
+        { { NULL, "PLAYLIST & MOUSE" },
+          { "ALT+U/D", "REORDER TRACK (OR DRAG)" },
+          { "F U", "SORT LIST / PLAY NEXT" },
+          { "M-CLICK", "QUEUE TRACK PLAY NEXT" },
           { "R-CLICK", "REMOVE A PLAYLIST ROW" },
-          { "COVER", "CLICK: THE BIG VIEW" },
+          { "WHEEL", "SEEK; VOL OVER WEDGE" },
+          { "DRAG", "MOVE WINDOW / DROP FILES" },
           { NULL, "IN THE EQUALIZER" },
           { "<- ->", "PICK A BAND" },
           { "UP DN", "RAISE / LOWER IT" },
-          { "F", "FLAT" } },
+          { "F", "FLAT" },
+          { NULL, NULL } },
     };
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
@@ -385,11 +547,11 @@ void gui_help(void) {
 }
 
 /* One lyric line centered in the panel at y: the line being sung in the big font
- * when it fits, the others small. Text the fonts lack becomes ASCII or '?'. */
+ * when it fits, the others small. Renders UTF-8 directly via the extended bitmap fonts. */
 static void lyric_row(const char *utf8, int y, int big, uint32_t col) {
     const int left = PANEL_X + 28, width = 664;
-    char text[128];
-    text_utf8((const uint8_t *)utf8, strlen(utf8), text, sizeof(text));
+    char text[256];
+    utf8_copy((const uint8_t *)utf8, strlen(utf8), text, sizeof(text));
     if (!text[0] && g_lyrics.synced) snprintf(text, sizeof(text), "~ ~ ~");   /* a pause */
     if (big && TEXT_W(text, 1) <= width) {
         gui_text(left + (width - TEXT_W(text, 1)) / 2, y, text, col, 1);
@@ -452,4 +614,130 @@ void gui_lyrics(double sec, double progress) {
         }
     }
     g_clip = FULL_CLIP;
+}
+
+int g_info_open = 0;
+const GuiRect R_INFO_PANEL = PANEL_RECT(12, 132, 696, 178);
+const GuiRect R_INFO_CLOSE = PANEL_RECT(676, 136, 24, 16);
+
+/* Clipped label + value row for the metadata inspector */
+static void info_row(int x, int y, int w, const char *label, const char *val, uint32_t col) {
+    gui_small(x, y, label, C_MUTED);
+    int vx = x + 68;
+    int vw = w - 68;
+    if (vw <= 0) return;
+    GuiRect saved = g_clip;
+    g_clip = (GuiRect){ vx, y - 1, vw, 11 };
+    gui_small(vx, y, val[0] ? val : "-", val[0] ? col : C_MUTED);
+    g_clip = saved;
+}
+
+/* Compact read-only metadata inspector overlay showing tags, audio properties,
+ * ReplayGain, cover art dimensions, and full file path */
+void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
+    const int ox = PANEL_X, oy = PANEL_Y;
+    gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
+    gui_heading(ox + 24, oy + 140, 640, "TRACK INFO", trk->kind[0] ? trk->kind : "METADATA INSPECTOR");
+    int push = gui_button(&R_INFO_CLOSE, &BTN_DARK);
+    gui_icon(&ICON_CLOSE, R_INFO_CLOSE.x + 7 + push, R_INFO_CLOSE.y + 3 + push, C_ICE, 2);
+    gui_screen(ox + 22, oy + 156, 676, 148);
+
+    const int lx = ox + 32, lw = 320, rx = ox + 368, rw = 320;
+    gui_rect(ox + 358, oy + 162, 2, 118, C_PANEL_LO);
+
+    /* Left column: tags, ReplayGain, cover art */
+    const char *title = trk->tags.title[0] ? trk->tags.title : trk->title;
+    const char *artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
+    info_row(lx, oy + 164, lw, "TITLE", title, C_WHITE);
+    info_row(lx, oy + 178, lw, "ARTIST", artist, C_CYAN);
+    info_row(lx, oy + 192, lw, "ALBUM", trk->tags.album, C_YELLOW);
+
+    char ty[64] = "";
+    if (trk->tags.track_no > 0 && trk->tags.year[0])
+        snprintf(ty, sizeof(ty), "#%d   YEAR %s", trk->tags.track_no, trk->tags.year);
+    else if (trk->tags.track_no > 0)
+        snprintf(ty, sizeof(ty), "#%d", trk->tags.track_no);
+    else if (trk->tags.year[0])
+        snprintf(ty, sizeof(ty), "YEAR %s", trk->tags.year);
+    info_row(lx, oy + 206, lw, "TRACK/YR", ty, C_ICE);
+
+    char rg_t[64] = "", rg_a[64] = "";
+    if (trk->has_replay_gain) {
+        if (trk->tags.has_replay_peak)
+            snprintf(rg_t, sizeof(rg_t), "%+.2f dB  PK %.4f", trk->replay_gain, trk->tags.replay_peak);
+        else
+            snprintf(rg_t, sizeof(rg_t), "%+.2f dB", trk->replay_gain);
+    }
+    if (trk->tags.has_album_gain) {
+        if (trk->tags.has_album_peak)
+            snprintf(rg_a, sizeof(rg_a), "%+.2f dB  PK %.4f", trk->tags.album_gain, trk->tags.album_peak);
+        else
+            snprintf(rg_a, sizeof(rg_a), "%+.2f dB", trk->tags.album_gain);
+    }
+    info_row(lx, oy + 220, lw, "RG TRACK", rg_t, C_LIME);
+    info_row(lx, oy + 234, lw, "RG ALBUM", rg_a, C_LIME);
+
+    char art_str[64] = "NONE";
+    if (g_albumart.ok && g_albumart.orig_w > 0 && g_albumart.orig_h > 0) {
+        snprintf(art_str, sizeof(art_str), "%d x %d (%s)", g_albumart.orig_w, g_albumart.orig_h,
+                 g_albumart.file_is_temp ? "EMBEDDED" : "FOLDER");
+    } else if (g_albumart.ok) {
+        snprintf(art_str, sizeof(art_str), "PRESENT");
+    }
+    info_row(lx, oy + 248, lw, "COVER", art_str, g_albumart.ok ? C_PINK : C_MUTED);
+
+    /* Right column: codec, audio format, file size, lyrics */
+    info_row(rx, oy + 164, rw, "CODEC", trk->kind, C_WHITE);
+    char depth[32];
+    if (trk->format == FMT_MP3 || trk->format == FMT_OGG) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
+    else if (trk->is_float) snprintf(depth, sizeof(depth), "32-BIT FLOAT");
+    else snprintf(depth, sizeof(depth), "%d-BIT PCM", trk->bits ? trk->bits : 16);
+    info_row(rx, oy + 178, rw, "FORMAT", depth, C_CYAN);
+
+    int rate = trk->sample_rate > 0 ? trk->sample_rate : (hdr->sample_rate ? hdr->sample_rate : 44100);
+    int ch = trk->channels > 0 ? trk->channels : hdr->channels;
+    char sr[48];
+    snprintf(sr, sizeof(sr), "%d HZ  %s", rate, ch == 1 ? "MONO" : "STEREO");
+    info_row(rx, oy + 192, rw, "SAMPLE", sr, C_ICE);
+
+    char br[48];
+    int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
+    snprintf(br, sizeof(br), "%d KBPS", kbps);
+    info_row(rx, oy + 206, rw, "BITRATE", br, C_YELLOW);
+
+    char dur[64], tstr[16], sz[24];
+    int tot_sec = (rate > 0 && trk->total_samples > 0) ? (int)(trk->total_samples / rate) : 0;
+    fmt_time(tstr, sizeof(tstr), tot_sec);
+    fmt_size(sz, sizeof(sz), (double)trk->size);
+    snprintf(dur, sizeof(dur), "%s   (%s)", tstr, sz);
+    info_row(rx, oy + 220, rw, "LENGTH", dur, C_ICE);
+
+    char lyr[48];
+    if (g_lyrics.n > 0) snprintf(lyr, sizeof(lyr), "%s (%d LINES)", g_lyrics.synced ? "SYNCED" : "PLAIN", g_lyrics.n);
+    else                snprintf(lyr, sizeof(lyr), "NONE");
+    info_row(rx, oy + 234, rw, "LYRICS", lyr, g_lyrics.n > 0 ? C_LIME : C_MUTED);
+
+    char frames[48];
+    snprintf(frames, sizeof(frames), "%d BLOCKS  (%ld SAMPLES)", trk->total_frames, trk->total_samples);
+    info_row(rx, oy + 248, rw, "FRAMES", frames, C_DIM);
+
+    /* Bottom bar: full path */
+    gui_rect(ox + 28, oy + 266, 664, 2, C_PANEL_LO);
+    gui_small(lx, oy + 276, "PATH", C_MUTED);
+    const char *path = trk->path[0] ? trk->path : "(SYNTH DEMO)";
+    char disp[512];
+    utf8_copy((const uint8_t *)path, strlen(path), disp, sizeof(disp));
+    const char *show_p = disp;
+    if (SMALL_W(show_p) > 610) {
+        while (*show_p && SMALL_W(show_p) > 590) gui_utf8_next(&show_p);
+        char ell[520];
+        snprintf(ell, sizeof(ell), "...%s", show_p);
+        g_clip = (GuiRect){ lx + 40, oy + 274, 616, 12 };
+        gui_small(lx + 40, oy + 276, ell, C_DIM);
+        g_clip = FULL_CLIP;
+    } else {
+        g_clip = (GuiRect){ lx + 40, oy + 274, 616, 12 };
+        gui_small(lx + 40, oy + 276, show_p, C_DIM);
+        g_clip = FULL_CLIP;
+    }
 }

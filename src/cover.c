@@ -7,20 +7,17 @@ AlbumArt g_albumart;
 
 /* The theme's colors first; then a few neutrals and warm tones, so a cover keeps
  * its shapes and is still recognisably itself */
-static const uint32_t ART_PALETTE[] = {
-    C_SHADOW, C_VOID, C_PANEL, 0x101B48, C_SKY, 0x1F3676, C_BLUE_LO, C_PANEL_HI, C_RIM_LO, C_BLUE,
-    C_MUTED, C_DIM, C_CYAN, C_RIM, C_ICE, C_WHITE,
-    C_YELLOW_LO, C_YELLOW, C_YELLOW_HI, C_RED_LO, C_RED, C_PINK, 0xFFB6D0, C_LIME, 0x6E8E2C,
-    0x241C2C, 0x4A3644, 0x7C5A5E, 0xB4887A, 0xE6C4A8, 0xC8642C, 0x38564C, 0x707C88, 0xB0B8C0
-};
-#define ART_COLORS ((int)(sizeof(ART_PALETTE) / sizeof(ART_PALETTE[0])))
-
-/* The nearest palette color, weighing green most as the eye does */
 static uint32_t art_nearest(int r, int g, int b) {
+    const uint32_t pal[] = {
+        C_SHADOW, C_VOID, C_PANEL, 0x101B48, C_SKY, 0x1F3676, C_BLUE_LO, C_PANEL_HI, C_RIM_LO, C_BLUE,
+        C_MUTED, C_DIM, C_CYAN, C_RIM, C_ICE, C_WHITE,
+        C_YELLOW_LO, C_YELLOW, C_YELLOW_HI, C_RED_LO, C_RED, C_PINK, 0xFFB6D0, C_LIME, 0x6E8E2C,
+        0x241C2C, 0x4A3644, 0x7C5A5E, 0xB4887A, 0xE6C4A8, 0xC8642C, 0x38564C, 0x707C88, 0xB0B8C0
+    };
     long best = LONG_MAX;
     uint32_t pick = C_VOID;
-    for (int i = 0; i < ART_COLORS; i++) {
-        uint32_t c = ART_PALETTE[i];
+    for (size_t i = 0; i < sizeof(pal) / sizeof(pal[0]); i++) {
+        uint32_t c = pal[i];
         int dr = r - (int)(c >> 16 & 255), dg = g - (int)(c >> 8 & 255), db = b - (int)(c & 255);
         long d = 3L * dr * dr + 5L * dg * dg + 2L * db * db;
         if (d < best) { best = d; pick = c; }
@@ -65,7 +62,9 @@ int art_set_image(const uint8_t *data, size_t len) {
     int w = 0, h = 0;
     uint8_t *rgb = jpeg_decode(data, len, &w, &h);
     if (!rgb) rgb = png_decode(data, len, &w, &h);
-    if (!rgb) return 0;
+    if (!rgb) { g_albumart.orig_w = g_albumart.orig_h = 0; return 0; }
+    g_albumart.orig_w = w;
+    g_albumart.orig_h = h;
     art_pixelate(rgb, w, h, ART_THUMB, g_albumart.thumb);
     art_pixelate(rgb, w, h, ART_BIG, g_albumart.big);
     free(rgb);

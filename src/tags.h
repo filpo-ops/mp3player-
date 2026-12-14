@@ -8,6 +8,7 @@
  * where the embedded cover picture is */
 typedef struct {
     char title[256], artist[256], album[256];
+    char year[16];
     int track_no;
     float replay_gain, replay_peak;
     int has_replay_gain, has_replay_peak;

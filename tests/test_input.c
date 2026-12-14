@@ -86,6 +86,33 @@ int main(void) {
     CHECK(input_pop() == -20, "playlist Delete removes selected row");
     handle_key(0xFF50); /* Home -> 0 */
     CHECK(g_pl_sel == 0 && g_pl.scroll == 0, "playlist Home returns to top");
+
+    /* Alt+Down / Alt+Up reorder tracks; 'u' toggles Play Next; 'f' triggers Sort */
+    char first_path[64], second_path[64];
+    snprintf(first_path, sizeof(first_path), "%s", g_pl.it[0].path);
+    snprintf(second_path, sizeof(second_path), "%s", g_pl.it[1].path);
+    handle_key(KEY_ALT_DOWN);
+    CHECK(g_pl_sel == 1 && !strcmp(g_pl.it[0].path, second_path) && !strcmp(g_pl.it[1].path, first_path),
+          "Alt+Down reorders track 0 to 1");
+    handle_key(KEY_ALT_UP);
+    CHECK(g_pl_sel == 0 && !strcmp(g_pl.it[0].path, first_path), "Alt+Up restores track 0");
+    handle_key('u');
+    CHECK(pl_queue_pos(0) == 1, "'u' enqueues selected row as Play Next #1");
+    handle_key('u');
+    CHECK(pl_queue_pos(0) == 0, "'u' again unqueues selected row");
+    handle_key('f');
+    CHECK(input_pop() == ACT_PL_SORT, "'f' pushes ACT_PL_SORT");
+
+    /* Mouse drag on playlist row reorders without firing play */
+    g_mouse_x = R_PL_LIST.x + 60;
+    g_mouse_y = R_PL_LIST.y + 4;
+    CHECK(handle_mouse_click(1, g_mouse_x, g_mouse_y) == 1, "playlist row press");
+    g_mouse_y = R_PL_LIST.y + PL_ROW_H * 2 + 4;
+    handle_drag(1);
+    handle_release();
+    CHECK(!strcmp(g_pl.it[2].path, first_path), "mouse drag moved track 0 to 2");
+    CHECK(input_pop() == 0, "dragging a playlist row does not start playback");
+
     g_pl_open = 0;
     pl_clear();
 

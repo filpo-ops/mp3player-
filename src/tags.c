@@ -412,6 +412,12 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                 id3_text(body, blen, num, sizeof(num));
                 x->track_no = atoi(num);
             }
+            if ((ver == 2 && !memcmp(fid, "TYE", 3)) ||
+                (ver >= 3 && (!memcmp(fid, "TYER", 4) || !memcmp(fid, "TDRC", 4)))) {
+                char yr[16];
+                id3_text(body, blen, yr, sizeof(yr));
+                if (yr[0] && !x->year[0]) snprintf(x->year, sizeof(x->year), "%.15s", yr);
+            }
             if (!memcmp(fid, ver == 2 ? "TXX" : "TXXX", id_len) && blen >= 2 && body[0] <= 3) {
                 int enc = body[0];
                 size_t dlen = id3_string_end(enc, body + 1, blen - 1);
@@ -528,6 +534,14 @@ int parse_id3v1(const uint8_t *data, size_t size, char *artist, size_t artist_ma
             size_t n = 0;
             for (size_t i = 0; i < bl; i++) if (!utf8_put(x->album, &n, sizeof(x->album), t[63 + i])) break;
             x->album[n] = '\0';
+        }
+        if (!x->year[0]) {
+            size_t yl = id3v1_len(t + 93, 4);
+            if (yl > 0) {
+                size_t n = 0;
+                for (size_t i = 0; i < yl; i++) ascii_put(x->year, &n, sizeof(x->year), t[93 + i]);
+                ascii_end(x->year, n);
+            }
         }
         if (x->track_no == 0 && t[125] == 0 && t[126] != 0) x->track_no = t[126];
     }

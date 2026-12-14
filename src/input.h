@@ -36,6 +36,15 @@ enum {
     ACT_PAUSE      = 66,
     ACT_STOP       = 67,
     ACT_REPLAYGAIN = 68,
+    ACT_THEME      = 69,
+    ACT_VIZ_MODE   = 70,
+    ACT_PL_SORT    = 71,
+};
+
+/* Synthetic modified keysyms for Alt+Up / Alt+Down track reordering */
+enum {
+    KEY_ALT_UP   = 0x10FF52,
+    KEY_ALT_DOWN = 0x10FF54,
 };
 
 void input_push(int action);

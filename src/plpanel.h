@@ -12,6 +12,7 @@
 extern const GuiRect R_PL_PANEL;
 extern const GuiRect R_PL_LIST;
 extern const GuiRect R_PL_BAR;
+extern const GuiRect R_PL_SORT;
 extern const GuiRect R_PL_SAVE;
 extern const GuiRect R_PL_ADD;
 extern const GuiRect R_PL_CLEAR;
@@ -22,6 +23,8 @@ extern int g_pl_filtering;
 extern int *g_pl_matches;
 extern int g_pl_matched_n;
 extern int g_pl_sel;
+extern int g_pl_drag_row;
+extern int g_pl_dragging;
 
 void pl_update_filter(void);
 void pl_clamp_scroll(void);

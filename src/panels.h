@@ -13,6 +13,7 @@ extern int g_eq_drag;
 
 void gui_equalizer(void);
 void gui_spectrum_panel(void);
+void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int paused);
 void gui_cover_panel(const Track *trk);
 void gui_converter(const Track *trk, unsigned tick);
 
@@ -25,5 +26,10 @@ void gui_help(void);
 extern int g_lyrics_scroll;
 extern const GuiRect R_LYRICS_PANEL, R_LYRICS_CLOSE;
 void gui_lyrics(double sec, double progress);
+
+/* Read-only metadata inspector overlay */
+extern int g_info_open;
+extern const GuiRect R_INFO_PANEL, R_INFO_CLOSE;
+void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr);
 
 #endif

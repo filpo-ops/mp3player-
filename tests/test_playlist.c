@@ -250,6 +250,47 @@ int main(void) {
               "url_to_path fails cleanly on truncation");
     }
 
+    /* Track reordering (pl_move), sorting (pl_sort), and Play Next queue (pl_queue_*) */
+    pl_clear();
+    g_shuffle = 0;
+    g_repeat = REPEAT_ALL;
+    pl_append("/m/z_file.mp3"); snprintf(g_pl.it[0].label, sizeof(g_pl.it[0].label), "Charlie - Beta"); g_pl.it[0].secs = 240;
+    pl_append("/m/a_file.mp3"); snprintf(g_pl.it[1].label, sizeof(g_pl.it[1].label), "Alpha - Gamma");  g_pl.it[1].secs = 120;
+    pl_append("/m/m_file.mp3"); snprintf(g_pl.it[2].label, sizeof(g_pl.it[2].label), "Bravo - Alpha");  g_pl.it[2].secs = 180;
+    g_pl.cur = 1; /* Alpha - Gamma */
+    CHECK(pl_queue_add(2) == 1 && pl_queue_add(0) == 2 && pl_queue_pos(2) == 1 && pl_queue_pos(0) == 2,
+          "Play Next queue positions");
+
+    /* Reordering remaps cur and queue cleanly */
+    CHECK(pl_move(0, 2) && !strcmp(g_pl.it[2].label, "Charlie - Beta"), "pl_move(0, 2) moved item");
+    CHECK(g_pl.cur == 0 && !strcmp(g_pl.it[g_pl.cur].label, "Alpha - Gamma"), "pl_move preserved cur (%d)", g_pl.cur);
+    CHECK(pl_queue_pos(1) == 1 && pl_queue_pos(2) == 2, "pl_move remapped queue (%d, %d)", pl_queue_pos(1), pl_queue_pos(2));
+
+    /* Sort by artist, title, duration, filename while keeping cur and queue aligned */
+    pl_sort(PL_SORT_ARTIST);
+    CHECK(!strcmp(g_pl.it[0].label, "Alpha - Gamma") && !strcmp(g_pl.it[1].label, "Bravo - Alpha") &&
+          !strcmp(g_pl.it[2].label, "Charlie - Beta") && g_pl.cur == 0, "sort by artist");
+    pl_sort(PL_SORT_TITLE);
+    CHECK(!strcmp(g_pl.it[0].label, "Bravo - Alpha") && !strcmp(g_pl.it[1].label, "Charlie - Beta") &&
+          !strcmp(g_pl.it[2].label, "Alpha - Gamma") && g_pl.cur == 2, "sort by title");
+    pl_sort(PL_SORT_DURATION);
+    CHECK(g_pl.it[0].secs == 120 && g_pl.it[1].secs == 180 && g_pl.it[2].secs == 240 && g_pl.cur == 0, "sort by duration");
+    pl_sort(PL_SORT_FILENAME);
+    CHECK(!strcmp(g_pl.it[0].path, "/m/a_file.mp3") && !strcmp(g_pl.it[1].path, "/m/m_file.mp3") &&
+          !strcmp(g_pl.it[2].path, "/m/z_file.mp3") && g_pl.cur == 0, "sort by filename");
+    /* Queue survived all 4 sorts: Bravo(1) is Q1, Charlie(2) is Q2 */
+    CHECK(pl_queue_pos(1) == 1 && pl_queue_pos(2) == 2, "queue survived sorts (%d, %d)", pl_queue_pos(1), pl_queue_pos(2));
+
+    /* Play Next queue peeks without popping, pops on commit, and leaves shuffle order undisturbed */
+    g_shuffle = 1;
+    g_pl.order_n = 0;
+    (void)pl_walk(1, 0, 0); /* peek returns Q1 without popping */
+    CHECK(pl_walk(1, 0, 0) == 1 && g_pl.queue_n == 2, "queue peek does not pop");
+    CHECK(pl_walk(1, 1, 1) == 1 && g_pl.cur == 1 && g_pl.queue_n == 1, "queue commit pops Q1");
+    CHECK(pl_walk(1, 1, 1) == 2 && g_pl.cur == 2 && g_pl.queue_n == 0, "queue commit pops Q2");
+    CHECK(pl_queue_toggle(0) == 1 && pl_queue_toggle(0) == 0 && g_pl.queue_n == 0, "queue toggle adds & removes");
+    g_shuffle = 0;
+
     pl_clear();
     return test_done("playlist");
 }

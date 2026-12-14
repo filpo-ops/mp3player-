@@ -63,7 +63,7 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     static uint32_t earth[(EARTH_D + 2) * (EARTH_D + 2)];
     static int earth_step = -1;
     static double anim_time = 0.0, last_wall = 0.0;
-    static int ready;
+    static int ready, cached_theme = -1;
     const int ox = PANEL_X, oy = PANEL_Y;
     if (!ready) {
         ready = 1;
@@ -80,7 +80,10 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
             for (int j = 0; j < 160; j++) trace[i][j] = (int16_t)(PANEL_Y + 191);
         art_dish();
         art_ground();
-        /* Render static base layer once: shadow, metallic bezel, dithered night sky, moon ground */
+    }
+    if (cached_theme != g_theme_idx) {
+        cached_theme = g_theme_idx;
+        /* Render static base layer per theme: shadow, metallic bezel, dithered night sky, moon ground */
         memset(g_fb, 0, sizeof(g_fb));
         gui_rect(ox + 8, oy + 8, PANEL_W, PANEL_H, C_SHADOW);
         gui_rect(ox, oy, PANEL_W, PANEL_H, C_OUTLINE);
@@ -100,6 +103,7 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     unsigned tick = (unsigned)(anim_time * 20.0);
     if (g_pressed_frames > 0) g_pressed_frames--;
     spectrum_update(dec);
+    vu_update(dec, hdr->channels);
     memcpy(g_fb, bg_cache, sizeof(g_fb));
 
     for (int i = 0; i < 110; i++) {
@@ -130,12 +134,17 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     push = gui_button(&R_CLOSE, &BTN_RED);
     gui_icon(&ICON_CLOSE, R_CLOSE.x + 6 + push, R_CLOSE.y + 4 + push, C_WHITE, 2);
 
-    /* Header: "ARTIST - TITLE" splits into a big title over the artist line */
+    /* Header: prefer full UTF-8 tags so accents/Unicode render cleanly, else split trk->title */
     gui_panel(ox + 12, oy + 40, 462, 82, C_PANEL, C_PANEL_HI, 8);
-    const char *title = trk->title, *dash = strstr(title, " - ");
-    char artist[100] = "", name[170];
-    if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
-    snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
+    char artist[256] = "", name[256] = "";
+    if (trk->tags.title[0]) {
+        snprintf(name, sizeof(name), "%s", trk->tags.title);
+        snprintf(artist, sizeof(artist), "%s", trk->tags.artist);
+    } else {
+        const char *title = trk->title, *dash = strstr(title, " - ");
+        if (dash) snprintf(artist, sizeof(artist), "%.*s", (int)(dash - title), title);
+        snprintf(name, sizeof(name), "%s", dash ? dash + 3 : title);
+    }
     if (g_albumart.ok) {
         gui_rect(R_ART.x - 2, R_ART.y - 2, R_ART.w + 4, R_ART.h + 4, gui_hover(&R_ART) ? C_YELLOW : C_PANEL_HI);
         gui_bitmap(g_albumart.thumb, ART_THUMB, ART_THUMB, R_ART.x, R_ART.y, 2);
@@ -192,6 +201,8 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     if (g_help_open) {
         gui_help();
+    } else if (g_info_open) {
+        gui_info_panel(trk, hdr);
     } else if (g_lyrics_open) {
         gui_lyrics(file_seconds(trk, cur_frame, rate), total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
     } else if (g_conv.open) {
@@ -203,9 +214,9 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     } else if (g_eq_open) {
         gui_equalizer();
     } else {
-        /* Left Panel: the spectrum, or the cover at its biggest */
+        /* Left Panel: the active visualizer, or the cover at its biggest */
         if (g_albumart.ok && g_albumart.show_big) gui_cover_panel(trk);
-        else                                      gui_spectrum_panel();
+        else                                      gui_visualizer_panel(dec, hdr, paused);
 
         /* Right Panel: oscilloscope with phosphor afterglow */
         gui_panel(ox + 364, oy + 132, 344, 100, C_PANEL, C_PANEL_HI, 8);
@@ -351,17 +362,32 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
     /* With lyrics on, the line being sung stands in for the title */
     int sung = (g_lyrics_open && g_lyrics.synced) ? lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate)) : -1;
-    char line[128] = "";
-    if (sung >= 0) text_utf8((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
-    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space, with an ellipsis */
-        int cut = 364 / 6 - 3;
-        while (cut > 30 && line[cut] != ' ') cut--;
-        snprintf(line + cut, sizeof(line) - (size_t)cut, "...");
+    char line[256] = "";
+    if (sung >= 0) utf8_copy((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
+    if (SMALL_W(line) > 364) {   /* too long even small: cut at a space on a UTF-8 boundary, with an ellipsis */
+        const char *p = line, *last_sp = NULL, *cut_p = line;
+        int cols = 0, limit = 364 / 6 - 3;
+        while (*p && cols < limit) {
+            if (*p == ' ') last_sp = p;
+            gui_utf8_next(&p);
+            cols++;
+            cut_p = p;
+        }
+        if (last_sp && last_sp > line + 20) cut_p = last_sp;
+        size_t pos = (size_t)(cut_p - line);
+        snprintf(line + pos, sizeof(line) - pos, "...");
     }
+    char bar_title[320];
+    if (trk->tags.title[0] && trk->tags.artist[0])
+        snprintf(bar_title, sizeof(bar_title), "%s - %s", trk->tags.artist, trk->tags.title);
+    else if (trk->tags.title[0])
+        snprintf(bar_title, sizeof(bar_title), "%s", trk->tags.title);
+    else
+        snprintf(bar_title, sizeof(bar_title), "%s", trk->title);
     if (now < g_osd_until) gui_text(164, 9, g_osd, C_YELLOW, 1);
     else if (line[0] && TEXT_W(line, 1) <= 364) gui_text(164, 9, line, C_YELLOW, 1);
     else if (line[0]) gui_small(164, 9, line, C_YELLOW);
-    else gui_marquee(164, 9, 364, trk->title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
+    else gui_marquee(164, 9, 364, bar_title, C_WHITE, 1, (tick % 120 < 2) ? 2 : 1, tick);
     float loop_a, loop_b;
     loop_ends(total_frames, &loop_a, &loop_b);
     gui_seekbar(&RB_SEEK, (total_frames > 0) ? (float)cur_frame / (float)total_frames : 0.0f, tot_sec, loop_a, loop_b);
@@ -426,6 +452,7 @@ static void tui_sanitize(const char *src, char *out, size_t out_max, int max_cp)
 void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Track *trk,
                       int cur_frame, int total_frames, int paused) {
     spectrum_update(dec);
+    vu_update(dec, hdr->channels);
     double now = now_seconds();
     int rate = hdr->sample_rate ? hdr->sample_rate : 44100;
     int cur_sec = (int)((cur_frame * 1152.0) / rate), tot_sec = (int)((total_frames * 1152.0) / rate);
@@ -477,19 +504,47 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     }
     TUI("\033[0m\033[K\n\033[K\n");
 
-    /* 32-band spectrum, 4 rows tall using Unicode block eighths */
-    static const char *const BLK[9] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
-    for (int row = 3; row >= 0; row--) {
-        TUI("  ");
-        for (int sb = 0; sb < 32; sb++) {
-            float h = g_spec_bar[sb] * (32.0f / SPEC_SEGS);
-            int level = (int)(h - row * 8.0f + 0.5f);
-            if (level < 0) level = 0;
-            if (level > 8) level = 8;
-            const char *col = (row == 3) ? "95" : (row == 2) ? "96" : (row == 1) ? "36" : "34";
-            TUI("\033[%sm%s%s", col, BLK[level], BLK[level]);
+    /* Compact visualizer: 32-band spectrum or stereo VU meters (toggle with W) */
+    if (g_viz_mode == VIZ_VU) {
+        static const char *const CH_LBL[2] = { "L", "R" };
+        for (int ch = 0; ch < 2; ch++) {
+            float db = (g_vu_rms[ch] > 1e-5f) ? 20.0f * log10f(g_vu_rms[ch]) : -60.0f;
+            float pk_db = (g_vu_peak[ch] > 1e-5f) ? 20.0f * log10f(g_vu_peak[ch]) : -60.0f;
+            int lit = (int)((db + 48.0f) / 48.0f * 50.0f + 0.5f);
+            int pk = (int)((pk_db + 48.0f) / 48.0f * 50.0f + 0.5f);
+            if (lit < 0) lit = 0;
+            if (lit > 50) lit = 50;
+            if (pk < 0) pk = 0;
+            if (pk > 50) pk = 50;
+            TUI("  \033[1;36m%s\033[0m [", CH_LBL[ch]);
+            for (int k = 0; k < 50; k++) {
+                if (k < lit) {
+                    const char *col = (k >= 44) ? "95" : (k >= 36) ? "33" : (k >= 22) ? "36" : "34";
+                    TUI("\033[%sm█\033[0m", col);
+                } else if (k == pk - 1 && pk > 0) {
+                    TUI("\033[1;97m│\033[0m");
+                } else {
+                    TUI("\033[90m░\033[0m");
+                }
+            }
+            if (db <= -59.0f) TUI("] \033[90m -inf dB\033[0m\033[K\n");
+            else              TUI("] \033[37m%+5.1f dB\033[0m\033[K\n", db);
         }
-        TUI("\033[0m\033[K\n");
+        TUI("\033[K\n\033[K\n");
+    } else {
+        static const char *const BLK[9] = { " ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█" };
+        for (int row = 3; row >= 0; row--) {
+            TUI("  ");
+            for (int sb = 0; sb < 32; sb++) {
+                float h = g_spec_bar[sb] * (32.0f / SPEC_SEGS);
+                int level = (int)(h - row * 8.0f + 0.5f);
+                if (level < 0) level = 0;
+                if (level > 8) level = 8;
+                const char *col = (row == 3) ? "95" : (row == 2) ? "96" : (row == 1) ? "36" : "34";
+                TUI("\033[%sm%s%s", col, BLK[level], BLK[level]);
+            }
+            TUI("\033[0m\033[K\n");
+        }
     }
     TUI("\033[K\n");
 
@@ -520,8 +575,24 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         g_repeat ? "36" : "90", g_repeat == REPEAT_ONE ? "ONE" : g_repeat == REPEAT_ALL ? "ALL" : "OFF",
         g_shuffle ? "36" : "90", g_shuffle ? "ON" : "OFF");
 
-    /* Synced lyric line when available */
-    if (g_lyrics.n > 0 && g_lyrics.synced) {
+    /* Compact playlist view when L is toggled, else synced lyric line */
+    if (g_pl_open && g_pl.n > 0) {
+        TUI("\033[90m ── PLAYLIST (%d tracks) ─────────────────────────────────────────────────────\033[0m\033[K\n", g_pl.n);
+        int rows = 6;
+        int focus = (g_pl_sel >= 0 && g_pl_sel < g_pl.n) ? g_pl_sel : (g_pl.cur >= 0 ? g_pl.cur : 0);
+        int start = focus - rows / 2;
+        if (start > g_pl.n - rows) start = g_pl.n - rows;
+        if (start < 0) start = 0;
+        for (int i = start; i < start + rows && i < g_pl.n; i++) {
+            char slbl[256], dur[16] = "--:--";
+            tui_sanitize(g_pl.it[i].label, slbl, sizeof(slbl), 58);
+            if (g_pl.it[i].secs >= 0) fmt_time(dur, sizeof(dur), g_pl.it[i].secs);
+            int is_cur = (i == g_pl.cur), is_sel = (i == focus);
+            TUI(" %s%3d. %-58s %s\033[0m\033[K\n",
+                is_cur ? "\033[1;33m▶" : is_sel ? "\033[1;36m›" : "\033[37m ",
+                i + 1, slbl, dur);
+        }
+    } else if (g_lyrics.n > 0 && g_lyrics.synced) {
         int li = lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate));
         if (li >= 0) {
             char s_lyric[320];
@@ -535,8 +606,8 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     }
 
     TUI("\033[90m ──────────────────────────────────────────────────────────────────────────────\033[0m\033[K\n");
-    TUI(" [SPACE] Play/Pause  [A/D, ←/→] Seek  [P/N] Prev/Next  [+/-, ↑/↓] Vol  [V] Mute\033[K\n");
-    TUI(" [R] Repeat  [S] Shuffle  [G] RG  [Z] Sleep  [B] A-B  [[/]] Speed  [X] Fade  [Q]\033[K\n\033[J");
+    TUI(" [SPACE] Play/Pause  [←/→] Seek  [P/N] Prev/Next  [+/-] Vol  [V] Mute  [L] List\033[K\n");
+    TUI(" [R] Repeat  [S] Shuffle  [G] RG  [W] Viz  [Z] Sleep  [B] A-B  [[/]] Speed  [Q]\033[K\n\033[J");
 #undef TUI
 }
 

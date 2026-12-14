@@ -4,8 +4,10 @@
 #include "gui.h"
 #include "input.h"
 #include "playlist.h"
+#include "plpanel.h"
 #include "screen.h"
 #include "sound.h"
+#include "state.h"
 
 /* ============================================================================
  * X11 WINDOW DRIVER: THE RAW PROTOCOL OVER A UNIX SOCKET (XORG OR XWAYLAND)
@@ -413,6 +415,17 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
 
     win->scale = x11_choose_scale(win, fd, root_win);
     const int s = win->scale;
+    int init_x = 120, init_y = 120;
+    if (g_win_pos_valid) {
+        init_x = g_win_x;
+        init_y = g_win_y;
+        if (init_x < 0) init_x = 0;
+        if (init_y < 0) init_y = 0;
+        if (win->screen_w > 64 && init_x > win->screen_w - 64) init_x = win->screen_w - 64;
+        if (win->screen_h > 64 && init_y > win->screen_h - 64) init_y = win->screen_h - 64;
+    }
+    win->main_x = init_x;
+    win->main_y = init_y;
 
     /* CreateWindow (both windows) + CreateGC. An ARGB window is a different depth
      * from the root, so it needs its own colormap and an explicit border pixel. */
@@ -428,7 +441,7 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         int n = 8;
         pkt[1] = k ? win->bar_wid : win->wid;
         pkt[2] = root_win;
-        pkt[3] = k ? 0 : (120 | (120 << 16));
+        pkt[3] = k ? 0 : (((uint32_t)(uint16_t)init_x) | ((uint32_t)(uint16_t)init_y << 16));
         pkt[4] = k ? ((uint32_t)(BAR_W * s) | (uint32_t)(BAR_H * s) << 16) : ((uint32_t)(GUI_W * s) | (uint32_t)(GUI_H * s) << 16);
         pkt[5] = 0 | (1 << 16);    /* no border, InputOutput */
         pkt[6] = argb_visual ? argb_visual : root_visual;
@@ -461,7 +474,8 @@ static int x11_try_handshake(int dpy_num, int use_cookie, GuiWindow *win) {
         uint32_t w = k ? win->bar_wid : win->wid;
         x11_set_property(win, w, 39 /* WM_NAME */, 31 /* STRING */, 8, title, (uint32_t)strlen(title));
         x11_set_property(win, w, 67 /* WM_CLASS */, 31 /* STRING */, 8, "mp3_player\0MP3 Player", 22);
-        x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s, 0, 0, 0);
+        x11_size_hints(win, w, (k ? BAR_W : GUI_W) * s, (k ? BAR_H : GUI_H) * s,
+                       k ? 0 : init_x, k ? 0 : init_y, !k && g_win_pos_valid);
         if (atom_protocols && win->atom_delete)
             x11_set_property(win, w, atom_protocols, 4 /* ATOM */, 32, &win->atom_delete, 1);
         if (atom_motif) x11_set_property(win, w, atom_motif, atom_motif, 32, motif, 5);
@@ -533,7 +547,14 @@ void gui_init(GuiWindow *win) {
     memset(win, 0, sizeof(*win));
     win->x11_fd = -1;
     win->scale = 1;
-    if (x11_raw_connect(win)) {
+    const char *pref = getenv("MP3_PLAYER_BACKEND");
+    int try_wl = !pref || !strcasecmp(pref, "wayland") || !strcasecmp(pref, "auto");
+    int try_x11 = !pref || !strcasecmp(pref, "x11") || !strcasecmp(pref, "auto");
+    if (try_wl && wl_init(&win->wl)) {
+        win->mode = 2;
+        return;
+    }
+    if (try_x11 && x11_raw_connect(win)) {
         struct timeval tv = { 2, 0 };
         setsockopt(win->x11_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(win->x11_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -693,7 +714,10 @@ static void x11_handle_event(GuiWindow *win, const uint8_t *ev) {
     } else if (code == 8) {       /* LeaveNotify */
         g_mouse_x = g_mouse_y = -1;
     } else if (code == 2) {
-        uint32_t sym = x11_keysym(win, ev[1], *(const uint16_t *)&ev[28]);
+        uint16_t state = *(const uint16_t *)&ev[28];
+        uint32_t sym = x11_keysym(win, ev[1], state);
+        if ((state & 0x08) && sym == 0xFF52) sym = KEY_ALT_UP;
+        else if ((state & 0x08) && sym == 0xFF54) sym = KEY_ALT_DOWN;
         if (sym) handle_key(sym);
     } else if (code == 12) {      /* Expose */
         win->obscured = 0;
@@ -871,6 +895,7 @@ char *x11_dnd_fetch(GuiWindow *win) {
  * above other windows and on every desktop; restore puts the player back where
  * it was. Both are plain windows, so each keeps its own size and shape. */
 void gui_set_bar(GuiWindow *win, int on) {
+    if (win->mode == 2) { wl_set_bar(win->wl, on); return; }
     if (win->mode != 1 || on == g_bar_mode) return;
     int fd = win->x11_fd, s = win->scale;
     g_mouse_x = g_mouse_y = -1;
@@ -884,6 +909,9 @@ void gui_set_bar(GuiWindow *win, int on) {
         if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
             win->main_x = *(int16_t *)&rep[12];
             win->main_y = *(int16_t *)&rep[14];
+            g_win_x = win->main_x;
+            g_win_y = win->main_y;
+            g_win_pos_valid = 1;
         }
         /* Centred over the player, at the top of its monitor (the whole desktop without RandR) */
         int left = 0, top = 0, right = win->screen_w;
@@ -918,6 +946,21 @@ void gui_set_bar(GuiWindow *win, int on) {
     g_bar_mode = on;
     win->obscured = 0;
     g_full_repaint = 1;
+}
+
+void gui_save_pos(GuiWindow *win) {
+    if (win->mode != 1 || win->x11_fd < 0) return;
+    if (!g_bar_mode && win->mapped) {
+        uint32_t tc[4] = { 40 | (4 << 16), win->wid, win->root, 0 };
+        uint8_t rep[32];
+        if (x11_roundtrip(win, tc, sizeof(tc), rep)) {
+            win->main_x = *(int16_t *)&rep[12];
+            win->main_y = *(int16_t *)&rep[14];
+        }
+    }
+    g_win_x = win->main_x;
+    g_win_y = win->main_y;
+    g_win_pos_valid = 1;
 }
 
 int gui_is_visible(const GuiWindow *win) {
@@ -998,6 +1041,7 @@ static void gui_present_rect(GuiWindow *win, int x, int y, int w, int h, int las
 }
 
 void gui_present(GuiWindow *win) {
+    if (win->mode == 2) { wl_present(win->wl); return; }
     if (win->mode == 1) {
         if (!win->mapped) {
             x11_apply_shape(win);
@@ -1059,11 +1103,13 @@ void gui_present(GuiWindow *win) {
 /* What the main loop waits on for input; -1 when there is nothing to wait for */
 int gui_fd(const GuiWindow *win) {
     if (win->mode == 1) return win->x11_fd;
+    if (win->mode == 2) return wl_fd(win->wl);
     if (win->mode == 3 && !win->stdin_eof) return STDIN_FILENO;
     return -1;
 }
 
 void gui_poll(GuiWindow *win) {
+    if (win->mode == 2) { wl_poll(win->wl); return; }
     if (win->mode == 1) {
         if (win->x11_fd < 0) return;
         for (;;) {
@@ -1113,6 +1159,8 @@ void gui_poll(GuiWindow *win) {
             else if (ch == '+' || ch == '=') set_volume(g_volume + 5);
             else if (ch == '-') set_volume(g_volume - 5);
             else if (ch == 'v' || ch == 'V') toggle_mute();
+            else if (ch == 'w' || ch == 'W') input_push(ACT_VIZ_MODE);
+            else if (ch == 'l' || ch == 'L') input_push(ACT_TOGGLE_PL);
             else if (ch == 'g' || ch == 'G') input_push(ACT_REPLAYGAIN);
             else if (ch == 'r' || ch == 'R') cycle_repeat();
             else if (ch == 's' || ch == 'S') toggle_shuffle();
@@ -1127,6 +1175,7 @@ void gui_poll(GuiWindow *win) {
     }
 }
 void gui_close(GuiWindow *win) {
+    if (win->mode == 2 && win->wl) { wl_close(win->wl); win->wl = NULL; }
     if (win->mode == 1 && win->x11_fd >= 0) { close(win->x11_fd); win->x11_fd = -1; }
     if (win->mode == 3) {
         printf("\033[0m\033[?25h\n");

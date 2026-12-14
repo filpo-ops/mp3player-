@@ -148,7 +148,7 @@ static void expect(const char *name, const uint8_t *got, int gw, int gh, const u
 
 static void png_kinds(void) {
     const int w = 13, h = 11;   /* odd sizes: partial bytes and short Adam7 passes */
-    static const int BG[3] = { (C_SCREEN >> 16) & 255, (C_SCREEN >> 8) & 255, C_SCREEN & 255 };
+    const int BG[3] = { (int)((C_SCREEN >> 16) & 255), (int)((C_SCREEN >> 8) & 255), (int)(C_SCREEN & 255) };
     int *s = (int *)malloc(sizeof(int) * w * h * 4);
     uint8_t *want = (uint8_t *)malloc((size_t)w * h * 3);
     char name[64];

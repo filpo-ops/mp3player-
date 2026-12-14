@@ -3,9 +3,11 @@
 #define X11_H
 
 #include "common.h"
+#include "wayland.h"
 
 typedef struct {
-    int mode;
+    int mode;                  /* 1 = X11, 2 = native Wayland, 3 = ANSI terminal TUI */
+    WlState *wl;
     int x11_fd;
     uint32_t wid;
     uint32_t gcid;
@@ -58,6 +60,7 @@ void gui_init(GuiWindow *win);
 void gui_sync(GuiWindow *win);
 char *x11_dnd_fetch(GuiWindow *win);
 void gui_set_bar(GuiWindow *win, int on);
+void gui_save_pos(GuiWindow *win);
 void gui_present(GuiWindow *win);
 int gui_is_visible(const GuiWindow *win);
 int gui_fd(const GuiWindow *win);

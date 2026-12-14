@@ -6,6 +6,7 @@
 const GuiRect R_PL_PANEL = PANEL_RECT(12, 132, 696, 178);
 const GuiRect R_PL_LIST  = PANEL_RECT(26, 160, 652, PL_ROWS * PL_ROW_H);
 const GuiRect R_PL_BAR   = PANEL_RECT(682, 160, 12, PL_ROWS * PL_ROW_H);
+const GuiRect R_PL_SORT  = PANEL_RECT(454, 136, 48, 16);
 const GuiRect R_PL_SAVE  = PANEL_RECT(508, 136, 46, 16);
 const GuiRect R_PL_ADD   = PANEL_RECT(560, 136, 46, 16);
 const GuiRect R_PL_CLEAR = PANEL_RECT(612, 136, 58, 16);
@@ -17,6 +18,8 @@ int g_pl_filtering = 0;
 int *g_pl_matches = NULL;
 int g_pl_matched_n = 0;
 int g_pl_sel = -1;
+int g_pl_drag_row = -1;
+int g_pl_dragging = 0;
 static int g_pl_matches_cap = 0;
 static uint64_t g_pl_last_rev = UINT64_MAX;
 static char g_pl_last_filter[64] = "";
@@ -88,12 +91,15 @@ void gui_playlist(int cur_sec) {
         snprintf(sub, sizeof(sub), "FIND: %s%s (%d / %d)", g_pl_filter, (tick % 20 < 10) ? "_" : " ", g_pl_matched_n, g_pl.n);
     } else {
         if (g_pl.n == 0) snprintf(sub, sizeof(sub), "EMPTY");
+        else if (g_pl.queue_n > 0) snprintf(sub, sizeof(sub), "%d TRK %s%s  Q:%d", g_pl.n, unknown ? "~" : "", len, g_pl.queue_n);
         else snprintf(sub, sizeof(sub), "%d TRACK%s  %s%s", g_pl.n, g_pl.n == 1 ? "" : "S", unknown ? "~" : "", len);
     }
 
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 140, 472, "PLAYLIST", sub);
-    int push = gui_button(&R_PL_SAVE, &BTN_DARK);
+    gui_heading(ox + 24, oy + 140, 418, "PLAYLIST", sub);
+    int push = gui_button(&R_PL_SORT, &BTN_DARK);
+    gui_text(R_PL_SORT.x + (R_PL_SORT.w - TEXT_W("SORT", 1)) / 2 + push, R_PL_SORT.y + 4 + push, "SORT", C_YELLOW, 1);
+    push = gui_button(&R_PL_SAVE, &BTN_DARK);
     gui_text(R_PL_SAVE.x + (R_PL_SAVE.w - TEXT_W("SAVE", 1)) / 2 + push, R_PL_SAVE.y + 4 + push, "SAVE", C_LIME, 1);
     push = gui_button(&R_PL_ADD, &BTN_DARK);
     gui_text(R_PL_ADD.x + (R_PL_ADD.w - TEXT_W("ADD", 1)) / 2 + push, R_PL_ADD.y + 4 + push, "ADD", C_CYAN, 1);
@@ -113,10 +119,13 @@ void gui_playlist(int cur_sec) {
         const PlItem *it = &g_pl.it[i];
         GuiRect row = { R_PL_LIST.x, y, R_PL_LIST.w, PL_ROW_H };
         int here = gui_hover(&row), cur = (i == g_pl.cur), sel = (g_pl.scroll + r == g_pl_sel);
-        if (cur) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
+        int dragged = (g_pl_dragging && g_pl_drag_row == g_pl.scroll + r);
+        if (dragged) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HI);
+        else if (cur) gui_rect(row.x, y, row.w, PL_ROW_H, C_BLUE_LO);
         else if (sel || here) gui_rect(row.x, y, row.w, PL_ROW_H, C_PANEL_HOV);
-        if (sel) gui_rect(row.x + 2, y + 2, 2, PL_ROW_H - 4, C_CYAN);
-        uint32_t ink = it->bad ? C_RED : cur ? C_YELLOW : (sel || here) ? C_WHITE : C_ICE;
+        if (dragged) gui_rect(row.x + 2, y + 1, 3, PL_ROW_H - 2, C_YELLOW);
+        else if (sel) gui_rect(row.x + 2, y + 2, 2, PL_ROW_H - 4, C_CYAN);
+        uint32_t ink = it->bad ? C_RED : dragged ? C_YELLOW : cur ? C_YELLOW : (sel || here) ? C_WHITE : C_ICE;
 
         snprintf(num, sizeof(num), "%d", i + 1);
         if (cur) {
@@ -126,9 +135,9 @@ void gui_playlist(int cur_sec) {
             gui_small(row.x + 30 - SMALL_W(num), y + 4, num, C_MUTED);
         }
 
-        /* Length flush right; the playing track counts up; under the pointer, X removes */
+        /* Length flush right; Play Next badge Q1/Q2 beside it; under the pointer, X removes */
         int right = row.x + row.w - 4;
-        if (here) {
+        if (here && !g_pl_dragging) {
             gui_icon(&ICON_CLOSE, right - 10, y + 2, C_PINK, 2);
             right -= 16;
         }
@@ -141,9 +150,20 @@ void gui_playlist(int cur_sec) {
             else snprintf(time_text, sizeof(time_text), "%s", now);
         } else if (it->secs >= 0) fmt_time(time_text, sizeof(time_text), it->secs);
         else snprintf(time_text, sizeof(time_text), "--:--");
-        gui_small(right - SMALL_W(time_text), y + 4, time_text, it->bad ? C_RED : cur ? C_YELLOW : C_DIM);
+        int time_w = SMALL_W(time_text);
+        gui_small(right - time_w, y + 4, time_text, it->bad ? C_RED : cur ? C_YELLOW : C_DIM);
+        int text_right = right - time_w - 8;
+        int qpos = pl_queue_pos(i);
+        if (qpos > 0) {
+            char qbuf[12];
+            snprintf(qbuf, sizeof(qbuf), "Q%d", qpos);
+            int qw = SMALL_W(qbuf) + 6;
+            gui_rect(text_right - qw, y + 2, qw, 10, C_PANEL_LO);
+            gui_small(text_right - qw + 3, y + 4, qbuf, C_LIME);
+            text_right -= qw + 6;
+        }
 
-        g_clip = (GuiRect){ row.x + 38, y, right - SMALL_W(time_text) - 10 - (row.x + 38), PL_ROW_H };
+        g_clip = (GuiRect){ row.x + 38, y, text_right - (row.x + 38), PL_ROW_H };
         gui_text(row.x + 38, y + 3, it->label, ink, 1);
         g_clip = FULL_CLIP;
     }

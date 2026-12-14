@@ -33,6 +33,7 @@ void pl_clear(void) {
     g_pl.cur = -1;
     g_pl.gap = 0;
     g_pl.order_n = 0;
+    g_pl.queue_n = 0;
     g_pl.scroll = 0;
     g_pl.rev++;
 }
@@ -57,7 +58,7 @@ int pl_append(const char *path) {
     const char *dot = strrchr(base, '.');
     size_t len = strlen(base);
     if (dot && dot != base && strlen(dot) <= 5) len = (size_t)(dot - base);
-    text_utf8((const uint8_t *)base, len, it->label, sizeof(it->label));
+    utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
     g_pl.n++;
     g_pl.order_n = 0;
     g_pl.rev++;
@@ -201,7 +202,7 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     int before = g_pl.n, added = pl_add_path(path, 0, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
         PlItem *it = &g_pl.it[before];
-        if (label[0]) text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+        if (label[0]) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
         if (secs >= 0) it->secs = secs;
     }
     return added;
@@ -374,7 +375,7 @@ int pl_append_cue(const char *path, const PlCue *src) {
     char label[200];
     if (cue->performer[0]) snprintf(label, sizeof(label), "%s - %s", cue->performer, cue->title);
     else                   snprintf(label, sizeof(label), "%s", cue->title);
-    text_utf8((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+    utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
     it->secs = (cue->end >= 0) ? (cue->end - cue->start) / 75 : -1;
     it->probed = (cue->end >= 0);   /* only the last track's length needs the file's */
     return 1;
@@ -740,6 +741,25 @@ static void pl_order_make(int keep_current) {
  * the list moves there. */
 int pl_walk(int step, int ended, int commit) {
     if (g_pl.n == 0) return -1;
+    /* Forward walk drains the "Play Next" queue first without disturbing shuffle or order */
+    if (step > 0 && g_pl.queue_n > 0) {
+        int scan = 0;
+        while (scan < g_pl.queue_n) {
+            int qi = g_pl.queue[scan];
+            if (qi >= 0 && qi < g_pl.n && !g_pl.it[qi].bad) {
+                if (commit) {
+                    int drop = scan + 1;
+                    memmove(g_pl.queue, g_pl.queue + drop, sizeof(int) * (size_t)(g_pl.queue_n - drop));
+                    g_pl.queue_n -= drop;
+                    g_pl.cur = qi;
+                    g_pl.rev++;
+                }
+                return qi;
+            }
+            scan++;
+        }
+        if (commit) { g_pl.queue_n = 0; g_pl.rev++; }
+    }
     int stop = ended && g_repeat == REPEAT_OFF;
     if (!g_shuffle) {
         g_pl.order_n = 0;
@@ -796,10 +816,165 @@ void pl_remove(int i) {
     memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
     g_pl.n--;
     g_pl.order_n = 0;
+    /* Remove i from Play Next queue and shift indices above i */
+    int qout = 0;
+    for (int k = 0; k < g_pl.queue_n; k++) {
+        int qi = g_pl.queue[k];
+        if (qi == i) continue;
+        g_pl.queue[qout++] = (qi > i) ? qi - 1 : qi;
+    }
+    g_pl.queue_n = qout;
     g_pl.rev++;
     if (g_pl.cur == i) { g_pl.cur = -1; g_pl.gap = i; }
     else if (g_pl.cur > i) g_pl.cur--;
     else if (g_pl.cur < 0 && g_pl.gap > i) g_pl.gap--;
+}
+
+static int remap_moved(int idx, int from, int to) {
+    if (idx == from) return to;
+    if (from < to && idx > from && idx <= to) return idx - 1;
+    if (from > to && idx >= to && idx < from) return idx + 1;
+    return idx;
+}
+
+/* Reorder playlist item from index `from` to index `to`, keeping cur, shuffle, and queue aligned */
+int pl_move(int from, int to) {
+    if (from < 0 || from >= g_pl.n || to < 0 || to >= g_pl.n || from == to) return 0;
+    PlItem moved = g_pl.it[from];
+    if (from < to)
+        memmove(&g_pl.it[from], &g_pl.it[from + 1], sizeof(PlItem) * (size_t)(to - from));
+    else
+        memmove(&g_pl.it[to + 1], &g_pl.it[to], sizeof(PlItem) * (size_t)(from - to));
+    g_pl.it[to] = moved;
+    if (g_pl.cur >= 0) g_pl.cur = remap_moved(g_pl.cur, from, to);
+    else               g_pl.gap = remap_moved(g_pl.gap, from, to);
+    for (int k = 0; k < g_pl.order_n; k++) g_pl.order[k] = remap_moved(g_pl.order[k], from, to);
+    for (int k = 0; k < g_pl.queue_n; k++) g_pl.queue[k] = remap_moved(g_pl.queue[k], from, to);
+    g_pl.rev++;
+    return 1;
+}
+
+int pl_queue_pos(int idx) {
+    for (int k = 0; k < g_pl.queue_n; k++)
+        if (g_pl.queue[k] == idx) return k + 1;
+    return 0;
+}
+
+int pl_queue_add(int idx) {
+    if (idx < 0 || idx >= g_pl.n || g_pl.it[idx].bad) return 0;
+    int existing = pl_queue_pos(idx);
+    if (existing) return existing;
+    if (g_pl.queue_n == g_pl.queue_cap) {
+        int cap = g_pl.queue_cap ? g_pl.queue_cap * 2 : 32;
+        int *grown = (int *)realloc(g_pl.queue, sizeof(int) * (size_t)cap);
+        if (!grown) return 0;
+        g_pl.queue = grown;
+        g_pl.queue_cap = cap;
+    }
+    g_pl.queue[g_pl.queue_n++] = idx;
+    g_pl.rev++;
+    return g_pl.queue_n;
+}
+
+void pl_queue_remove(int idx) {
+    int out = 0;
+    for (int k = 0; k < g_pl.queue_n; k++)
+        if (g_pl.queue[k] != idx) g_pl.queue[out++] = g_pl.queue[k];
+    if (out != g_pl.queue_n) {
+        g_pl.queue_n = out;
+        g_pl.rev++;
+    }
+}
+
+int pl_queue_toggle(int idx) {
+    if (pl_queue_pos(idx)) { pl_queue_remove(idx); return 0; }
+    return pl_queue_add(idx);
+}
+
+void pl_queue_clear(void) {
+    if (g_pl.queue_n) { g_pl.queue_n = 0; g_pl.rev++; }
+}
+
+typedef struct {
+    PlItem it;
+    int orig_idx;
+} PlSortRow;
+
+static int g_sort_key_mode;
+
+static void split_artist_title(const PlItem *it, char *artist, size_t amax, char *title, size_t tmax) {
+    artist[0] = '\0';
+    title[0] = '\0';
+    if (it->cue) {
+        snprintf(artist, amax, "%s", it->cue->performer);
+        snprintf(title, tmax, "%s", it->cue->title);
+        return;
+    }
+    const char *dash = strstr(it->label, " - ");
+    if (dash) {
+        snprintf(artist, amax, "%.*s", (int)(dash - it->label), it->label);
+        snprintf(title, tmax, "%s", dash + 3);
+    } else {
+        snprintf(title, tmax, "%s", it->label);
+    }
+}
+
+static const char *path_base(const char *path) {
+    const char *s = strrchr(path, '/');
+    return s ? s + 1 : path;
+}
+
+static int pl_sort_cmp(const void *va, const void *vb) {
+    const PlSortRow *a = (const PlSortRow *)va, *b = (const PlSortRow *)vb;
+    int c = 0;
+    if (g_sort_key_mode == PL_SORT_DURATION) {
+        int sa = (a->it.secs >= 0) ? a->it.secs : INT_MAX;
+        int sb = (b->it.secs >= 0) ? b->it.secs : INT_MAX;
+        if (sa != sb) return (sa < sb) ? -1 : 1;
+        c = name_cmp(a->it.label, b->it.label);
+    } else if (g_sort_key_mode == PL_SORT_FILENAME) {
+        c = name_cmp(path_base(a->it.path), path_base(b->it.path));
+        if (!c && a->it.cue && b->it.cue) c = a->it.cue->start - b->it.cue->start;
+    } else {
+        char aa[104], ta[104], ab[104], tb[104];
+        split_artist_title(&a->it, aa, sizeof(aa), ta, sizeof(ta));
+        split_artist_title(&b->it, ab, sizeof(ab), tb, sizeof(tb));
+        if (g_sort_key_mode == PL_SORT_ARTIST) {
+            /* Items without an artist sort after items with one */
+            if ((aa[0] == '\0') != (ab[0] == '\0')) return aa[0] ? -1 : 1;
+            c = name_cmp(aa, ab);
+            if (!c) c = name_cmp(ta, tb);
+        } else {
+            c = name_cmp(ta, tb);
+            if (!c) c = name_cmp(aa, ab);
+        }
+    }
+    return c ? c : (a->orig_idx - b->orig_idx);
+}
+
+/* Sort the playlist by artist, title, duration, or filename while preserving cur, shuffle, and queue */
+void pl_sort(int mode) {
+    if (mode < 0 || mode >= PL_SORT_COUNT) mode = PL_SORT_FILENAME;
+    g_pl.sort_mode = mode;
+    if (g_pl.n <= 1) return;
+    PlSortRow *rows = (PlSortRow *)malloc(sizeof(PlSortRow) * (size_t)g_pl.n);
+    int *inv = (int *)malloc(sizeof(int) * (size_t)g_pl.n);
+    if (!rows || !inv) { free(rows); free(inv); return; }
+    for (int i = 0; i < g_pl.n; i++) { rows[i].it = g_pl.it[i]; rows[i].orig_idx = i; }
+    g_sort_key_mode = mode;
+    qsort(rows, (size_t)g_pl.n, sizeof(PlSortRow), pl_sort_cmp);
+    for (int i = 0; i < g_pl.n; i++) {
+        g_pl.it[i] = rows[i].it;
+        inv[rows[i].orig_idx] = i;
+    }
+    if (g_pl.cur >= 0 && g_pl.cur < g_pl.n) g_pl.cur = inv[g_pl.cur];
+    for (int k = 0; k < g_pl.order_n; k++)
+        if (g_pl.order[k] >= 0 && g_pl.order[k] < g_pl.n) g_pl.order[k] = inv[g_pl.order[k]];
+    for (int k = 0; k < g_pl.queue_n; k++)
+        if (g_pl.queue[k] >= 0 && g_pl.queue[k] < g_pl.n) g_pl.queue[k] = inv[g_pl.queue[k]];
+    free(rows);
+    free(inv);
+    g_pl.rev++;
 }
 
 /* The list for a file opened: its whole folder, with it the current item; or for a
@@ -904,8 +1079,17 @@ void pl_probe(PlItem *it) {
         if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
     } else {
         if (seconds >= 0) it->secs = (int)seconds;
-        if (t.song[0] && t.artist[0]) { snprintf(it->label, sizeof(it->label), "%.45s - %.50s", t.artist, t.song); g_pl.rev++; }
-        else if (t.song[0])           { snprintf(it->label, sizeof(it->label), "%s", t.song); g_pl.rev++; }
+        const char *title_u = t.tags.title[0] ? t.tags.title : t.song;
+        const char *artist_u = t.tags.artist[0] ? t.tags.artist : t.artist;
+        if (title_u[0] && artist_u[0]) {
+            char combined[520];
+            snprintf(combined, sizeof(combined), "%s - %s", artist_u, title_u);
+            utf8_copy((const uint8_t *)combined, strlen(combined), it->label, sizeof(it->label));
+            g_pl.rev++;
+        } else if (title_u[0]) {
+            utf8_copy((const uint8_t *)title_u, strlen(title_u), it->label, sizeof(it->label));
+            g_pl.rev++;
+        }
     }
     tags_free(&t.tags);
     free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */

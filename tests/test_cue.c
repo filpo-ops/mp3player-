@@ -187,7 +187,7 @@ int main(void) {
     double at;
     int item;
     state_load(resume, sizeof(resume), &at, &item);
-    CHECK(g_pl.n == 5 && g_pl.it[1].cue && g_pl.it[1].cue->start == 15 && !strcmp(g_pl.it[1].label, "Guest - Cafe") &&
+    CHECK(g_pl.n == 5 && g_pl.it[1].cue && g_pl.it[1].cue->start == 15 && !strcmp(g_pl.it[1].label, "Guest - Caf\xC3\xA9") &&
           !strcmp(g_pl.it[1].cue->sheet, sheet) && !g_pl.it[4].cue, "the list restored: %d items, '%s' from '%s'", g_pl.n,
           g_pl.n > 1 ? g_pl.it[1].label : "", g_pl.n > 1 && g_pl.it[1].cue ? g_pl.it[1].cue->sheet : "-");
     CHECK(item == 1 && !strcmp(resume, album_flac) && fabs(at - 0.25) < 1e-6, "the playing item restored: %d", item);

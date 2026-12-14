@@ -60,6 +60,7 @@ int main(void) {
     text(&f, 3, "TIT2", 1, cafe16, sizeof(cafe16));
     text(&f, 3, "TPE1", 0, "Bj\xF6rk", 5);
     text(&f, 3, "TALB", 0, "Album", 5);
+    text(&f, 3, "TYER", 0, "2024", 4);
     text(&f, 3, "TRCK", 0, "3/12", 4);
     text(&f, 3, "TXXX", 0, "REPLAYGAIN_TRACK_GAIN\0-6.50 dB", 30);
     static const uint8_t apic[] = { 0, 'i', 'm', 'a', 'g', 'e', '/', 'j', 'p', 'e', 'g', 0, 3, 'c', 0, 0xFF, 0xD8, 0xFF, 0xE0 };
@@ -69,7 +70,8 @@ int main(void) {
     CHECK(end == t.n, "v2.3: tag ends at %zu, not %zu", end, t.n);
     CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "v2.3 ASCII: '%s' / '%s'", title, artist);
     CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk"), "v2.3 UTF-8: '%s' / '%s'", x.title, x.artist);
-    CHECK(!strcmp(x.album, "Album") && x.track_no == 3, "v2.3: album '%s', track %d", x.album, x.track_no);
+    CHECK(!strcmp(x.album, "Album") && x.track_no == 3 && !strcmp(x.year, "2024"),
+          "v2.3: album '%s', track %d, year '%s'", x.album, x.track_no, x.year);
     CHECK(x.has_replay_gain && fabsf(x.replay_gain + 6.5f) < 0.01f, "v2.3: ReplayGain %d %.2f", x.has_replay_gain, x.replay_gain);
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
