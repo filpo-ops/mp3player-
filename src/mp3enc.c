@@ -136,14 +136,18 @@ static void granule_write(BitWriter *w, const int ix[576], int sr_index, const G
 static float g_enc_pow43[8207];   /* ix^(4/3): what the decoder makes of a value */
 static float g_enc_step[256];     /* step, for gain u */
 static float g_enc_istep34[256];  /* step^(-3/4) */
+static pthread_once_t g_enc_tables_once = PTHREAD_ONCE_INIT;
 
-static void enc_tables(void) {
-    if (g_enc_step[255] != 0.0f) return;
+static void enc_tables_init(void) {
     for (int i = 0; i < 8207; i++) g_enc_pow43[i] = (float)pow((double)i, 4.0 / 3.0);
     for (int u = 0; u < 256; u++) {
         g_enc_step[u] = (float)pow(2.0, (u - 210) / 4.0);
         g_enc_istep34[u] = (float)pow(2.0, -0.1875 * (u - 210));
     }
+}
+
+static void enc_tables(void) {
+    pthread_once(&g_enc_tables_once, enc_tables_init);
 }
 
 /* Quantize lines [lo, hi) at gain u (into ix, when given); the noise energy that
