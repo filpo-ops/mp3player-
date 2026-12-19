@@ -312,6 +312,119 @@ static void mp3_vbr(void) {
     track_free(&t6);
 }
 
+static int count_ms_frames(const Track *t) {
+    int ms = 0;
+    for (int f = 0; f < t->mp3_frames; f++) {
+        Mp3FrameHeader h;
+        if (parse_frame_header(&t->buf[t->offsets[f]], &h) && h.channel_mode == 1 && (h.mode_ext & 2))
+            ms++;
+    }
+    return ms;
+}
+
+/* M/S joint stereo switching: correlated and anti-phase signals select M/S,
+ * while hard-panned and uncorrelated wide stereo stay in L/R without unmasking. */
+static void mp3_stereo_ms(void) {
+    long n = RATE * 2;
+    int32_t *corr = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * 2));
+    int32_t *anti = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * 2));
+    int32_t *panned = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * 2));
+    int32_t *wide = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * 2));
+    double top = (1 << 23) - 1;
+    for (long i = 0; i < n; i++) {
+        double t = (double)i / RATE;
+        double m = 0.35 * sin(2 * M_PI * 330 * t) + 0.18 * sin(2 * M_PI * 990 * t);
+        corr[i * 2]     = (int32_t)(top * (m + 0.02 * sin(2 * M_PI * 1500 * t)));
+        corr[i * 2 + 1] = (int32_t)(top * (m - 0.02 * sin(2 * M_PI * 1500 * t)));
+
+        anti[i * 2]     = (int32_t)(top * m);
+        anti[i * 2 + 1] = (int32_t)(-top * m);
+
+        panned[i * 2]     = (int32_t)(top * (0.45 * sin(2 * M_PI * 440 * t) + 0.25 * sin(2 * M_PI * 2000 * t)));
+        panned[i * 2 + 1] = (int32_t)(top * (0.015 * sin(2 * M_PI * 1000 * t)));
+
+        wide[i * 2]     = (int32_t)(top * (0.3 * sin(2 * M_PI * 440 * t) + 0.15 * sin(2 * M_PI * 1760 * t)));
+        wide[i * 2 + 1] = (int32_t)(top * (0.3 * sin(2 * M_PI * 659.25 * t) + 0.15 * sin(2 * M_PI * 2637 * t)));
+    }
+
+    const int32_t *sigs[4] = { corr, anti, panned, wide };
+    const char *names[4] = { "ms_corr.mp3", "ms_anti.mp3", "ms_panned.mp3", "ms_wide.mp3" };
+    const int expect_ms[4] = { 1, 1, 0, 0 };
+
+    for (int k = 0; k < 4; k++) {
+        const char *path = test_tmp(names[k]);
+        write_file(path, FMT_MP3, 2, 16, sigs[k], n, 128, "", "");
+        Track tr;
+        long got;
+        int32_t *out = read_file(path, &tr, &got);
+        CHECK(out && got == n, "%s: %ld/%ld samples", names[k], got, n);
+        if (out) {
+            int ms = count_ms_frames(&tr);
+            if (expect_ms[k])
+                CHECK(ms * 10 >= tr.mp3_frames * 9, "%s: expected M/S, got %d/%d frames", names[k], ms, tr.mp3_frames);
+            else
+                CHECK(ms == 0, "%s: expected L/R, got %d/%d M/S frames", names[k], ms, tr.mp3_frames);
+
+            for (int c = 0; c < 2; c++) {
+                double sig_e = 0.0, err_e = 0.0;
+                for (long i = RATE / 4; i < n - RATE / 4; i++) {
+                    double s = sigs[k][i * 2 + c] / 8388608.0;
+                    double d = out[i * 2 + c] / 8388608.0 - s;
+                    sig_e += s * s;
+                    err_e += d * d;
+                }
+                double snr = 10.0 * log10((sig_e + 1e-12) / (err_e + 1e-12));
+                CHECK(snr > 30.0, "%s ch %d SNR %.1f dB <= 30 dB", names[k], c, snr);
+            }
+        }
+        free(out);
+        track_free(&tr);
+    }
+    free(corr);
+    free(anti);
+    free(panned);
+    free(wide);
+}
+
+/* Low-bitrate psychoacoustic quality check at 96/128 kbps and V5/V7 */
+static void mp3_low_bitrate(void) {
+    long n = RATE * 2;
+    int32_t *in = (int32_t *)malloc(sizeof(int32_t) * (size_t)(n * 2));
+    double top = (1 << 23) - 1;
+    for (long i = 0; i < n; i++) {
+        double t = (double)i / RATE;
+        double s = 0.35 * sin(2 * M_PI * 220 * t) + 0.15 * sin(2 * M_PI * 880 * t) +
+                   0.05 * sin(2 * M_PI * 2500 * t);
+        in[i * 2]     = (int32_t)(top * s);
+        in[i * 2 + 1] = (int32_t)(top * (s * 0.95));
+    }
+    static const int qs[4] = { 96, 128, MP3_VBR(7), MP3_VBR(5) };
+    for (int k = 0; k < 4; k++) {
+        char name[64];
+        snprintf(name, sizeof(name), "lowbr_%d.mp3", k);
+        const char *path = test_tmp(name);
+        write_file(path, FMT_MP3, 2, 16, in, n, qs[k], "", "");
+        Track tr;
+        long got;
+        int32_t *out = read_file(path, &tr, &got);
+        CHECK(out && got == n, "%s: %ld/%ld samples", name, got, n);
+        if (out) {
+            double sig_e = 0.0, err_e = 0.0;
+            for (long i = RATE / 4; i < n - RATE / 4; i++) {
+                double s = in[i * 2] / 8388608.0;
+                double d = out[i * 2] / 8388608.0 - s;
+                sig_e += s * s;
+                err_e += d * d;
+            }
+            double snr = 10.0 * log10((sig_e + 1e-12) / (err_e + 1e-12));
+            CHECK(snr > 20.0, "%s (q=%d): SNR %.1f dB <= 20 dB", name, qs[k], snr);
+        }
+        free(out);
+        track_free(&tr);
+    }
+    free(in);
+}
+
 /* mmap boundary check: files whose size is an exact 4096-byte page multiple must
  * load and decode cleanly with zero reads past EOF */
 static void mmap_page_boundary(void) {
@@ -360,6 +473,8 @@ int main(void) {
     mp3_timing(32000, 2, 128);
     mp3_attacks();
     mp3_vbr();
+    mp3_stereo_ms();
+    mp3_low_bitrate();
     conversions();
     convert_metadata();
     mmap_page_boundary();

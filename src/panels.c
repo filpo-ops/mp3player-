@@ -410,7 +410,12 @@ void gui_converter(const Track *trk, unsigned tick) {
     buf[0] = '\0';
     if (busy) {
         memcpy(out_path, cv->out_path, sizeof(out_path));
-        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "FILE %d OF %d", cv->cur + 1, cv->n_files);
+        if (cv->n_files > 1) {
+            if (cv->n_jobs > 1)
+                snprintf(buf, sizeof(buf), "%d / %d DONE (%d THREADS)", cv->cur, cv->n_files, cv->n_jobs);
+            else
+                snprintf(buf, sizeof(buf), "FILE %d OF %d", cv->cur < cv->n_files ? cv->cur + 1 : cv->n_files, cv->n_files);
+        }
     } else if (cv->state == CONV_DONE) {
         memcpy(out_path, cv->n_files > 1 ? cv->first_out : cv->out_path, sizeof(out_path));
         char before[24];
@@ -455,7 +460,7 @@ void gui_converter(const Track *trk, unsigned tick) {
         int overall = conv_overall(cv), head = bar.x + 4 + (bar.w - 8) * overall / 1000;
         for (int x = bar.x + 6; x + 4 <= bar.x + bar.w - 6; x += 6)
             gui_rect(x, bar.y + 6, 4, bar.h - 12, (x < head) ? (((x - head) / 6 + (int)tick) % 8 == 0 ? C_ICE : C_LIME) : C_SEG_OFF);
-        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "%d / %d   %d%%", cv->cur + 1, cv->n_files, overall / 10);
+        if (cv->n_files > 1) snprintf(buf, sizeof(buf), "%d / %d   %d%%", cv->cur, cv->n_files, overall / 10);
         else                 snprintf(buf, sizeof(buf), "%d%%", overall / 10);
         int tx = bar.x + (bar.w - SMALL_W(buf)) / 2;
         gui_rect(tx - 4, bar.y + 6, SMALL_W(buf) + 8, 14, C_OUTLINE);

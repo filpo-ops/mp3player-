@@ -434,13 +434,37 @@ static int cue_file(const char *dir, const char *name, char *out, size_t max) {
 }
 
 /* The tracks of one FILE: each runs to where the next one begins, the last to the
- * end of the file. Returns the tracks added, or with count_only found. */
-static int cue_flush(const char *sheet, const char *file, const PlCue *album, CueTrack *tr, int n, int count_only) {
+ * end of the file. When entries != NULL, appends CueEntry records into *entries;
+ * otherwise appends to g_pl (or counts when count_only != 0). */
+static int cue_flush(const char *sheet, const char *file, const PlCue *album, CueTrack *tr, int n,
+                     int count_only, CueEntry **entries, int *nentries, int *cap) {
     int added = 0;
     for (int k = 0; file[0] && k < n; k++) {
         int start = (tr[k].start >= 0) ? tr[k].start : tr[k].pregap, end = -1;
         for (int j = k + 1; j < n && end < 0; j++) end = (tr[j].start >= 0) ? tr[j].start : tr[j].pregap;
         if (!tr[k].audio || start < 0 || (end >= 0 && end <= start)) continue;
+        if (entries) {
+            if (*nentries == *cap) {
+                int nc = *cap ? *cap * 2 : 16;
+                CueEntry *grown = (CueEntry *)realloc(*entries, sizeof(CueEntry) * (size_t)nc);
+                if (!grown) break;
+                *entries = grown;
+                *cap = nc;
+            }
+            CueEntry *e = &(*entries)[(*nentries)++];
+            memset(e, 0, sizeof(*e));
+            snprintf(e->file, sizeof(e->file), "%s", file);
+            e->start = start;
+            e->end = end;
+            e->number = tr[k].number;
+            snprintf(e->album, sizeof(e->album), "%s", album->album);
+            snprintf(e->performer, sizeof(e->performer), "%s",
+                     tr[k].performer[0] ? tr[k].performer : album->performer);
+            if (tr[k].title[0]) snprintf(e->title, sizeof(e->title), "%s", tr[k].title);
+            else                snprintf(e->title, sizeof(e->title), "Track %02d", tr[k].number);
+            added++;
+            continue;
+        }
         if (count_only) { added++; continue; }
         PlCue cue = *album;
         cue.sheet = (char *)sheet;
@@ -456,9 +480,10 @@ static int cue_flush(const char *sheet, const char *file, const PlCue *album, Cu
     return added;
 }
 
-/* A CUE sheet's tracks, added or counted; with refs, the files it splits into
- * tracks are named there instead, and nothing is added */
-static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
+/* Parse a CUE sheet: append to g_pl, count tracks, collect referenced audio files,
+ * or populate an array of CueEntry records (when entries != NULL). */
+static int parse_cue_internal(const char *path, int count_only, char ***refs, int *nrefs,
+                              CueEntry **entries, int *nentries) {
     char *text = read_text(path), *conv = NULL;
     if (!text) return 0;
     if (!utf8_ok(text)) {   /* not UTF-8: then Latin-1, as older rippers wrote */
@@ -472,13 +497,13 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
     PlCue album;
     memset(&album, 0, sizeof(album));
     CueTrack *tr = (CueTrack *)malloc(sizeof(CueTrack) * 100);
-    int n = 0, added = 0, skip_track = 0;
+    int n = 0, added = 0, skip_track = 0, cap = 0;
     char *at = text + (!strncmp(text, "\xEF\xBB\xBF", 3) ? 3 : 0), *line;
     while (tr && (line = next_line(&at))) {
         char *p = cue_word(line, word, sizeof(word));
         if (!strcasecmp(word, "FILE") || !strcasecmp(word, "TRACK") || !strcasecmp(word, "INDEX")) {
             if (!strcasecmp(word, "FILE")) {
-                int got = cue_flush(path, file, &album, tr, n, count_only || refs);
+                int got = cue_flush(path, file, &album, tr, n, count_only || refs, entries, nentries, &cap);
                 if (got && refs) {
                     char **grown = (char **)realloc(*refs, sizeof(char *) * (size_t)(*nrefs + 1));
                     if (grown && (grown[*nrefs] = strdup(file))) (*nrefs)++;
@@ -517,7 +542,7 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
             else       cue_copy(title ? album.album : album.performer, title ? sizeof(album.album) : sizeof(album.performer), word);
         }
     }
-    int got = tr ? cue_flush(path, file, &album, tr, n, count_only || refs) : 0;
+    int got = tr ? cue_flush(path, file, &album, tr, n, count_only || refs, entries, nentries, &cap) : 0;
     if (got && refs) {
         char **grown = (char **)realloc(*refs, sizeof(char *) * (size_t)(*nrefs + 1));
         if (grown && (grown[*nrefs] = strdup(file))) (*nrefs)++;
@@ -527,6 +552,23 @@ static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
     free(tr);
     free(text);
     return added;
+}
+
+static int add_cue(const char *path, int count_only, char ***refs, int *nrefs) {
+    return parse_cue_internal(path, count_only, refs, nrefs, NULL, NULL);
+}
+
+int cue_parse(const char *cue_path, CueEntry **out_entries, int *out_count) {
+    *out_entries = NULL;
+    *out_count = 0;
+    int n = parse_cue_internal(cue_path, 0, NULL, NULL, out_entries, out_count);
+    if (n <= 0) {
+        free(*out_entries);
+        *out_entries = NULL;
+        *out_count = 0;
+        return 0;
+    }
+    return 1;
 }
 
 /* Read list item i into t: its file, and for a CUE sheet's track only its stretch

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build, Unit Tests & Sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build mp3_player
+        run: make -j$(nproc)
+
+      - name: Run unit tests
+        run: make test
+
+      - name: Run unit tests under ASan + UBSan
+        run: make test-san
+
+  fuzz-smoke:
+    name: LibFuzzer Smoke Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Build fuzzers
+        run: make fuzz -j$(nproc)
+
+      - name: Run short fuzzer smoke checks
+        run: |
+          set -euo pipefail
+          for f in build/fuzz/fuzz_*; do
+            name="${f##*/fuzz_}"
+            corpus="$(mktemp -d)"
+            seeds=""
+            if [ -d "tests/fuzz/seeds/$name" ]; then
+              seeds="tests/fuzz/seeds/$name"
+            fi
+            echo "=== Fuzz smoke: $f $seeds ==="
+            "$f" -max_total_time=5 -print_final_stats=1 "$corpus" $seeds
+            rm -rf "$corpus"
+          done
