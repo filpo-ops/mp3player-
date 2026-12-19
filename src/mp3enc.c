@@ -196,32 +196,58 @@ static double psy_ath_db(double f) {
 
 static double psy_bark_of(double f) { return 13.0 * atan(0.00076 * f) + 3.5 * atan((f / 7500.0) * (f / 7500.0)); }
 
+/* Asymmetric Bark spreading function (dB) with ~27 dB/Bark downward slope
+ * (higher freqs masking lower) and ~11.5 dB/Bark upward slope (lower masking
+ * higher), peaking cleanly at 0 dB for dz == 0. */
+static double psy_spread_db(double dz) {
+    /* db(z) = a + b*z - c*sqrt(1 + z^2), c+b = 27, c-b = 11.5 => c = 19.25, b = 7.75 */
+    const double b = 7.75, c = 19.25, z0 = 0.4397730829713702, a = 17.621010186706097;
+    double z = dz + z0;
+    return a + b * z - c * sqrt(1.0 + z * z);
+}
+
+/* Gentle ATH lift (dB) for low bitrates (96..128 kbps / V5..V9) so quiet
+ * sub-threshold treble noise does not steal bits from audible midrange. */
+static double psy_ath_adjust_db(const Mp3Enc *e) {
+    if (e->vbr_q >= 0) {
+        if (e->vbr_q <= 4) return 0.0;
+        return (e->vbr_q - 4) * 1.0;  /* V5: +1 dB, V7: +3 dB, V9: +5 dB */
+    }
+    int pair_kbps = (e->channels == 1) ? e->kbps * 2 : e->kbps;
+    if (pair_kbps >= 160) return 0.0;
+    if (pair_kbps >= 128) return 1.5;
+    if (pair_kbps >= 96)  return 3.0;
+    return 4.5;
+}
+
 /* The bands' Barks, the threshold of hearing in each (a full-scale sine is 96 dB and
  * comes out of the filterbank with an energy of 1) and the spreading of masking
- * from each band to each other (Schroeder: about 25 dB per Bark downwards, 10
- * upwards) */
+ * along the Bark scale (exact 1.0 self-masking, Bark-weighted neighbor spreading). */
 static void psy_init(Mp3Enc *e) {
     const int *sfb = SFB_LONG[e->sr_index];
     double hz = e->sample_rate / 1152.0;
+    double ath_adj = psy_ath_adjust_db(e);
     for (int b = 0; b < 22; b++) {
         double lowest = 1e9;
         for (int i = sfb[b]; i < sfb[b + 1]; i++) {
             double a = psy_ath_db((i + 0.5) * hz);
             if (a < lowest) lowest = a;
         }
-        e->psy_ath[b] = (float)pow(10.0, (lowest - 96.0) / 10.0);
-        e->psy_bark[b] = (float)psy_bark_of((sfb[b] + sfb[b + 1]) * 0.5 * hz);
+        double f_mid = (sfb[b] + sfb[b + 1]) * 0.5 * hz;
+        double hf_relax = (ath_adj > 0.0 && f_mid > 12000.0) ? ath_adj * 0.5 * ((f_mid - 12000.0) / 4000.0) : 0.0;
+        if (hf_relax > 2.5) hf_relax = 2.5;
+        e->psy_ath[b] = (float)pow(10.0, (lowest + ath_adj + hf_relax - 96.0) / 10.0);
+        e->psy_bark[b] = (float)psy_bark_of(f_mid);
     }
-    for (int b = 0; b < 22; b++)
-        for (int k = 0; k < 22; k++) {
-            double dz = e->psy_bark[b] - e->psy_bark[k] + 0.474;
-            double db = 15.81 + 7.5 * dz - 17.5 * sqrt(1.0 + dz * dz);
-            e->psy_spread[b][k] = (db < -60.0) ? 0.0f : (float)pow(10.0, db / 10.0);
-        }
     for (int b = 0; b < 22; b++) {
         float sum = 0.0f;
-        for (int k = 0; k < 22; k++) sum += e->psy_spread[b][k];
-        e->psy_norm[b] = 1.0f / sum;
+        for (int k = 0; k < 22; k++) {
+            double db = (b == k) ? 0.0 : psy_spread_db((double)e->psy_bark[b] - (double)e->psy_bark[k]);
+            float sp = (db < -65.0) ? 0.0f : (float)pow(10.0, db / 10.0);
+            e->psy_spread[b][k] = sp;
+            sum += sp;
+        }
+        e->psy_norm[b] = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
     }
 }
 
@@ -230,30 +256,40 @@ static void psy_init(Mp3Enc *e) {
 static void psy_init_short(Mp3Enc *e) {
     const int *sfs = SFB_SHORT[e->sr_index];
     double hz = e->sample_rate / 384.0;
+    double ath_adj = psy_ath_adjust_db(e);
     for (int b = 0; b < 13; b++) {
         double lowest = 1e9;
         for (int i = sfs[b]; i < sfs[b + 1]; i++) {
             double a = psy_ath_db((i + 0.5) * hz);
             if (a < lowest) lowest = a;
         }
-        e->psy_s_ath[b] = (float)pow(10.0, (lowest - 96.0) / 10.0);
+        e->psy_s_ath[b] = (float)pow(10.0, (lowest + ath_adj - 96.0) / 10.0);
         e->psy_s_bark[b] = (float)psy_bark_of((sfs[b] + sfs[b + 1]) * 0.5 * hz);
     }
     for (int b = 0; b < 13; b++) {
         float sum = 0.0f;
         for (int k = 0; k < 13; k++) {
-            double dz = e->psy_s_bark[b] - e->psy_s_bark[k] + 0.474;
-            double db = 15.81 + 7.5 * dz - 17.5 * sqrt(1.0 + dz * dz);
-            e->psy_s_spread[b][k] = (db < -60.0) ? 0.0f : (float)pow(10.0, db / 10.0);
-            sum += e->psy_s_spread[b][k];
+            double db = (b == k) ? 0.0 : psy_spread_db((double)e->psy_s_bark[b] - (double)e->psy_s_bark[k]);
+            float sp = (db < -65.0) ? 0.0f : (float)pow(10.0, db / 10.0);
+            e->psy_s_spread[b][k] = sp;
+            sum += sp;
         }
-        e->psy_s_norm[b] = 1.0f / sum;
+        e->psy_s_norm[b] = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
     }
 }
 
-/* The least masking ratio of a band at z Bark: strictest in the bass (ISO model 2) */
+/* Smooth piecewise-linear least masking ratio at z Bark (ISO model 2 minval) */
 static double psy_least_db(double z) {
-    return z < 2.5 ? 24.5 : z < 5.0 ? 20.0 : z < 6.5 ? 18.0 : z < 9.0 ? 12.0 : z < 10.0 ? 6.0 : z < 15.0 ? 3.0 : 0.0;
+    static const double BZ[7] = { 1.5, 4.0, 6.5, 9.0, 11.5, 15.0, 18.5 };
+    static const double MV[7] = { 24.5, 20.0, 17.5, 11.5, 5.5, 2.5, 0.0 };
+    if (z <= BZ[0]) return MV[0];
+    for (int i = 0; i < 6; i++) {
+        if (z <= BZ[i + 1]) {
+            double t = (z - BZ[i]) / (BZ[i + 1] - BZ[i]);
+            return MV[i] + t * (MV[i + 1] - MV[i]);
+        }
+    }
+    return 0.0;
 }
 
 /* What each band of each window of a short granule (xr in the coded order: band by
@@ -282,28 +318,80 @@ static void psy_short(Mp3Enc *e, const float *xr, float thr[39]) {
 
 /* How much noise energy each band of granule xr can hide, after ISO model 2: a
  * tonal band masks noise 29 dB below itself, a noisy one 6 dB, and never less
- * than a minimum that is strictest in the bass. Tonality comes from the
- * spectral flatness of at least 16 lines around the band. The masking spreads
- * to the neighbours (normalized, so a flat spectrum masks as much as one band
- * alone), and a band's threshold may not more than double from the granule
- * before, which keeps the noise down just ahead of a sudden attack. */
-static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float thr[22]) {
+ * than a minimum that is strictest in the bass. Tonality combines level-invariant
+ * spectral flatness over a tight neighborhood with adjacent-pair concentration
+ * (a tone in MDCT concentrates energy into 1..2 neighboring lines) and temporal
+ * band-energy stability across granules. */
+static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float *prev_e, float thr[22]) {
     const int *sfb = SFB_LONG[e->sr_index];
     float masker[22];
+    double band_e[22];
     for (int b = 0; b < 22; b++) {
-        double sum = 0.0, wsum = 0.0, logs = 0.0;
+        double sum = 0.0;
         for (int i = sfb[b]; i < sfb[b + 1]; i++) sum += (double)xr[i] * xr[i];
+        band_e[b] = sum;
+    }
+    for (int b = 0; b < 22; b++) {
+        double sum = band_e[b];
         int lo = sfb[b], hi = sfb[b + 1];
-        while (hi - lo < 16) { if (lo > 0) lo--; if (hi < 576) hi++; }
+        /* Check whether this band contains a real local spectral peak rather than
+         * just the decaying MDCT sidelobe skirt of a louder neighboring band */
+        int has_peak = 0;
+        double peak2 = 0.0, prev_p = 0.0;
         for (int i = lo; i < hi; i++) {
-            double p = (double)xr[i] * xr[i] + 1e-12;
-            wsum += p;
+            double p = (double)xr[i] * xr[i];
+            if (i > lo && p + prev_p > peak2) peak2 = p + prev_p;
+            double pl = (i > 0) ? (double)xr[i - 1] * xr[i - 1] : 0.0;
+            double pr = (i + 1 < 576) ? (double)xr[i + 1] * xr[i + 1] : 0.0;
+            if (p >= pl && p >= pr && p > 0.0) has_peak = 1;
+            prev_p = p;
+        }
+        int wlo = lo, whi = hi;
+        while (whi - wlo < 16) { if (wlo > 0) wlo--; if (whi < 576) whi++; }
+        int wlen = whi - wlo;
+        double wsum = 0.0;
+        for (int i = wlo; i < whi; i++) wsum += (double)xr[i] * xr[i];
+        /* Floor anchored to both window power and ATH: keeps quiet tones tonal
+         * without turning sub-ATH leakage into false tones */
+        double floor_p = (double)e->psy_ath[b] * 1e-2 + (wsum / wlen) * 1e-7 + 1e-16;
+        double logs = 0.0, wsum_f = 0.0;
+        for (int i = wlo; i < whi; i++) {
+            double p = (double)xr[i] * xr[i] + floor_p;
+            wsum_f += p;
             logs += log(p);
         }
-        /* spectral flatness: about -2.5 dB for noise, far below for a tone */
-        double flat_db = 10.0 / log(10.0) * (logs / (hi - lo) - log(wsum / (hi - lo)));
-        double tonal = (-flat_db - 3.0) / 12.0;
+        /* Spectral flatness: about -2.5 dB for white noise, far lower for tones */
+        double flat_db = 10.0 / log(10.0) * (logs / wlen - log(wsum_f / wlen));
+        double tonal = (-flat_db - 2.8) / 11.5;
         tonal = tonal < 0.0 ? 0.0 : tonal > 1.0 ? 1.0 : tonal;
+
+        /* Adjacent-pair energy concentration catches tones in wide mid/high bands
+         * even when accompanied by low-level broadband noise */
+        int bwidth = hi - lo;
+        if (has_peak && sum > (double)e->psy_ath[b] * 10.0 && bwidth >= 6) {
+            double baseline = 2.5 / (double)bwidth;
+            double pair_t = (peak2 / sum - baseline) / (0.85 - baseline);
+            if (pair_t > tonal) tonal = pair_t > 1.0 ? 1.0 : pair_t;
+        }
+        /* A band with no local peak that is far quieter than a neighbor is just a skirt */
+        if (!has_peak) {
+            double neigh = 0.0;
+            if (b > 0 && band_e[b - 1] > neigh) neigh = band_e[b - 1];
+            if (b < 21 && band_e[b + 1] > neigh) neigh = band_e[b + 1];
+            if (neigh > sum * 8.0) tonal *= 0.25;
+        }
+        /* Temporal modulation check: sudden band-energy jumps (transients) are less
+         * tonal, while steady harmonics retain full tonal protection */
+        if (prev_e) {
+            if (prev_e[b] > 0.0f && sum > 1e-18) {
+                double pe = (double)prev_e[b];
+                double jump = fabs(sum - pe) / (sum + pe);
+                if (jump > 0.65) tonal *= (1.0 - (jump - 0.65) * 0.75);
+            }
+            prev_e[b] = (float)sum;
+        }
+        tonal = tonal < 0.0 ? 0.0 : tonal > 1.0 ? 1.0 : tonal;
+
         double least = psy_least_db(e->psy_bark[b]);
         double offset_db = tonal * 29.0 + (1.0 - tonal) * 6.0;
         if (offset_db < least) offset_db = least;
@@ -313,8 +401,10 @@ static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float thr[22]) 
         float t = 0.0f;
         for (int k = 0; k < 22; k++) t += masker[k] * e->psy_spread[b][k];
         t *= e->psy_norm[b];
-        if (prev[b] > 0.0f && t > 2.0f * prev[b]) t = 2.0f * prev[b];
-        prev[b] = t;
+        if (prev) {
+            if (prev[b] > 0.0f && t > 2.0f * prev[b]) t = 2.0f * prev[b];
+            prev[b] = t;
+        }
         thr[b] = t > e->psy_ath[b] ? t : e->psy_ath[b];
     }
 }
@@ -616,8 +706,9 @@ static void mp3enc_frame(Mp3Enc *e) {
         if (e->block_type[s] == 2) {
             psy_short(e, xr[s], thr[s]);
             memset(e->psy_prev[s % nch], 0, sizeof(e->psy_prev[0]));
+            memset(e->psy_prev_e[s % nch], 0, sizeof(e->psy_prev_e[0]));
         } else {
-            psy_granule(e, xr[s], e->psy_prev[s % nch], thr[s]);
+            psy_granule(e, xr[s], e->psy_prev[s % nch], e->psy_prev_e[s % nch], thr[s]);
         }
     }
     int ms = 0;
