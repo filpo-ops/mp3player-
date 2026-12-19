@@ -53,6 +53,8 @@ static void print_usage(FILE *out) {
             "Usage:\n"
             "  mp3_player [--enqueue] [--new-instance] [file|folder|playlist ...]\n"
             "  mp3_player --convert <in> <out> [kbps|vbr|V0..V9]\n"
+            "  mp3_player --convert <album.cue|in ...> <out_dir/> [mp3|flac|wav|aiff] [kbps|vbr|V0..V9]\n"
+            "  mp3_player --convert [-f fmt] [-q qual] [-j jobs] -o <out_dir> <in|album.cue ...>\n"
             "  mp3_player --decode <in> <out.raw>\n"
             "  mp3_player --replaygain <file ...>\n"
             "  mp3_player --help | --version\n");
@@ -98,28 +100,179 @@ static int parse_mp3_quality(const char *s) {
     return (int)v;
 }
 
-/* Headless conversion: the output format follows the output file's extension */
-static int convert_cli(const char *in_path, const char *out_path, int kbps) {
-    int format = format_from_path(out_path);
-    if (format < 0 || format >= FMT_COUNT) { fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n"); return 1; }
-    int valid = MP3_IS_VBR(kbps);
-    for (int b = 1; b < 15; b++) valid |= (BITRATE_TAB[b] == kbps);
-    if (format == FMT_MP3 && !valid) {
-        fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
-        return 1;
-    }
-    char err[96] = "";
-    double t0 = now_seconds();
-    if (!convert_file(in_path, out_path, format, kbps, -1, err, sizeof(err))) {
-        fprintf(stderr, "%s -> %s: %s\n", in_path, out_path, err);
-        return 1;
-    }
-    struct stat in_st, out_st;
-    if (stat(in_path, &in_st) == 0 && stat(out_path, &out_st) == 0)
-        fprintf(stderr, "%s -> %s: %.1f MB -> %.1f MB (%.0f%%) in %.1f s\n", in_path, out_path,
-                in_st.st_size / 1048576.0, out_st.st_size / 1048576.0,
-                100.0 * out_st.st_size / (in_st.st_size ? in_st.st_size : 1), now_seconds() - t0);
+static int is_valid_mp3_quality(int kbps) {
+    if (MP3_IS_VBR(kbps)) return 1;
+    for (int b = 1; b < 15; b++) if (BITRATE_TAB[b] == kbps) return 1;
     return 0;
+}
+
+static int is_cue_arg(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && !strcasecmp(dot, ".cue");
+}
+
+static int path_is_dir(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static void cli_batch_progress(void *ctx, int idx, int done_files, int n_files,
+                               int overall_permille, const ConvertItem *it, int event) {
+    (void)ctx; (void)idx; (void)overall_permille;
+    if (event != CONV_EV_DONE) return;
+    if (it->ok) {
+        fprintf(stderr, "[%d/%d] -> %s (%.1f MB)\n", done_files, n_files,
+                it->out_path, it->out_bytes / 1048576.0);
+    } else {
+        fprintf(stderr, "[%d/%d] FAILED %s -> %s: %s\n", done_files, n_files,
+                it->in_path, it->out_path, it->err);
+    }
+}
+
+/* Headless conversion: single file, CUE album splitting, or multi-file parallel batch */
+static int convert_cli_args(int argc, char *argv[]) {
+    const char *out_dir = NULL;
+    int format = -1, kbps = 192, has_quality = 0, max_jobs = 0;
+    const char **pos = (const char **)calloc((size_t)(argc + 1), sizeof(char *));
+    if (!pos) return 1;
+    int npos = 0;
+
+    for (int i = 0; i < argc; i++) {
+        if ((!strcmp(argv[i], "-f") || !strcmp(argv[i], "--format")) && i + 1 < argc) {
+            format = format_from_name(argv[++i]);
+            if (format < 0 || format >= FMT_COUNT) {
+                fprintf(stderr, "unknown output format '%s': use mp3, flac, wav, or aiff\n", argv[i]);
+                free(pos);
+                return 1;
+            }
+        } else if ((!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quality")) && i + 1 < argc) {
+            kbps = parse_mp3_quality(argv[++i]);
+            has_quality = 1;
+        } else if ((!strcmp(argv[i], "-o") || !strcmp(argv[i], "--out-dir")) && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else if ((!strcmp(argv[i], "-j") || !strcmp(argv[i], "--jobs")) && i + 1 < argc) {
+            max_jobs = atoi(argv[++i]);
+            if (max_jobs < 1) max_jobs = 1;
+        } else {
+            pos[npos++] = argv[i];
+        }
+    }
+
+    if (npos < (out_dir ? 1 : 2)) {
+        print_usage(stderr);
+        free(pos);
+        return 2;
+    }
+
+    /* Pop optional trailing [format] and [quality] tokens in positional form */
+    if (!out_dir) {
+        if (npos >= 3 && !has_quality) {
+            struct stat st;
+            if (stat(pos[npos - 1], &st) != 0) {
+                int q = parse_mp3_quality(pos[npos - 1]);
+                if (q != 0) {
+                    kbps = q;
+                    has_quality = 1;
+                    npos--;
+                }
+            }
+        }
+        if (npos >= 3 && format < 0) {
+            struct stat st;
+            if (stat(pos[npos - 1], &st) != 0) {
+                int f = format_from_name(pos[npos - 1]);
+                if (f >= 0 && f < FMT_COUNT) {
+                    format = f;
+                    npos--;
+                }
+            }
+        }
+    }
+
+    /* Decide single-file mode vs CUE / multi-file batch mode */
+    int batch = (out_dir != NULL);
+    if (!batch) {
+        if (npos > 2) {
+            /* Could be "in out.mp3 badqual" vs "in1 in2 ... out_dir" */
+            if (npos == 3 && !is_cue_arg(pos[0]) && format_from_path(pos[1]) >= 0 &&
+                !path_is_dir(pos[1]) && pos[1][strlen(pos[1]) - 1] != '/' &&
+                access(pos[2], F_OK) != 0 && !has_quality && format < 0) {
+                fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
+                free(pos);
+                return 1;
+            }
+            batch = 1;
+        } else {
+            size_t olen = strlen(pos[1]);
+            int ends_slash = (olen > 0 && pos[1][olen - 1] == '/');
+            if (is_cue_arg(pos[0]) || ends_slash || path_is_dir(pos[1]) || format >= 0)
+                batch = 1;
+        }
+    }
+
+    if (!batch) {
+        const char *in_path = pos[0], *out_path = pos[1];
+        free(pos);
+        format = format_from_path(out_path);
+        if (format < 0 || format >= FMT_COUNT) {
+            fprintf(stderr, "unknown output format: use .mp3 .wav .aiff or .flac\n");
+            return 1;
+        }
+        if (format == FMT_MP3 && !is_valid_mp3_quality(kbps)) {
+            fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
+            return 1;
+        }
+        char err[96] = "";
+        double t0 = now_seconds();
+        if (!convert_file(in_path, out_path, format, kbps, -1, err, sizeof(err))) {
+            fprintf(stderr, "%s -> %s: %s\n", in_path, out_path, err);
+            return 1;
+        }
+        struct stat in_st, out_st;
+        if (stat(in_path, &in_st) == 0 && stat(out_path, &out_st) == 0)
+            fprintf(stderr, "%s -> %s: %.1f MB -> %.1f MB (%.0f%%) in %.1f s\n", in_path, out_path,
+                    in_st.st_size / 1048576.0, out_st.st_size / 1048576.0,
+                    100.0 * out_st.st_size / (in_st.st_size ? in_st.st_size : 1), now_seconds() - t0);
+        return 0;
+    }
+
+    /* Batch / CUE splitting mode */
+    if (!out_dir) out_dir = pos[--npos];
+    if (format < 0) format = FMT_MP3;
+    if (format == FMT_MP3 && !is_valid_mp3_quality(kbps)) {
+        fprintf(stderr, "MP3 quality: V0..V9, vbr, or CBR 32 40 48 56 64 80 96 112 128 160 192 224 256 320\n");
+        free(pos);
+        return 1;
+    }
+    if (!convert_mkdir_p(out_dir)) {
+        fprintf(stderr, "cannot create output directory '%s': %s\n", out_dir, strerror(errno));
+        free(pos);
+        return 1;
+    }
+
+    ConvertItem *items = NULL;
+    int n_items = 0;
+    if (!convert_prepare_batch(pos, npos, out_dir, format, &items, &n_items) || n_items <= 0) {
+        fprintf(stderr, "no convertible tracks found\n");
+        free(pos);
+        return 1;
+    }
+    free(pos);
+
+    int jobs = max_jobs > 0 ? max_jobs : convert_default_jobs(n_items);
+    if (jobs > n_items) jobs = n_items;
+    fprintf(stderr, "Converting %d track%s to %s (%d thread%s) -> %s\n",
+            n_items, n_items == 1 ? "" : "s", FMT_NAME[format],
+            jobs, jobs == 1 ? "" : "s", out_dir);
+
+    double t0 = now_seconds();
+    int ok = convert_batch(items, n_items, format, kbps, jobs, NULL, cli_batch_progress, NULL);
+    long total_out = 0;
+    for (int i = 0; i < n_items; i++) if (items[i].ok) total_out += items[i].out_bytes;
+    fprintf(stderr, "Done: %d/%d succeeded (%.1f MB) in %.1f s\n",
+            ok, n_items, total_out / 1048576.0, now_seconds() - t0);
+    free(items);
+    return (ok == n_items) ? 0 : 1;
 }
 
 /* Headless EBU R128 / ReplayGain 2.0 (-18 LUFS) loudness scan for one or more files */
@@ -276,7 +429,7 @@ int main(int argc, char *argv[]) {
     }
     if (argc >= 2 && !strcmp(argv[1], "--convert")) {
         if (argc < 4) { print_usage(stderr); return 2; }
-        return convert_cli(argv[2], argv[3], argc >= 5 ? parse_mp3_quality(argv[4]) : 192);
+        return convert_cli_args(argc - 2, argv + 2);
     }
     if (argc >= 2 && !strcmp(argv[1], "--replaygain")) {
         if (argc < 3) { print_usage(stderr); return 2; }

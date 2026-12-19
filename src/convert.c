@@ -142,6 +142,109 @@ int convert_prepare_cue(const char *cue_path, const char *out_dir, int format,
     return 1;
 }
 
+static int is_cue_path(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && !strcasecmp(dot, ".cue");
+}
+
+int convert_mkdir_p(const char *dir) {
+    if (!dir || !dir[0]) return 0;
+    char tmp[1024];
+    size_t len = strlen(dir);
+    if (len >= sizeof(tmp)) return 0;
+    memcpy(tmp, dir, len + 1);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return 0;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return 0;
+    struct stat st;
+    return stat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Prepare a batch of ConvertItems from a mix of regular audio files and .cue sheets,
+ * writing all outputs into out_dir without filename collisions. */
+int convert_prepare_batch(const char *const *in_paths, int n_in, const char *out_dir, int format,
+                          ConvertItem **out_items, int *out_count) {
+    *out_items = NULL;
+    *out_count = 0;
+    if (!in_paths || n_in <= 0 || !out_dir || !out_dir[0] || format < 0 || format >= FMT_COUNT) return 0;
+
+    ConvertItem *items = NULL;
+    int n = 0, cap = 0;
+
+    for (int i = 0; i < n_in; i++) {
+        const char *in = in_paths[i];
+        if (!in || !in[0]) continue;
+        if (is_cue_path(in)) {
+            CueEntry *entries = NULL;
+            int nc = 0;
+            if (!cue_parse(in, &entries, &nc) || nc <= 0) {
+                free(entries);
+                free(items);
+                return 0;
+            }
+            if (n + nc > cap) {
+                int ncap = cap ? cap * 2 : 16;
+                while (ncap < n + nc) ncap *= 2;
+                ConvertItem *grown = (ConvertItem *)realloc(items, sizeof(ConvertItem) * (size_t)ncap);
+                if (!grown) { free(entries); free(items); return 0; }
+                items = grown;
+                cap = ncap;
+            }
+            for (int k = 0; k < nc; k++) {
+                ConvertItem *it = &items[n];
+                memset(it, 0, sizeof(*it));
+                snprintf(it->in_path, sizeof(it->in_path), "%s", entries[k].file);
+                it->has_range = 1;
+                it->range[0] = entries[k].start;
+                it->range[1] = entries[k].end > 0 ? entries[k].end : 0;
+                snprintf(it->title, sizeof(it->title), "%s", entries[k].title);
+                snprintf(it->artist, sizeof(it->artist), "%s", entries[k].performer);
+                snprintf(it->album, sizeof(it->album), "%s", entries[k].album);
+                it->track_no = entries[k].number;
+
+                char safe_title[180], stem[220];
+                convert_sanitize_filename(entries[k].title, safe_title, sizeof(safe_title));
+                if (safe_title[0])
+                    snprintf(stem, sizeof(stem), "%02d - %s", entries[k].number > 0 ? entries[k].number : k + 1, safe_title);
+                else
+                    snprintf(stem, sizeof(stem), "%02d - Track %02d", entries[k].number > 0 ? entries[k].number : k + 1, k + 1);
+                convert_unique_out_path(out_dir, stem, format, items, n, it->out_path, sizeof(it->out_path));
+                n++;
+            }
+            free(entries);
+        } else {
+            if (n == cap) {
+                int ncap = cap ? cap * 2 : 16;
+                ConvertItem *grown = (ConvertItem *)realloc(items, sizeof(ConvertItem) * (size_t)ncap);
+                if (!grown) { free(items); return 0; }
+                items = grown;
+                cap = ncap;
+            }
+            ConvertItem *it = &items[n];
+            memset(it, 0, sizeof(*it));
+            snprintf(it->in_path, sizeof(it->in_path), "%s", in);
+            const char *slash = strrchr(in, '/'), *base = slash ? slash + 1 : in;
+            char stem[512];
+            snprintf(stem, sizeof(stem), "%s", base);
+            char *dot = strrchr(stem, '.');
+            if (dot && dot != stem) *dot = '\0';
+            convert_unique_out_path(out_dir, stem, format, items, n, it->out_path, sizeof(it->out_path));
+            n++;
+        }
+    }
+
+    if (n == 0) { free(items); return 0; }
+    *out_items = items;
+    *out_count = n;
+    return 1;
+}
+
 /* Next to the source, same name with the new extension, never overwriting */
 void convert_out_path(const char *in, int format, char *out, size_t out_max) {
     char base[1000];

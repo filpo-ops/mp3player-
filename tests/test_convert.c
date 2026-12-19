@@ -233,6 +233,46 @@ static void test_cue_split_batch(void) {
     free(items);
 }
 
+static void test_mixed_batch_prepare(void) {
+    char dir[640], nested_out[640];
+    snprintf(dir, sizeof(dir), "%s", test_tmp("mix_src"));
+    snprintf(nested_out, sizeof(nested_out), "%s/sub/out", test_tmp("mix_out"));
+    mkdir(dir, 0700);
+    CHECK(convert_mkdir_p(nested_out), "convert_mkdir_p creates nested dir");
+
+    char album_wav[1024], extra_wav[1024], cue_path[1024];
+    snprintf(album_wav, sizeof(album_wav), "%s/album.wav", dir);
+    snprintf(extra_wav, sizeof(extra_wav), "%s/bonus.wav", dir);
+    snprintf(cue_path, sizeof(cue_path), "%s/album.cue", dir);
+    make_tone_file(album_wav, FMT_WAV, 330.0, RATE, "Mix Band", "Album");
+    make_tone_file(extra_wav, FMT_WAV, 660.0, RATE / 2, "Bonus Artist", "Bonus Song");
+
+    FILE *f = fopen(cue_path, "wb");
+    if (f) {
+        fputs("PERFORMER \"Mix Band\"\nTITLE \"EP\"\nFILE \"album.wav\" WAVE\n"
+              "  TRACK 01 AUDIO\n    TITLE \"Part A\"\n    INDEX 01 00:00:00\n"
+              "  TRACK 02 AUDIO\n    TITLE \"Part B\"\n    INDEX 01 00:00:35\n", f);
+        fclose(f);
+    }
+
+    const char *inputs[2] = { cue_path, extra_wav };
+    ConvertItem *items = NULL;
+    int n_items = 0;
+    CHECK(convert_prepare_batch(inputs, 2, nested_out, FMT_MP3, &items, &n_items) && n_items == 3,
+          "mixed batch expanded CUE + file into %d items", n_items);
+    if (items && n_items == 3) {
+        int ok = convert_batch(items, n_items, FMT_MP3, MP3_VBR(4), 3, NULL, NULL, NULL);
+        CHECK(ok == 3, "mixed batch converted %d/3 items", ok);
+        for (int i = 0; i < 3; i++) {
+            Track t;
+            memset(&t, 0, sizeof(t));
+            CHECK(load_track(items[i].out_path, &t), "load mixed output %d: %s", i, items[i].out_path);
+            track_free(&t);
+        }
+    }
+    free(items);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     init_dsp_tables();
@@ -240,5 +280,6 @@ int main(void) {
     test_gui_converter_parallel();
     test_batch_cancel();
     test_cue_split_batch();
+    test_mixed_batch_prepare();
     return test_done("convert");
 }
