@@ -54,7 +54,8 @@ typedef struct {
     int att_f[4];
     /* the model: per scalefactor band its Bark, the threshold of hearing, how much
      * each band masks each other one, and last granule's thresholds and energies per channel */
-    float psy_bark[22], psy_ath[22], psy_spread[22][22], psy_norm[22], psy_prev[2][22], psy_prev_e[2][22];
+    float psy_bark[22], psy_ath[22], psy_spread[22][22], psy_norm[22];
+    float psy_prev[2][22], psy_prev_e[2][22];
     float psy_s_bark[13], psy_s_ath[13], psy_s_spread[13][13], psy_s_norm[13];   /* short bands' */
     BitWriter bw;
     Mp3OutFrame *frames;

@@ -409,6 +409,90 @@ static void psy_granule(Mp3Enc *e, const float *xr, float *prev, float *prev_e, 
     }
 }
 
+/* Perceptual entropy estimate (bits) for one granule against its band thresholds */
+static double granule_pe(const Mp3Enc *e, int block_type, const float *xr, const float thr[39]) {
+    double pe = 0.0;
+    if (block_type == 2) {
+        const int *sfs = SFB_SHORT[e->sr_index];
+        for (int b = 0; b < 13; b++) {
+            int width = sfs[b + 1] - sfs[b];
+            for (int w = 0; w < 3; w++) {
+                int lo = 3 * sfs[b] + w * width;
+                double sum = 0.0;
+                for (int i = lo; i < lo + width; i++) sum += (double)xr[i] * xr[i];
+                double t = (double)thr[b * 3 + w];
+                if (sum > t && t > 0.0) pe += 0.5 * (double)width * log2(sum / t);
+            }
+        }
+        return pe;
+    }
+    const int *sfb = SFB_LONG[e->sr_index];
+    for (int b = 0; b < 22; b++) {
+        int lo = sfb[b], hi = sfb[b + 1];
+        double sum = 0.0;
+        for (int i = lo; i < hi; i++) sum += (double)xr[i] * xr[i];
+        double t = (double)thr[b];
+        if (sum > t && t > 0.0) pe += 0.5 * (double)(hi - lo) * log2(sum / t);
+    }
+    return pe;
+}
+
+/* Refine M/S stereo masking thresholds for one granule from the ear thresholds
+ * thr_l and thr_r. Because M/S reconstruction produces L = (M + S)/sqrt(2) and
+ * R = (M - S)/sqrt(2), quantization noise in M and S contributes 0.5*(N_M + N_S)
+ * to both ears, so keeping thr_M + thr_S <= 2*min(thr_L, thr_R) prevents stereo
+ * unmasking in the quieter ear. When one of M or S has energy below min(thr_L,
+ * thr_R) (e.g. correlated mono bands where S ~ 0), its unused noise budget goes
+ * to the active channel (up to 2*thr_min, +3 dB). Below ~1.5 kHz, a slight BMLD
+ * bias keeps out-of-phase side noise tighter when both M and S are active. */
+static void refine_ms_thresholds(const Mp3Enc *e, int block_type,
+                                 const float *xr_m, const float *xr_s,
+                                 const float thr_l[39], const float thr_r[39],
+                                 float thr_m[39], float thr_s[39]) {
+    int nbands = (block_type == 2) ? 39 : 22;
+    const int *sfb = SFB_LONG[e->sr_index];
+    const int *sfs = SFB_SHORT[e->sr_index];
+    for (int b = 0; b < nbands; b++) {
+        int lo, hi;
+        float ath, bark;
+        if (block_type == 2) {
+            int sb = b / 3, w = b % 3, width = sfs[sb + 1] - sfs[sb];
+            lo = 3 * sfs[sb] + w * width;
+            hi = lo + width;
+            ath = e->psy_s_ath[sb];
+            bark = e->psy_s_bark[sb];
+        } else {
+            lo = sfb[b];
+            hi = sfb[b + 1];
+            ath = e->psy_ath[b];
+            bark = e->psy_bark[b];
+        }
+        double em = 0.0, es = 0.0;
+        for (int i = lo; i < hi; i++) {
+            em += (double)xr_m[i] * xr_m[i];
+            es += (double)xr_s[i] * xr_s[i];
+        }
+        float tmin = fminf(thr_l[b], thr_r[b]);
+        float budget = 2.0f * tmin;
+        /* BMLD: below ~1.5 kHz (~11 Bark), ears are slightly more sensitive to
+         * out-of-phase (S) noise masked by an in-phase (M) tone */
+        float s_share = (bark < 11.0f && em > es * 4.0) ? 0.85f : 1.0f;
+        float tm = tmin, ts = tmin * s_share;
+        if (es < (double)ts) {
+            /* S is below its threshold: its noise cannot exceed es, freeing budget for M */
+            tm = budget - (float)es;
+        } else if (em < (double)tm) {
+            /* M is below its threshold (anti-phase band): free budget goes to S */
+            ts = budget - (float)em;
+        } else {
+            /* Both active: ensure tm + ts == budget */
+            tm = budget - ts;
+        }
+        thr_m[b] = tm > ath ? tm : ath;
+        thr_s[b] = ts > ath ? ts : ath;
+    }
+}
+
 /* Quantize slot s so that every band keeps within q times its threshold, with as
  * few bits as the scalefactors allow: each band gets the coarsest gain that
  * holds its noise down, the global gain is the coarsest any band can be brought
@@ -697,11 +781,9 @@ static void mp3enc_frame(Mp3Enc *e) {
                 }
         }
     }
-    /* What each band can hide, from left and right as heard; mid / side noise
-     * reaches both, so either gets the lower of the two. After a short granule
-     * the next long one starts its thresholds afresh. */
+    /* Psychoacoustic masking thresholds for L/R, and for stereo frames per-granule
+     * M/S evaluation with stereo masking threshold refinement. */
     float thr[4][39];
-    int nbands = (types[0] == 2 || types[1] == 2) ? 39 : 22;
     for (int s = 0; s < slots; s++) {
         if (e->block_type[s] == 2) {
             psy_short(e, xr[s], thr[s]);
@@ -713,25 +795,36 @@ static void mp3enc_frame(Mp3Enc *e) {
     }
     int ms = 0;
     if (nch == 2) {
-        double em = 0.0, es = 0.0;
-        for (int gr = 0; gr < 2; gr++)
+        float xr_ms[4][576], thr_ms[4][39];
+        int want_ms[2] = { 0, 0 }, veto_ms[2] = { 0, 0 };
+        double tot_lr = 0.0, tot_ms = 0.0;
+        for (int gr = 0; gr < 2; gr++) {
+            int s0 = gr * 2, s1 = gr * 2 + 1;
             for (int i = 0; i < 576; i++) {
-                double l = xr[gr * 2][i], r = xr[gr * 2 + 1][i];
-                em += (l + r) * (l + r);
-                es += (l - r) * (l - r);
+                float l = xr[s0][i], r = xr[s1][i];
+                xr_ms[s0][i] = (l + r) * 0.70710678f;
+                xr_ms[s1][i] = (l - r) * 0.70710678f;
             }
-        ms = es < 0.5 * em;
-        for (int gr = 0; ms && gr < 2; gr++)
-            for (int i = 0; i < 576; i++) {
-                float l = xr[gr * 2][i], r = xr[gr * 2 + 1][i];
-                xr[gr * 2][i] = (l + r) * 0.70710678f;
-                xr[gr * 2 + 1][i] = (l - r) * 0.70710678f;
-            }
-        for (int gr = 0; ms && gr < 2; gr++)
-            for (int b = 0; b < nbands; b++) {
-                float lower = fminf(thr[gr * 2][b], thr[gr * 2 + 1][b]);
-                thr[gr * 2][b] = thr[gr * 2 + 1][b] = lower;
-            }
+            refine_ms_thresholds(e, types[gr], xr_ms[s0], xr_ms[s1],
+                                 thr[s0], thr[s1], thr_ms[s0], thr_ms[s1]);
+            double pe_lr = granule_pe(e, types[gr], xr[s0], thr[s0]) +
+                           granule_pe(e, types[gr], xr[s1], thr[s1]);
+            double pe_ms = granule_pe(e, types[gr], xr_ms[s0], thr_ms[s0]) +
+                           granule_pe(e, types[gr], xr_ms[s1], thr_ms[s1]);
+            tot_lr += pe_lr;
+            tot_ms += pe_ms;
+            want_ms[gr] = (pe_ms < pe_lr * 0.98);
+            veto_ms[gr] = (pe_lr > 16.0 && pe_ms > pe_lr * 1.12);
+        }
+        /* MPEG-1 Layer III's mode_ext M/S flag is frame-wide: enable M/S when
+         * both granules prefer it, or when net frame PE drops meaningfully with
+         * neither granule suffering a stereo-unmasking penalty. */
+        ms = (want_ms[0] && want_ms[1]) ||
+             (!veto_ms[0] && !veto_ms[1] && tot_ms < tot_lr * 0.96);
+        if (ms) {
+            memcpy(xr, xr_ms, sizeof(xr));
+            memcpy(thr, thr_ms, sizeof(thr));
+        }
     }
     /* |xr|^(3/4), and per band the finest gain that keeps its biggest value codable
      * with four gains to spare for the scalefactors */
