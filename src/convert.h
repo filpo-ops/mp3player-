@@ -55,10 +55,13 @@ extern Converter g_conv;
 int format_from_path(const char *path);
 int format_from_name(const char *name);
 int convert_default_jobs(int n_items);
+void convert_sanitize_filename(const char *src, char *dst, size_t max);
 void convert_out_path(const char *in, int format, char *out, size_t out_max);
 void convert_unique_out_path(const char *dir, const char *stem, int format,
                              const ConvertItem *existing, int n_existing,
                              char *out, size_t out_max);
+int convert_prepare_cue(const char *cue_path, const char *out_dir, int format,
+                        ConvertItem **out_items, int *out_count);
 int convert_file(const char *in_path, const char *out_path, int format, int kbps, int progress_fd, char *err, size_t err_max);
 int convert_batch(ConvertItem *items, int n_items, int format, int kbps, int max_jobs,
                   volatile sig_atomic_t *cancel, ConvertProgressFn on_progress, void *ctx);

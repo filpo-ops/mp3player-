@@ -3,6 +3,7 @@
 #include "test.h"
 #include "convert.h"
 #include "mp3dec.h"
+#include "playlist.h"
 #include "track.h"
 #include "writer.h"
 
@@ -155,11 +156,89 @@ static void test_batch_cancel(void) {
         CHECK(access(items[i].out_path, F_OK) != 0, "cancelled output %d not left on disk", i);
 }
 
+static void test_cue_split_batch(void) {
+    char dir[640], out_dir[640];
+    snprintf(dir, sizeof(dir), "%s", test_tmp("cue_src"));
+    snprintf(out_dir, sizeof(out_dir), "%s", test_tmp("cue_out"));
+    mkdir(dir, 0700);
+    mkdir(out_dir, 0700);
+
+    /* Create a 1.5-second (44100 * 3 / 2 = 66150 samples = 112.5 CD frames) FLAC album image */
+    char album_flac[1024], cue_path[1024];
+    snprintf(album_flac, sizeof(album_flac), "%s/Album.flac", dir);
+    snprintf(cue_path, sizeof(cue_path), "%s/Album.cue", dir);
+    long total = RATE + RATE / 2;
+    make_tone_file(album_flac, FMT_FLAC, 440.0, total, "Image Artist", "Image Title");
+
+    FILE *f = fopen(cue_path, "wb");
+    CHECK(f != NULL, "write Album.cue");
+    if (f) {
+        fputs("PERFORMER \"Album Band\"\r\n"
+              "TITLE \"Greatest Hits\"\r\n"
+              "FILE \"Album.wav\" WAVE\r\n"
+              "  TRACK 01 AUDIO\r\n"
+              "    TITLE \"Intro / Prelude\"\r\n"
+              "    INDEX 01 00:00:00\r\n"
+              "  TRACK 02 AUDIO\r\n"
+              "    TITLE \"Caf\xC3\xA9: Live?\"\r\n"
+              "    PERFORMER \"Guest Star\"\r\n"
+              "    INDEX 01 00:00:35\r\n"
+              "  TRACK 03 AUDIO\r\n"
+              "    TITLE \"Finale\"\r\n"
+              "    INDEX 01 00:01:00\r\n", f);
+        fclose(f);
+    }
+
+    CueEntry *entries = NULL;
+    int n_ent = 0;
+    CHECK(cue_parse(cue_path, &entries, &n_ent) && n_ent == 3, "cue_parse found %d entries", n_ent);
+    if (entries && n_ent == 3) {
+        CHECK(!strcmp(entries[0].title, "Intro / Prelude") && !strcmp(entries[0].performer, "Album Band") &&
+              entries[0].start == 0 && entries[0].end == 35 && entries[0].number == 1, "entry 0 metadata/range");
+        CHECK(!strcmp(entries[1].title, "Caf\xC3\xA9: Live?") && !strcmp(entries[1].performer, "Guest Star") &&
+              entries[1].start == 35 && entries[1].end == 75 && entries[1].number == 2, "entry 1 metadata/range");
+        CHECK(!strcmp(entries[2].title, "Finale") && !strcmp(entries[2].performer, "Album Band") &&
+              entries[2].start == 75 && entries[2].end == -1 && entries[2].number == 3, "entry 2 metadata/range");
+    }
+    free(entries);
+
+    char safe[64];
+    convert_sanitize_filename("  Intro / Prelude: *?\"<>|  .", safe, sizeof(safe));
+    CHECK(!strcmp(safe, "Intro _ Prelude_ ______"), "sanitized filename '%s'", safe);
+
+    ConvertItem *items = NULL;
+    int n_items = 0;
+    CHECK(convert_prepare_cue(cue_path, out_dir, FMT_FLAC, &items, &n_items) && n_items == 3,
+          "convert_prepare_cue prepared %d items", n_items);
+    if (items && n_items == 3) {
+        int ok = convert_batch(items, n_items, FMT_FLAC, 0, 3, NULL, NULL, NULL);
+        CHECK(ok == 3, "parallel CUE split converted %d/3 tracks", ok);
+        long sum_samples = 0;
+        const long want_samples[3] = { 35 * 588, 40 * 588, total - 75 * 588 };
+        const char *want_artist[3] = { "Album Band", "Guest Star", "Album Band" };
+        const char *want_title[3] = { "Intro / Prelude", "Caf\xC3\xA9: Live?", "Finale" };
+        for (int i = 0; i < 3; i++) {
+            Track t;
+            memset(&t, 0, sizeof(t));
+            CHECK(load_track(items[i].out_path, &t), "load split track %d: %s", i + 1, items[i].out_path);
+            CHECK(t.total_samples == want_samples[i], "split track %d samples %ld != %ld", i + 1, t.total_samples, want_samples[i]);
+            CHECK(!strcmp(t.tags.title, want_title[i]) && !strcmp(t.tags.artist, want_artist[i]) &&
+                  !strcmp(t.tags.album, "Greatest Hits") && t.tags.track_no == i + 1,
+                  "split track %d tags: '%s' / '%s' / '%s' #%d", i + 1, t.tags.title, t.tags.artist, t.tags.album, t.tags.track_no);
+            sum_samples += t.total_samples;
+            track_free(&t);
+        }
+        CHECK(sum_samples == total, "split tracks partition album losslessly: %ld == %ld", sum_samples, total);
+    }
+    free(items);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     init_dsp_tables();
     test_parallel_batch();
     test_gui_converter_parallel();
     test_batch_cancel();
+    test_cue_split_batch();
     return test_done("convert");
 }

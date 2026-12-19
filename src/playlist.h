@@ -13,6 +13,14 @@ typedef struct {
     char title[100], performer[64], album[100];
 } PlCue;
 
+/* Parsed CUE track entry for standalone tools (e.g. CLI CUE splitting) */
+typedef struct {
+    char file[1024];        /* resolved audio file path */
+    int start, end;         /* CD frames (75 a second); end -1: to EOF */
+    int number;
+    char title[100], performer[64], album[100];
+} CueEntry;
+
 typedef struct {
     char *path;
     PlCue *cue;        /* NULL but for a CUE sheet's track */
@@ -51,6 +59,7 @@ void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_append_cue(const char *path, const PlCue *cue);
+int cue_parse(const char *cue_path, CueEntry **out_entries, int *out_count);
 int pl_load(int i, Track *t, Track *playing);
 int pl_shares(int i, const Track *playing);
 int pl_item_is(int i, const Track *t);

@@ -1,6 +1,7 @@
 /* The format converter: one file to another in-process, parallel batch conversion, and the GUI converter job */
 #include "convert.h"
 #include "mp3dec.h"
+#include "playlist.h"
 #include "tags.h"
 #include "writer.h"
 
@@ -62,6 +63,85 @@ void convert_unique_out_path(const char *dir, const char *stem, int format,
         snprintf(out, out_max, "%s (%d)%s", base, k, FMT_EXT[format]);
 }
 
+/* Sanitize a tag/track title into a portable filename stem (preserving UTF-8) */
+void convert_sanitize_filename(const char *src, char *dst, size_t max) {
+    if (!max) return;
+    size_t n = 0;
+    int prev_space = 1;
+    for (const unsigned char *p = (const unsigned char *)src; p && *p && n + 1 < max; p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7F) continue;
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') {
+            c = '_';
+        }
+        if (c == ' ') {
+            if (prev_space) continue;
+            prev_space = 1;
+        } else {
+            prev_space = 0;
+        }
+        dst[n++] = (char)c;
+    }
+    while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '.')) n--;
+    size_t start = 0;
+    while (start < n && (dst[start] == ' ' || dst[start] == '.')) start++;
+    if (start > 0) {
+        n -= start;
+        memmove(dst, dst + start, n);
+    }
+    /* Avoid splitting a multi-byte UTF-8 sequence if truncated */
+    if (n > 0 && n + 1 == max) {
+        size_t back = n;
+        while (back > 0 && ((unsigned char)dst[back - 1] & 0xC0) == 0x80) back--;
+        if (back > 0 && ((unsigned char)dst[back - 1] & 0x80)) {
+            unsigned char lead = (unsigned char)dst[back - 1];
+            size_t seq = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : 2;
+            if (n - (back - 1) < seq) n = back - 1;
+        }
+    }
+    dst[n] = '\0';
+}
+
+/* Build a batch of ConvertItems from a CUE sheet, outputting each track into out_dir. */
+int convert_prepare_cue(const char *cue_path, const char *out_dir, int format,
+                        ConvertItem **out_items, int *out_count) {
+    *out_items = NULL;
+    *out_count = 0;
+    if (format < 0 || format >= FMT_COUNT) return 0;
+    CueEntry *entries = NULL;
+    int n = 0;
+    if (!cue_parse(cue_path, &entries, &n) || n <= 0) return 0;
+
+    ConvertItem *items = (ConvertItem *)calloc((size_t)n, sizeof(ConvertItem));
+    if (!items) { free(entries); return 0; }
+
+    for (int i = 0; i < n; i++) {
+        ConvertItem *it = &items[i];
+        snprintf(it->in_path, sizeof(it->in_path), "%s", entries[i].file);
+        it->has_range = 1;
+        it->range[0] = entries[i].start;
+        it->range[1] = entries[i].end > 0 ? entries[i].end : 0;
+        snprintf(it->title, sizeof(it->title), "%s", entries[i].title);
+        snprintf(it->artist, sizeof(it->artist), "%s", entries[i].performer);
+        snprintf(it->album, sizeof(it->album), "%s", entries[i].album);
+        it->track_no = entries[i].number;
+
+        char safe_title[180], stem[220];
+        convert_sanitize_filename(entries[i].title, safe_title, sizeof(safe_title));
+        if (safe_title[0])
+            snprintf(stem, sizeof(stem), "%02d - %s", entries[i].number > 0 ? entries[i].number : i + 1, safe_title);
+        else
+            snprintf(stem, sizeof(stem), "%02d - Track %02d", entries[i].number > 0 ? entries[i].number : i + 1, i + 1);
+        convert_unique_out_path(out_dir, stem, format, items, i, it->out_path, sizeof(it->out_path));
+    }
+
+    free(entries);
+    *out_items = items;
+    *out_count = n;
+    return 1;
+}
+
 /* Next to the source, same name with the new extension, never overwriting */
 void convert_out_path(const char *in, int format, char *out, size_t out_max) {
     char base[1000];
@@ -87,8 +167,10 @@ static int convert_file_ex(const char *in_path, const char *out_path, int format
         return 0;
     }
     if (range && (range[0] > 0 || range[1] > 0)) {
-        long first = (long)range[0] * t.sample_rate / 75;
-        long count = (range[1] > 0) ? (long)(range[1] - range[0]) * t.sample_rate / 75 : 0;
+        double rate = (double)t.sample_rate;
+        long first = lround((double)range[0] * rate / 75.0);
+        long last = (range[1] > 0) ? lround((double)range[1] * rate / 75.0) : 0;
+        long count = (range[1] > 0) ? (last - first) : 0;
         if (!track_set_range(&t, first, count)) {
             snprintf(err, err_max, "INVALID CUE TRACK RANGE");
             track_free(&t);
