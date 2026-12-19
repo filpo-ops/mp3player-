@@ -24,10 +24,12 @@ clock, extended Unicode bitmap fonts, and procedurally drawn art.
 - **CUE sheets:** an album ripped to one file plays as its tracks, with their
   names, and runs from one into the next without a seam. A folder's sheet
   stands in for the file it splits, so opening either gives the tracks.
-- **Converter:** convert the playing track or a batch of files to MP3, FLAC,
-  WAV or AIFF. The output is saved next to the source and the original is never
-  changed. MP3s start with an Info frame giving the encoder delay and padding,
-  so they play back at exactly their length and join without gaps.
+- **Converter:** convert the playing track or a batch of files in parallel across
+  a thread pool (`min(files, nproc)`) to MP3, FLAC, WAV or AIFF, or split and tag
+  entire CUE albums from the command line. The output never overwrites existing
+  files and the original is never changed. MP3s start with an Info/Xing frame
+  giving the encoder delay and padding, so they play back at exactly their length
+  and join without gaps.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
   curve, ReplayGain, a 5-band equalizer with presets and a short fade-in after
@@ -68,6 +70,8 @@ encoder and decoder, the tag reader, the picture decoders and the playlist.
 ./mp3_player --enqueue extra.mp3                # forward & append to the running instance
 ./mp3_player --new-instance song.mp3            # open a separate window
 ./mp3_player --convert in.flac out.mp3 [kbps|vbr|V0..V9]  # output format from the extension
+./mp3_player --convert album.cue out_dir/ [flac|mp3|wav|aiff] [quality]  # parallel CUE split & tag
+./mp3_player --convert a.wav b.flac out_dir/ mp3 V2       # parallel multi-file batch convert
 ./mp3_player --decode in.mp3 out.raw            # headless decode to raw s16le PCM
 ./mp3_player --replaygain a.flac b.flac         # EBU R128 / ReplayGain 2.0 track & album scan
 ./mp3_player --help                             # usage summary
@@ -143,5 +147,6 @@ is shown in the title bar too, and the desktop's media controls can set it.
   converter reads Ogg Vorbis but does not write it.
 - The bitmap pixel font covers ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
   and common symbols; other scripts (e.g. CJK) render as a placeholder box.
-- The MP3 encoder supports CBR and VBR (`V0` to `V9`), though its
-  psychoacoustic model is simpler than LAME's.
+- The MP3 encoder supports CBR and VBR (`V0` to `V9`) with Bark-domain
+  psychoacoustic masking and per-granule M/S stereo evaluation, though its
+  psychoacoustic model is still simpler than LAME's.
