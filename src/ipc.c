@@ -115,8 +115,9 @@ int ipc_fd(void) {
     return g_ipc_fd;
 }
 
-/* What a client sends until it closes its side, ended by a NUL. The time limit is on
- * the whole message, so one that sends a byte now and then cannot hold us up. */
+/* What a client sends until it closes its side, ended by a NUL, or NULL if it does not
+ * all come: half a list is not acted on. The time limit is on the whole message, so
+ * one that sends a byte now and then cannot hold us up. */
 static char *read_message(int cfd) {
     char *buf = (char *)malloc(IPC_MAX_MSG + 1);
     if (!buf) return NULL;
@@ -125,15 +126,15 @@ static char *read_message(int cfd) {
     while (len < IPC_MAX_MSG) {
         ssize_t r = read(cfd, buf + len, IPC_MAX_MSG - len);
         if (r > 0) { len += (size_t)r; continue; }
-        if (r == 0) break;
+        if (r == 0) { buf[len] = '\0'; return buf; }
         if (errno == EINTR) continue;
         double left = deadline - now_seconds();
         if ((errno != EAGAIN && errno != EWOULDBLOCK) || left <= 0) break;
         struct pollfd pfd = { cfd, POLLIN, 0 };
         poll(&pfd, 1, (int)(left * 1000.0) + 1);
     }
-    buf[len] = '\0';
-    return buf;
+    free(buf);
+    return NULL;
 }
 
 char *ipc_poll(int *enqueue, int *raise) {
