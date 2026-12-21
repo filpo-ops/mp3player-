@@ -16,7 +16,27 @@ static void *client_thread(void *arg) {
     return NULL;
 }
 
+/* A client that never finishes: a byte every 50 ms, for 3 s or until it is cut off */
+static void *trickle_thread(void *arg) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", (const char *)arg);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        const char *msg = "OPEN\n/music/half";
+        for (int i = 0; i < 60; i++) {
+            if (send(fd, *msg ? msg : "x", 1, MSG_NOSIGNAL) != 1) break;
+            if (*msg) msg++;
+            usleep(50000);
+        }
+    }
+    if (fd >= 0) close(fd);
+    return NULL;
+}
+
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);   /* as the player does */
     char rdir[256];
     snprintf(rdir, sizeof(rdir), "%s", test_tmp("xdg_rt"));
     mkdir(rdir, 0700);
@@ -62,6 +82,20 @@ int main(void) {
     got = ipc_poll(&enq, &raise);
     pthread_join(th, NULL);
     CHECK(ca3.ok == 1 && raise == 1 && got == NULL, "RAISE forwarded with no paths");
+
+    /* A client that trickles is cut off after a second, and its half a list ignored */
+    char spath[300];
+    snprintf(spath, sizeof(spath), "%s/mp3_player.sock", rdir);
+    pthread_create(&th, NULL, trickle_thread, spath);
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 2000) == 1, "listener readable for the slow client");
+    double t0 = now_seconds();
+    got = ipc_poll(&enq, &raise);
+    double took = now_seconds() - t0;
+    pthread_join(th, NULL);
+    CHECK(took < 2.0, "slow client given up on after %.2f s", took);
+    CHECK(got == NULL && raise == 0, "unfinished message ignored");
+    free(got);
 
     ipc_close();
     CHECK(ipc_fd() == -1, "ipc_close resets fd");
