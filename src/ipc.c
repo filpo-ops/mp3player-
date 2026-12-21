@@ -4,7 +4,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define IPC_MAX_MSG 65536
+#define IPC_MAX_MSG (16u << 20)   /* far more paths than a command line holds */
 #define IPC_READ_SEC 1.0   /* a client has this long to send its whole message */
 
 static int g_ipc_fd = -1;
@@ -119,12 +119,18 @@ int ipc_fd(void) {
  * all come: half a list is not acted on. The time limit is on the whole message, so
  * one that sends a byte now and then cannot hold us up. */
 static char *read_message(int cfd) {
-    char *buf = (char *)malloc(IPC_MAX_MSG + 1);
+    size_t len = 0, cap = 65536;
+    char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
-    size_t len = 0;
     double deadline = now_seconds() + IPC_READ_SEC;
-    while (len < IPC_MAX_MSG) {
-        ssize_t r = read(cfd, buf + len, IPC_MAX_MSG - len);
+    for (;;) {
+        if (len + 1 == cap) {   /* one byte is kept for the NUL */
+            char *grown = (cap < IPC_MAX_MSG) ? (char *)realloc(buf, cap * 2) : NULL;
+            if (!grown) break;
+            buf = grown;
+            cap *= 2;
+        }
+        ssize_t r = read(cfd, buf + len, cap - 1 - len);
         if (r > 0) { len += (size_t)r; continue; }
         if (r == 0) { buf[len] = '\0'; return buf; }
         if (errno == EINTR) continue;
