@@ -2,6 +2,7 @@
  * residues 0 to 2, channel coupling, the windowed IMDCT), with seeking.
  * Written from the Vorbis I specification (Xiph.Org) and RFC 3533 (Ogg). */
 #include "vorbis.h"
+#include "ogg.h"
 
 #define MAX_CH 8   /* 7.1 at most; more channels are refused */
 
@@ -346,30 +347,11 @@ static int mapping_read(Mapping *m, VBits *b, int channels, int nfloors, int nre
 }
 
 /* ============================================================================
- * THE OGG PAGES OF THE STREAM, AND ITS PACKETS
- * ============================================================================ */
-
-typedef struct {
-    size_t off;          /* of the page header */
-    size_t body;         /* of its data */
-    int nseg;
-    int continued;       /* begins with the rest of a packet from the page before */
-    int last;            /* ends the stream: its granule may cut the end short */
-    int64_t granule;     /* samples decoded at the end of the last packet ending here; -1 none */
-} OggPage;
-
-/* Where the packet reader is: a segment of a page, and the data it starts at */
-typedef struct { int pg, seg; size_t data; } OggPos;
-
-/* ============================================================================
  * THE DECODER
  * ============================================================================ */
 
 struct VorbisDec {
-    const uint8_t *buf;
-    size_t size;
-    OggPage *pages;
-    int npages;
+    OggStream ogg;
     int channels, rate, bs[2];
     int nbooks, nfloors, nresidues, nmappings, nmodes;
     Codebook *books;
@@ -379,11 +361,7 @@ struct VorbisDec {
     Mode modes[64];
     OggPos audio_start;          /* the first audio packet */
     int audio_page;
-    /* packets */
     OggPos at;
-    uint8_t *pkt;
-    size_t pkt_len, pkt_cap;
-    int pkt_page;                /* the page the last packet ended on */
     /* the windows' rising halves for both block sizes, and IMDCT tables */
     float *slope[2];
     float *twiddle[2], *fft_tw[2];
@@ -404,119 +382,9 @@ struct VorbisDec {
     uint8_t *cls;                /* residue classifications, MAX_CH x 32768 */
 };
 
-static int page_index(VorbisDec *v) {
-    uint32_t serial = 0;
-    int cap = 0, have_serial = 0;
-    size_t pos = 0;
-    while (pos + 27 <= v->size) {
-        const uint8_t *p = v->buf + pos;
-        if (memcmp(p, "OggS", 4) || p[4] != 0) {
-            /* resynchronise on the next capture pattern */
-            const uint8_t *next = (const uint8_t *)memmem(p + 1, v->size - pos - 1, "OggS", 4);
-            if (!next) break;
-            pos = (size_t)(next - v->buf);
-            continue;
-        }
-        int nseg = p[26];
-        if (pos + 27 + (size_t)nseg > v->size) break;
-        size_t body = 0;
-        for (int i = 0; i < nseg; i++) body += p[27 + i];
-        if (pos + 27 + nseg + body > v->size) break;
-        uint32_t s = le32(p + 14);
-        if (!have_serial) { serial = s; have_serial = 1; }
-        if (s == serial) {
-            if (v->npages == cap) {
-                cap = cap ? cap * 2 : 256;
-                OggPage *grown = (OggPage *)realloc(v->pages, sizeof(OggPage) * (size_t)cap);
-                if (!grown) return 0;
-                v->pages = grown;
-            }
-            OggPage *pg = &v->pages[v->npages++];
-            pg->off = pos;
-            pg->body = pos + 27 + (size_t)nseg;
-            pg->nseg = nseg;
-            pg->continued = p[5] & 1;
-            pg->last = (p[5] & 4) != 0;
-            pg->granule = (int64_t)((uint64_t)le32(p + 6) | (uint64_t)le32(p + 10) << 32);
-            if (p[5] & 4) {   /* end of stream: what follows belongs to another */
-                pos += 27 + (size_t)nseg + body;
-                break;
-            }
-        }
-        pos += 27 + (size_t)nseg + body;
-    }
-    if (v->npages) v->pages[v->npages - 1].last = 1;
-    return v->npages > 0;
-}
-
-static int pkt_append(VorbisDec *v, const uint8_t *d, size_t n) {
-    if (n == 0) return 1;   /* a 0 lacing value: nothing to add, and v->pkt may not be there yet */
-    if (n > (16u << 20) || v->pkt_len > (16u << 20) - n) return 0;
-    if (v->pkt_len + n > v->pkt_cap) {
-        size_t cap = (v->pkt_len + n) * 2 + 4096;
-        uint8_t *grown = (uint8_t *)realloc(v->pkt, cap);
-        if (!grown) return 0;
-        v->pkt = grown;
-        v->pkt_cap = cap;
-    }
-    memcpy(v->pkt + v->pkt_len, d, n);
-    v->pkt_len += n;
-    return 1;
-}
-
-/* The next whole packet into v->pkt; 0 at the end of the stream */
-static int next_packet(VorbisDec *v, OggPos *at) {
-    v->pkt_len = 0;
-    int partial = 0;
-    while (at->pg < v->npages) {
-        const OggPage *pg = &v->pages[at->pg];
-        if (at->seg >= pg->nseg) {
-            at->pg++;
-            at->seg = 0;
-            if (at->pg < v->npages) {
-                at->data = v->pages[at->pg].body;
-                /* a packet left unfinished, and the next page does not carry it on: lost */
-                if (partial && !v->pages[at->pg].continued) { v->pkt_len = 0; partial = 0; }
-            }
-            continue;
-        }
-        int lace = v->buf[pg->off + 27 + at->seg];
-        if (!pkt_append(v, v->buf + at->data, (size_t)lace)) return 0;
-        at->data += (size_t)lace;
-        at->seg++;
-        partial = 1;
-        if (lace < 255) {
-            v->pkt_page = at->pg;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* A reader at the first packet that begins on page pg */
-static OggPos pos_at_page(VorbisDec *v, int pg) {
-    OggPos at = { pg, 0, v->pages[pg].body };
-    if (v->pages[pg].continued) {
-        /* step over the end of a packet begun earlier; it may run over whole pages */
-        while (at.pg < v->npages) {
-            const OggPage *p = &v->pages[at.pg];
-            while (at.seg < p->nseg) {
-                int lace = v->buf[p->off + 27 + at.seg++];
-                at.data += (size_t)lace;
-                if (lace < 255) return at;
-            }
-            if (++at.pg >= v->npages) break;
-            at.seg = 0;
-            at.data = v->pages[at.pg].body;
-            if (!v->pages[at.pg].continued) return at;
-        }
-    }
-    return at;
-}
-
 /* The block size of an audio packet, from its mode number; 0 if it is not one */
 static int packet_blocksize(const VorbisDec *v) {
-    VBits b = { v->pkt, v->pkt_len, 0, 0 };
+    VBits b = { v->ogg.pkt, v->ogg.pkt_len, 0, 0 };
     if (vb_read(&b, 1) != 0) return 0;
     int mode = (int)vb_read(&b, ilog((uint32_t)v->nmodes - 1));
     if (b.eop || mode >= v->nmodes) return 0;
@@ -844,9 +712,9 @@ static void out_put(VorbisDec *v, long pos, const float *left, const float *righ
     }
 }
 
-/* Decode v->pkt and add the sound it completes to the output */
+/* Decode v->ogg.pkt and add the sound it completes to the output */
 static void decode_packet(VorbisDec *v) {
-    VBits b = { v->pkt, v->pkt_len, 0, 0 };
+    VBits b = { v->ogg.pkt, v->ogg.pkt_len, 0, 0 };
     if (vb_read(&b, 1) != 0) return;
     int mode_no = (int)vb_read(&b, ilog((uint32_t)v->nmodes - 1));
     if (b.eop || mode_no >= v->nmodes) return;
@@ -952,30 +820,27 @@ static void decode_packet(VorbisDec *v) {
  * that ends a packet: its granule, less the samples of the packets up to it */
 static void restart(VorbisDec *v, int pg) {
     for (;;) {
-        v->at = (pg <= v->audio_page) ? v->audio_start : pos_at_page(v, pg);
+        v->at = (pg <= v->audio_page) ? v->audio_start : ogg_pos_at_page(&v->ogg, pg);
         v->prev_n = 0;
         v->out_len = 0;
         v->next_pos = 0;
         OggPos scan = v->at;
         long count = 0;
         int prev = 0, anchor = -1;
-        while (next_packet(v, &scan)) {
+        while (ogg_next_packet(&v->ogg, &scan)) {
             int n = packet_blocksize(v);
             if (n) {
                 if (prev) count += prev / 4 + n / 4;
                 prev = n;
             }
             /* Was it the last packet to end on its page? Then the page's granule is where it ends */
-            const OggPage *p = &v->pages[v->pkt_page];
-            int last_here = 1;
-            for (int s = scan.seg; s < p->nseg; s++)
-                if (v->buf[p->off + 27 + s] < 255) { last_here = 0; break; }
-            if (last_here && p->granule >= 0 && prev) { anchor = v->pkt_page; break; }
+            const OggPage *p = &v->ogg.pages[v->ogg.pkt_page];
+            if (ogg_is_last_pkt_on_page(&v->ogg, &scan) && p->granule >= 0 && prev) { anchor = v->ogg.pkt_page; break; }
         }
         /* The stream's last page says where the end is cut, not where the start is:
          * at the start of the stream the first sample is 0; elsewhere, go back a page */
-        if (anchor >= 0 && !v->pages[anchor].last) {
-            v->next_pos = (long)v->pages[anchor].granule - count;
+        if (anchor >= 0 && !v->ogg.pages[anchor].last) {
+            v->next_pos = (long)v->ogg.pages[anchor].granule - count;
             return;
         }
         if (pg <= v->audio_page) return;
@@ -989,13 +854,7 @@ int vorbis_read(VorbisDec *v, long first, int n, int32_t *out) {
     long have_end = v->out_len ? v->out_pos + v->out_len : v->next_pos;
     if ((v->out_len && first < v->out_pos) || (!v->out_len && first < v->next_pos) || first > have_end + 2L * v->bs[1]) {
         /* not just ahead of what is decoded: start again from a page before it */
-        int lo = v->audio_page, hi = v->npages - 1;
-        while (lo < hi) {
-            int mid = (lo + hi + 1) / 2;
-            int64_t g = v->pages[mid].granule;
-            for (int k = mid; g < 0 && k > lo; k--) g = v->pages[k - 1].granule;
-            if (g >= 0 && g <= first - v->bs[1]) lo = mid; else hi = mid - 1;
-        }
+        int lo = ogg_find_page_for_granule(&v->ogg, v->audio_page, (int64_t)first - v->bs[1]);
         restart(v, lo);
     }
     /* Drop what came before first, then decode until first + n is there */
@@ -1007,7 +866,7 @@ int vorbis_read(VorbisDec *v, long first, int n, int32_t *out) {
         v->out_pos += drop;
     }
     while ((v->out_len == 0 ? v->next_pos : v->out_pos + v->out_len) < first + n) {
-        if (!next_packet(v, &v->at)) break;
+        if (!ogg_next_packet(&v->ogg, &v->at)) break;
         decode_packet(v);
         if (v->out_len && first > v->out_pos) {
             long drop = first - v->out_pos;
@@ -1037,8 +896,7 @@ void vorbis_close(VorbisDec *v) {
     free(v->floors);
     free(v->residues);
     free(v->mappings);
-    free(v->pages);
-    free(v->pkt);
+    ogg_stream_free(&v->ogg);
     for (int k = 0; k < 2; k++) { free(v->slope[k]); free(v->twiddle[k]); free(v->fft_tw[k]); free(v->bitrev[k]); }
     for (int c = 0; c < MAX_CH; c++) { free(v->spec[c]); free(v->curve[c]); free(v->prev[c]); }
     free(v->block);
@@ -1050,8 +908,8 @@ void vorbis_close(VorbisDec *v) {
 }
 
 static int read_setup(VorbisDec *v) {
-    VBits b = { v->pkt, v->pkt_len, 0, 0 };
-    if (v->pkt_len < 7 || v->pkt[0] != 5 || memcmp(v->pkt + 1, "vorbis", 6)) return 0;
+    VBits b = { v->ogg.pkt, v->ogg.pkt_len, 0, 0 };
+    if (v->ogg.pkt_len < 7 || v->ogg.pkt[0] != 5 || memcmp(v->ogg.pkt + 1, "vorbis", 6)) return 0;
     b.bit = 56;
     v->nbooks = (int)vb_read(&b, 8) + 1;
     v->books = (Codebook *)calloc((size_t)v->nbooks, sizeof(Codebook));
@@ -1089,15 +947,13 @@ VorbisDec *vorbis_open(const uint8_t *buf, size_t size, int *rate, int *channels
     if (size < 58 || memcmp(buf, "OggS", 4)) return NULL;
     VorbisDec *v = (VorbisDec *)calloc(1, sizeof(VorbisDec));
     if (!v) return NULL;
-    v->buf = buf;
-    v->size = size;
     v->audio_start.pg = -1;
-    if (!page_index(v)) goto fail;
+    if (!ogg_stream_init(&v->ogg, buf, size)) goto fail;
 
     /* Identification: channels, rate, the two block sizes */
-    OggPos at = { 0, 0, v->pages[0].body };
-    if (!next_packet(v, &at) || v->pkt_len < 30 || v->pkt[0] != 1 || memcmp(v->pkt + 1, "vorbis", 6)) goto fail;
-    const uint8_t *id = v->pkt;
+    OggPos at = { 0, 0, v->ogg.pages[0].body };
+    if (!ogg_next_packet(&v->ogg, &at) || v->ogg.pkt_len < 30 || v->ogg.pkt[0] != 1 || memcmp(v->ogg.pkt + 1, "vorbis", 6)) goto fail;
+    const uint8_t *id = v->ogg.pkt;
     v->channels = id[11];
     v->rate = (int)le32(id + 12);
     v->bs[0] = 1 << (id[28] & 15);
@@ -1106,16 +962,16 @@ VorbisDec *vorbis_open(const uint8_t *buf, size_t size, int *rate, int *channels
         v->bs[0] < 64 || v->bs[1] > 8192 || v->bs[0] > v->bs[1] || !(id[29] & 1)) goto fail;
 
     /* Comments: handed back as they are */
-    if (!next_packet(v, &at) || v->pkt_len < 7 || v->pkt[0] != 3 || memcmp(v->pkt + 1, "vorbis", 6)) goto fail;
-    v->comments = (uint8_t *)malloc(v->pkt_len - 7 + 16);
+    if (!ogg_next_packet(&v->ogg, &at) || v->ogg.pkt_len < 7 || v->ogg.pkt[0] != 3 || memcmp(v->ogg.pkt + 1, "vorbis", 6)) goto fail;
+    v->comments = (uint8_t *)malloc(v->ogg.pkt_len - 7 + 16);
     if (!v->comments) goto fail;
-    memcpy(v->comments, v->pkt + 7, v->pkt_len - 7);
-    memset(v->comments + v->pkt_len - 7, 0, 16);
+    memcpy(v->comments, v->ogg.pkt + 7, v->ogg.pkt_len - 7);
+    memset(v->comments + v->ogg.pkt_len - 7, 0, 16);
     *comments = v->comments;
-    *comments_len = v->pkt_len - 7;
-    if (!next_packet(v, &at) || !read_setup(v)) goto fail;
+    *comments_len = v->ogg.pkt_len - 7;
+    if (!ogg_next_packet(&v->ogg, &at) || !read_setup(v)) goto fail;
     v->audio_start = at;
-    v->audio_page = at.pg < v->npages ? at.pg : v->npages - 1;
+    v->audio_page = at.pg < v->ogg.npages ? at.pg : v->ogg.npages - 1;
 
     for (int k = 0; k < 2; k++) if (!mdct_init(v, k)) goto fail;
     v->block = (float *)malloc(sizeof(float) * (size_t)v->bs[1] * (v->channels > 2 ? v->channels : 2));
@@ -1134,8 +990,8 @@ VorbisDec *vorbis_open(const uint8_t *buf, size_t size, int *rate, int *channels
     v->ch_right = (v->channels == 3 || v->channels >= 5) ? 2 : 1;
 
     /* The length: the last granule position */
-    for (int i = v->npages - 1; i >= 0; i--)
-        if (v->pages[i].granule >= 0) { v->total = (long)v->pages[i].granule; break; }
+    for (int i = v->ogg.npages - 1; i >= 0; i--)
+        if (v->ogg.pages[i].granule >= 0) { v->total = (long)v->ogg.pages[i].granule; break; }
     if (v->total <= 0) goto fail;
     restart(v, v->audio_page);
     *rate = v->rate;
@@ -1151,106 +1007,36 @@ int vorbis_probe(const uint8_t *buf, size_t size, int *rate, long *total_samples
                  uint8_t **comments, size_t *comments_len) {
     if (comments) *comments = NULL;
     if (comments_len) *comments_len = 0;
-    if (size < 58 || memcmp(buf, "OggS", 4) || buf[4] != 0) return 0;
+    uint32_t serial = 0;
+    uint8_t *id = NULL, *comm = NULL;
+    size_t id_len = 0, comm_len = 0;
+    if (!ogg_probe_headers(buf, size, &serial, &id, &id_len, &comm, &comm_len)) return 0;
 
-    uint32_t serial = le32(buf + 14);
-    size_t pos = 0;
-    uint8_t *pkt = NULL;
-    size_t pkt_len = 0, pkt_cap = 0;
-    int got_id = 0, got_comm = 0, sr = 0;
-
-    /* Walk only the opening pages until we have the identification and comment packets */
-    while (pos + 27 <= size && (!got_id || !got_comm)) {
-        const uint8_t *p = buf + pos;
-        if (memcmp(p, "OggS", 4) || p[4] != 0) break;
-        int nseg = p[26];
-        if (pos + 27 + (size_t)nseg > size) break;
-        size_t body_len = 0;
-        for (int i = 0; i < nseg; i++) body_len += p[27 + i];
-        size_t body_off = pos + 27 + (size_t)nseg;
-        if (body_off + body_len > size) break;
-        if (le32(p + 14) == serial) {
-            if (!(p[5] & 1)) pkt_len = 0;
-            size_t data = body_off;
-            for (int i = 0; i < nseg && (!got_id || !got_comm); i++) {
-                int lace = p[27 + i];
-                if (lace > 0) {
-                    if (pkt_len + (size_t)lace > pkt_cap) {
-                        size_t ncap = (pkt_len + (size_t)lace) * 2 + 256;
-                        if (ncap > (16u << 20)) { free(pkt); return 0; }
-                        uint8_t *grown = (uint8_t *)realloc(pkt, ncap);
-                        if (!grown) { free(pkt); return 0; }
-                        pkt = grown;
-                        pkt_cap = ncap;
-                    }
-                    memcpy(pkt + pkt_len, buf + data, (size_t)lace);
-                    pkt_len += (size_t)lace;
-                    data += (size_t)lace;
-                }
-                if (lace < 255) {
-                    if (!got_id) {
-                        int ch = (pkt_len >= 30) ? pkt[11] : 0;
-                        sr = (pkt_len >= 30) ? (int)le32(pkt + 12) : 0;
-                        int bs0 = (pkt_len >= 30) ? (1 << (pkt[28] & 15)) : 0;
-                        int bs1 = (pkt_len >= 30) ? (1 << (pkt[28] >> 4)) : 0;
-                        if (pkt_len < 30 || pkt[0] != 1 || memcmp(pkt + 1, "vorbis", 6) || le32(pkt + 7) != 0 ||
-                            ch < 1 || ch > MAX_CH || sr < 1000 || sr > 768000 ||
-                            bs0 < 64 || bs1 > 8192 || bs0 > bs1 || !(pkt[29] & 1)) {
-                            free(pkt);
-                            return 0;
-                        }
-                        got_id = 1;
-                    } else if (!got_comm) {
-                        if (pkt_len < 7 || pkt[0] != 3 || memcmp(pkt + 1, "vorbis", 6)) {
-                            free(pkt);
-                            return 0;
-                        }
-                        if (comments && comments_len) {
-                            *comments = (uint8_t *)malloc(pkt_len - 7 + 1);
-                            if (*comments) {
-                                memcpy(*comments, pkt + 7, pkt_len - 7);
-                                (*comments)[pkt_len - 7] = 0;
-                                *comments_len = pkt_len - 7;
-                            }
-                        }
-                        got_comm = 1;
-                    }
-                    pkt_len = 0;
-                }
-            }
+    int ch = (id_len >= 30) ? id[11] : 0;
+    int sr = (id_len >= 30) ? (int)le32(id + 12) : 0;
+    int bs0 = (id_len >= 30) ? (1 << (id[28] & 15)) : 0;
+    int bs1 = (id_len >= 30) ? (1 << (id[28] >> 4)) : 0;
+    int ok = id_len >= 30 && id[0] == 1 && !memcmp(id + 1, "vorbis", 6) && le32(id + 7) == 0 &&
+             ch >= 1 && ch <= MAX_CH && sr >= 1000 && sr <= 768000 &&
+             bs0 >= 64 && bs1 <= 8192 && bs0 <= bs1 && (id[29] & 1) &&
+             comm_len >= 7 && comm[0] == 3 && !memcmp(comm + 1, "vorbis", 6);
+    int64_t total = ok ? ogg_probe_last_granule(buf, size, serial) : -1;
+    if (!ok || total <= 0) {
+        free(id);
+        free(comm);
+        return 0;
+    }
+    if (comments && comments_len) {
+        *comments = (uint8_t *)malloc(comm_len - 7 + 1);
+        if (*comments) {
+            memcpy(*comments, comm + 7, comm_len - 7);
+            (*comments)[comm_len - 7] = 0;
+            *comments_len = comm_len - 7;
         }
-        if (p[5] & 4) break;
-        pos = body_off + body_len;
     }
-    free(pkt);
-    if (!got_id || !got_comm) {
-        if (comments) { free(*comments); *comments = NULL; }
-        if (comments_len) *comments_len = 0;
-        return 0;
-    }
-
-    /* Scan backwards from EOF (bounded to the last 128 KB) for the last valid Ogg page with a granule */
-    long total = 0;
-    size_t scan_end = size - 27;
-    size_t scan_min = (scan_end > (128u << 10)) ? scan_end - (128u << 10) : 0;
-    for (size_t p = scan_end + 1; p > scan_min; ) {
-        p--;
-        if (buf[p] != 'O' || buf[p + 1] != 'g' || buf[p + 2] != 'g' || buf[p + 3] != 'S' || buf[p + 4] != 0) continue;
-        if (le32(buf + p + 14) != serial) continue;
-        int nseg = buf[p + 26];
-        if (p + 27 + (size_t)nseg > size) continue;
-        size_t body_len = 0;
-        for (int i = 0; i < nseg; i++) body_len += buf[p + 27 + i];
-        if (p + 27 + (size_t)nseg + body_len > size) continue;
-        int64_t g = (int64_t)((uint64_t)le32(buf + p + 6) | ((uint64_t)le32(buf + p + 10) << 32));
-        if (g > 0) { total = (long)g; break; }
-    }
-    if (total <= 0) {
-        if (comments) { free(*comments); *comments = NULL; }
-        if (comments_len) *comments_len = 0;
-        return 0;
-    }
+    free(id);
+    free(comm);
     *rate = sr;
-    *total_samples = total;
+    *total_samples = (long)total;
     return 1;
 }
