@@ -16,6 +16,20 @@ static void *client_thread(void *arg) {
     return NULL;
 }
 
+/* A selection of files far past the old limit of 64 KB: over 1 MB of paths */
+#define MANY 20000
+
+static void *many_thread(void *arg) {
+    static char text[MANY][64];
+    static char *paths[MANY];
+    for (int i = 0; i < MANY; i++) {
+        snprintf(text[i], sizeof(text[i]), "/music/a folder with a rather long name/track %05d.flac", i);
+        paths[i] = text[i];
+    }
+    *(int *)arg = ipc_forward(1, MANY, paths);
+    return NULL;
+}
+
 /* A client that never finishes: a byte every 50 ms, for 3 s or until it is cut off */
 static void *trickle_thread(void *arg) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -82,6 +96,18 @@ int main(void) {
     got = ipc_poll(&enq, &raise);
     pthread_join(th, NULL);
     CHECK(ca3.ok == 1 && raise == 1 && got == NULL, "RAISE forwarded with no paths");
+
+    /* Forward ENQUEUE with thousands of paths: all of them arrive */
+    int many_ok = 0, lines = 0;
+    pthread_create(&th, NULL, many_thread, &many_ok);
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 5000) == 1, "listener readable for a long ENQUEUE");
+    got = ipc_poll(&enq, &raise);
+    pthread_join(th, NULL);
+    for (const char *p = got; p && *p; p++) lines += (*p == '\n');
+    CHECK(many_ok == 1 && enq == 1 && lines == MANY, "%d of %d paths arrived (acknowledged: %d)", lines, MANY, many_ok);
+    CHECK(got && strstr(got, "/track 19999.flac\n"), "the last path is whole");
+    free(got);
 
     /* A client that trickles is cut off after a second, and its half a list ignored */
     char spath[300];
