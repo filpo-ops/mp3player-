@@ -5,6 +5,7 @@
 #include <sys/un.h>
 
 #define IPC_MAX_MSG 65536
+#define IPC_READ_SEC 1.0   /* a client has this long to send its whole message */
 
 static int g_ipc_fd = -1;
 static char g_ipc_path[108] = "";
@@ -114,28 +115,37 @@ int ipc_fd(void) {
     return g_ipc_fd;
 }
 
+/* What a client sends until it closes its side, ended by a NUL. The time limit is on
+ * the whole message, so one that sends a byte now and then cannot hold us up. */
+static char *read_message(int cfd) {
+    char *buf = (char *)malloc(IPC_MAX_MSG + 1);
+    if (!buf) return NULL;
+    size_t len = 0;
+    double deadline = now_seconds() + IPC_READ_SEC;
+    while (len < IPC_MAX_MSG) {
+        ssize_t r = read(cfd, buf + len, IPC_MAX_MSG - len);
+        if (r > 0) { len += (size_t)r; continue; }
+        if (r == 0) break;
+        if (errno == EINTR) continue;
+        double left = deadline - now_seconds();
+        if ((errno != EAGAIN && errno != EWOULDBLOCK) || left <= 0) break;
+        struct pollfd pfd = { cfd, POLLIN, 0 };
+        poll(&pfd, 1, (int)(left * 1000.0) + 1);
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
 char *ipc_poll(int *enqueue, int *raise) {
     if (enqueue) *enqueue = 0;
     if (raise) *raise = 0;
     if (g_ipc_fd < 0) return NULL;
 
-    int cfd = accept4(g_ipc_fd, NULL, NULL, SOCK_CLOEXEC);
+    int cfd = accept4(g_ipc_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (cfd < 0) return NULL;
 
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    char *buf = (char *)malloc(IPC_MAX_MSG + 1);
+    char *buf = read_message(cfd);
     if (!buf) { close(cfd); return NULL; }
-    size_t len = 0;
-    while (len < IPC_MAX_MSG) {
-        ssize_t r = read(cfd, buf + len, IPC_MAX_MSG - len);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        len += (size_t)r;
-    }
-    buf[len] = '\0';
     (void)write_all(cfd, "OK\n", 3);
     close(cfd);
 
