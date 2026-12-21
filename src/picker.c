@@ -1,8 +1,8 @@
 /* The desktop's file dialog (kdialog or zenity) run as a child process, polled without blocking */
 #include "picker.h"
 
-#define AUDIO_PATTERNS "*.mp3 *.flac *.wav *.aif *.aiff *.aifc *.ogg *.oga *.m3u *.m3u8 *.pls *.cue " \
-                       "*.MP3 *.FLAC *.WAV *.AIF *.AIFF *.AIFC *.OGG *.OGA *.M3U *.M3U8 *.PLS *.CUE"
+#define AUDIO_PATTERNS "*.mp3 *.flac *.wav *.aif *.aiff *.aifc *.ogg *.oga *.opus *.m3u *.m3u8 *.pls *.cue " \
+                       "*.MP3 *.FLAC *.WAV *.AIF *.AIFF *.AIFC *.OGG *.OGA *.OPUS *.M3U *.M3U8 *.PLS *.CUE"
 
 static int find_dialog(const char *prog, char *out, size_t max) {
     const char *path = getenv("PATH");

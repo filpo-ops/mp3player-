@@ -7,6 +7,7 @@
 #include "tags.h"
 #include "track.h"
 #include "vorbis.h"
+#include "opus.h"
 
 Playlist g_pl = { .cur = -1 };
 
@@ -418,7 +419,7 @@ static int cue_time(const char *s) {
 /* The audio file a sheet's FILE line names. Sheets often name the WAV the album was
  * ripped to, encoded since: then the same name of another kind that is there. */
 static int cue_file(const char *dir, const char *name, char *out, size_t max) {
-    static const char *const EXT[] = { ".flac", ".wav", ".mp3", ".ogg", ".oga", ".aiff", ".aif",
+    static const char *const EXT[] = { ".flac", ".wav", ".mp3", ".ogg", ".oga", ".opus", ".aiff", ".aif",
                                        ".FLAC", ".WAV", ".MP3", ".OGG", ".OGA", ".AIFF", ".AIF" };
     struct stat st;
     if (!name[0] || !resolve_path(dir, name, out, max)) return 0;
@@ -1078,7 +1079,8 @@ void pl_probe(PlItem *it) {
             long total = 0;
             uint8_t *comments = NULL;
             size_t comments_len = 0;
-            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len)) {
+            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len) ||
+                opus_probe(b, size, &rate, &total, &comments, &comments_len)) {
                 seconds = total / rate;
                 if (comments) flac_comments(&t, comments, comments_len);
                 free(comments);

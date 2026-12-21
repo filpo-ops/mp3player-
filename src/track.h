@@ -6,8 +6,8 @@
 #include "mp3dec.h"
 #include "tags.h"
 
-/* FMT_COUNT counts the formats the converter can write; Ogg Vorbis is only read */
-enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT, FMT_OGG = FMT_COUNT, FMT_KINDS };
+/* FMT_COUNT counts the formats the converter can write; Ogg Vorbis and Opus are read-only */
+enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT, FMT_OGG = FMT_COUNT, FMT_OPUS, FMT_KINDS };
 
 /* One FLAC frame in the seek index */
 typedef struct { size_t offset; uint64_t first; } FlacSeek;
@@ -49,8 +49,9 @@ typedef struct {
     int whole_frames;
     /* buf and the indexes, when held with other tracks (a CUE sheet's), and by how many */
     int *shares;
-    /* Ogg Vorbis: the decoder; and a cover decoded out of a comment */
+    /* Ogg Vorbis / Opus: the decoders; and a cover decoded out of a comment */
     struct VorbisDec *vorbis;
+    struct OpusDec *opus;
     uint8_t *art_buf;
     /* the lyrics in the tags, UTF-8 (LRC when synced); shared like buf */
     char *lyrics;
