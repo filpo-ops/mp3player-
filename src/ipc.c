@@ -20,10 +20,14 @@ static int ipc_sock_path(char *out, size_t max) {
     return n > 0 && (size_t)n < max;
 }
 
+/* How long a client waits for a player that is there but busy. Giving up means a
+ * second player opens, so not at the first slow disk. */
+#define IPC_CLIENT_SEC 5
+
 static int ipc_connect_sock(const char *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    struct timeval tv = { .tv_sec = IPC_CLIENT_SEC, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_un addr;
