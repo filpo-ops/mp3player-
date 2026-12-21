@@ -1,9 +1,10 @@
 # MP3 Player
 
 A music player and audio converter for Linux written from scratch in plain C. It
-has no third-party libraries: it uses only libc, libm and pthreads. The MP3 and
-Vorbis decoders, the MP3 / FLAC / WAV / AIFF encoders, the JPEG and PNG
-decoders, the Wayland and X11 clients, and the D-Bus client are all in `src/`.
+has no third-party libraries: it uses only libc, libm and pthreads. The MP3,
+Ogg Vorbis, and Ogg Opus decoders, the MP3 / FLAC / WAV / AIFF encoders, the
+JPEG and PNG decoders, the Wayland and X11 clients, and the D-Bus client are all
+in `src/`.
 
 The window is a frameless pixel-art player drawn by the program itself, with
 switchable color themes, 4 visualizers (32-band spectrum, stereo VU meters,
@@ -12,9 +13,11 @@ clock, extended Unicode bitmap fonts, and procedurally drawn art.
 
 ## Features
 
-- **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), Ogg Vorbis, FLAC,
-  WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder delay
-  and padding are trimmed).
+- **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), Ogg Vorbis,
+  Ogg Opus (RFC 6716 / RFC 7845 SILK, CELT, and Hybrid modes, mono/stereo and
+  multistream surround downmix, pre-skip, output gain, and `R128_*_GAIN` tags),
+  FLAC, WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder
+  delay and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders, or open an M3U / M3U8 / PLS playlist. Supports track reordering
   (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/title/duration/filename,
@@ -143,8 +146,8 @@ is shown in the title bar too, and the desktop's media controls can set it.
 
 ## Limitations
 
-- MP3 means Layer III: Layer I and II files are not supported, nor is Opus. The
-  converter reads Ogg Vorbis but does not write it.
+- MP3 means Layer III: Layer I and II files are not supported. The converter
+  reads Ogg Vorbis and Ogg Opus but does not write them.
 - The bitmap pixel font covers ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
   and common symbols; other scripts (e.g. CJK) render as a placeholder box.
 - The MP3 encoder supports CBR and VBR (`V0` to `V9`) with Bark-domain

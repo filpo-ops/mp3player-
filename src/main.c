@@ -1,17 +1,16 @@
 /*
  * MP3 Player: a music player and converter written from scratch in plain C.
- * Plays MP3, Ogg Vorbis, FLAC, WAV and AIFF (converts to all but Ogg), opens M3U
- * and PLS playlists, and draws its own pixel-art window over the raw X11
- * protocol (Xorg, or XWayland under Wayland).
+ * Plays MP3, Ogg Vorbis, Ogg Opus, FLAC, WAV and AIFF (converts to MP3/FLAC/WAV/AIFF), opens M3U
+ * and PLS playlists, and draws its own pixel-art window over native Wayland or raw X11.
  *
  * Build:   make
- * Run:     ./mp3_player [file.mp3|.flac|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
+ * Run:     ./mp3_player [file.mp3|.flac|.ogg|.opus|.wav|.aiff]   (one file: it and its folder; no file: the last track, paused where it stopped)
  *          ./mp3_player a.flac b.mp3 some/folder ...  (a playlist of exactly these)
  * Convert: ./mp3_player --convert in.flac out.mp3 [kbps]   (output format from the extension)
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  *
  * This file is the main loop. The rest, by layer:
- *   audio files  tags.c mp3dec.c vorbis.c track.c (readers), lyrics.c, filterbank.c
+ *   audio files  tags.c mp3dec.c ogg.c vorbis.c opus.c opus_celt.c opus_silk.c track.c (readers), lyrics.c, filterbank.c
  *                bitwriter.c flacenc.c mp3enc.c writer.c (encoders), convert.c
  *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
  *                audio_out.c

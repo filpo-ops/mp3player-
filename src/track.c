@@ -3,12 +3,13 @@
 #include "filterbank.h"
 #include "lyrics.h"
 #include "vorbis.h"
+#include "opus.h"
 
 /* ============================================================================
  * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
  * ============================================================================ */
-const char *const FMT_NAME[FMT_KINDS] = { "MP3", "WAV", "AIFF", "FLAC", "OGG" };
-const char *const FMT_EXT[FMT_KINDS]  = { ".mp3", ".wav", ".aiff", ".flac", ".ogg" };
+const char *const FMT_NAME[FMT_KINDS] = { "MP3", "WAV", "AIFF", "FLAC", "OGG", "OPUS" };
+const char *const FMT_EXT[FMT_KINDS]  = { ".mp3", ".wav", ".aiff", ".flac", ".ogg", ".opus" };
 
 /* What a playable PCM stream can be: rates from 1 kHz to 768 kHz, up to 64 channels */
 static int pcm_params_ok(long rate, long channels) {
@@ -444,6 +445,22 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
                 else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22) && v > 0) { t->tags.album_peak = v;  t->tags.has_album_peak = 1; }
             }
         }
+        /* RFC 7845 Ogg Opus ReplayGain tags: Q7.8 dB relative to -23 LUFS (+5 dB -> ReplayGain -18 LUFS) */
+        if (cl > 16 && (!strncasecmp(c, "R128_TRACK_GAIN=", 16) || !strncasecmp(c, "R128_ALBUM_GAIN=", 16))) {
+            char num[32], *endp = NULL;
+            text_utf8(d + p + 16, cl - 16, num, sizeof(num));
+            long q78 = strtol(num, &endp, 10);
+            if (endp != num && q78 >= -32768 && q78 <= 32767) {
+                float db = (float)q78 / 256.0f + 5.0f;
+                if (!strncasecmp(c, "R128_TRACK_GAIN=", 16) && !t->tags.has_replay_gain) {
+                    t->tags.replay_gain = db;
+                    t->tags.has_replay_gain = 1;
+                } else if (!strncasecmp(c, "R128_ALBUM_GAIN=", 16) && !t->tags.has_album_gain) {
+                    t->tags.album_gain = db;
+                    t->tags.has_album_gain = 1;
+                }
+            }
+        }
         /* Lyrics, synced (LRC) or not; synced ones win */
         size_t key = (cl > 7 && !strncasecmp(c, "LYRICS=", 7)) ? 7 : (cl > 15 && !strncasecmp(c, "UNSYNCEDLYRICS=", 15)) ? 15 : 0;
         if (!t->probe_only && key && (!t->lyrics || (!lyrics_looks_synced(t->lyrics, strlen(t->lyrics)) && lyrics_looks_synced(c + key, cl - key)))) {
@@ -599,12 +616,30 @@ static int ogg_open(Track *t) {
     return 1;
 }
 
+/* Ogg Opus: always 48 kHz; OpusTags shares the Vorbis comment format */
+static int opus_open_track(Track *t) {
+    int rate = 0, channels = 0;
+    long total = 0;
+    const uint8_t *comments = NULL;
+    size_t comments_len = 0;
+    t->opus = opus_open(t->buf, t->size, &rate, &channels, &total, &comments, &comments_len);
+    if (!t->opus) return 0;
+    t->format = FMT_OPUS;
+    t->sample_rate = rate;
+    t->file_channels = channels;
+    t->bits = 24;
+    t->total_samples = total;
+    if (comments) flac_comments(t, comments, comments_len);
+    return 1;
+}
+
 static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     long left = t->total_samples - (long)idx * 1152, first = t->base + (long)idx * 1152;
     if (left <= 0) return 0;
     int n = (left > 1152) ? 1152 : (int)left;
     if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
     if (t->format == FMT_OGG) return vorbis_read(t->vorbis, first, n, out);
+    if (t->format == FMT_OPUS) return opus_read(t->opus, first, n, out);
     size_t stride = (size_t)t->sample_bytes * t->file_channels;
     const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
     if (t->file_channels <= 2) {
@@ -725,6 +760,7 @@ static int mp3_open(Track *t) {
 
 void track_free(Track *t) {
     vorbis_close(t->vorbis);
+    opus_close(t->opus);
     free(t->work);
     free(t->cache);
     if (!t->shares || --*t->shares == 0) {
@@ -754,6 +790,7 @@ int track_share(Track *src, Track *out) {
     Track t = *src;
     t.work = t.cache = NULL;
     t.vorbis = NULL;
+    t.opus = NULL;
     t.cached_frame = -1;
     t.cached_len = 0;
     if (t.format == FMT_FLAC) {
@@ -767,6 +804,13 @@ int track_share(Track *src, Track *out) {
         size_t comments_len;
         t.vorbis = vorbis_open(t.buf, t.size, &rate, &channels, &total, &comments, &comments_len);
         if (!t.vorbis) return 0;
+    } else if (t.format == FMT_OPUS) {
+        int rate, channels;
+        long total;
+        const uint8_t *comments;
+        size_t comments_len;
+        t.opus = opus_open(t.buf, t.size, &rate, &channels, &total, &comments, &comments_len);
+        if (!t.opus) return 0;
     }
     (*src->shares)++;
     t.base = 0;
@@ -792,7 +836,7 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
     t.mapped = mapped;
     snprintf(t.path, sizeof(t.path), "%s", path);
 
-    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || mp3_open(&t)) || t.total_samples <= 0) {
+    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || opus_open_track(&t) || mp3_open(&t)) || t.total_samples <= 0) {
         track_free(&t);
         return 0;
     }
@@ -800,8 +844,10 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
     t.channels = (t.file_channels > 1) ? 2 : 1;
     if (t.format != FMT_MP3) {
         t.total_frames = (int)((t.total_samples + 1151) / 1152);
-        if (t.format == FMT_FLAC || t.format == FMT_OGG) t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
-        else                      t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
+        if (t.format == FMT_FLAC || t.format == FMT_OGG || t.format == FMT_OPUS)
+            t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
+        else
+            t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
         /* The stream description the GUI shows until the first block plays */
         t.first_hdr.valid = 1;
         t.first_hdr.sample_rate = t.sample_rate;
@@ -809,6 +855,7 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
         t.first_hdr.channel_mode = (t.channels == 1) ? 3 : 0;
         t.first_hdr.bitrate = t.kbps * 1000;
         if (t.format == FMT_OGG) snprintf(t.kind, sizeof(t.kind), "OGG VORBIS");
+        else if (t.format == FMT_OPUS) snprintf(t.kind, sizeof(t.kind), "OPUS");
         else if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {

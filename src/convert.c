@@ -17,6 +17,7 @@ int format_from_path(const char *path) {
     if (!strcasecmp(dot, ".aif") || !strcasecmp(dot, ".aiff") || !strcasecmp(dot, ".aifc")) return FMT_AIFF;
     if (!strcasecmp(dot, ".flac")) return FMT_FLAC;
     if (!strcasecmp(dot, ".ogg") || !strcasecmp(dot, ".oga")) return FMT_OGG;
+    if (!strcasecmp(dot, ".opus")) return FMT_OPUS;
     return -1;
 }
 
