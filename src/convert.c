@@ -321,8 +321,10 @@ static int convert_file_ex(const char *in_path, const char *out_path, int format
             if (prog_fn) prog_fn(prog_ctx, pm);
         }
     }
-    int ok = writer_close(&w) && !cancelled;
+    int cut = track_cut(&t);
+    int ok = writer_close(&w) && !cancelled && !cut;
     if (cancelled) snprintf(err, err_max, "CANCELLED");
+    else if (cut) snprintf(err, err_max, "THE SOURCE FILE WAS CUT SHORT");
     else if (!ok) snprintf(err, err_max, "WRITE FAILED (DISK FULL?)");
     free(dec);
     track_free(&t);

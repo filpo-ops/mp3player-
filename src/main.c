@@ -79,14 +79,17 @@ static int decode_to_file(const char *in_path, const char *out_path) {
             ok = 0;
     }
     if (fclose(out) != 0) ok = 0;
-    if (ok)
+    int cut = track_cut(&trk);
+    if (cut)
+        fprintf(stderr, "%s was cut short while it was read\n", in_path);
+    else if (ok)
         fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
                 trk.sample_rate, trk.channels);
     else
         fprintf(stderr, "write failed: %s\n", out_path);
     free(dec);
     track_free(&trk);
-    return ok ? 0 : 1;
+    return ok && !cut ? 0 : 1;
 }
 
 /* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
