@@ -615,7 +615,7 @@ int pl_load(int i, Track *t, Track *playing) {
  * can when both are a CUE sheet's tracks of the same file. */
 int pl_shares(int i, const Track *playing) {
     return playing && i >= 0 && i < g_pl.n && g_pl.it[i].cue && playing->buf && playing->range[1] != 0 &&
-           !strcmp(playing->path, g_pl.it[i].path);
+           !track_cut(playing) && !strcmp(playing->path, g_pl.it[i].path);
 }
 
 /* Is t what list item i plays? (A CUE sheet's tracks share one file.) */
