@@ -2,6 +2,7 @@
 #include "playlist.h"
 #include "convert.h"
 #include "engine.h"
+#include "filemap.h"
 #include "mp3dec.h"
 #include "sound.h"
 #include "tags.h"
@@ -1055,14 +1056,14 @@ void pl_probe(PlItem *it) {
     int fd = open(it->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
-    void *map = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16)
-        ? mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    uint8_t *map = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16)
+        ? filemap_open(fd, (size_t)st.st_size) : NULL;
     close(fd);
-    if (map == MAP_FAILED) return;
+    if (!map) return;
     static Track t;
     memset(&t, 0, sizeof(t));
     t.probe_only = 1;
-    t.buf = (uint8_t *)map;
+    t.buf = map;
     t.size = (size_t)st.st_size;
     const uint8_t *b = t.buf;
     size_t size = t.size;
@@ -1138,7 +1139,7 @@ void pl_probe(PlItem *it) {
     tags_free(&t.tags);
     free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
     free(t.lyrics);
-    munmap(map, size);
+    filemap_close(map);
 }
 /* Replace the playing track with list item idx. The file is read with the lock
  * let go, so the music plays on meanwhile. An unreadable file is marked; with dir set

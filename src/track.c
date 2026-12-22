@@ -1,5 +1,6 @@
 /* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
 #include "track.h"
+#include "filemap.h"
 #include "filterbank.h"
 #include "lyrics.h"
 #include "vorbis.h"
@@ -767,7 +768,7 @@ void track_free(Track *t) {
         tags_free(&t->tags);
         free(t->art_buf);
         free(t->lyrics);
-        if (t->mapped) { if (t->buf) munmap(t->buf, t->size); }
+        if (t->mapped) filemap_close(t->buf);
         else           free(t->buf);
         free(t->offsets);
         free(t->seek);
@@ -825,7 +826,7 @@ int track_share(Track *src, Track *out) {
 
 static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, Track *out) {
     if (size < 16) {
-        if (mapped) munmap(buf, size);
+        if (mapped) filemap_close(buf);
         else        free(buf);
         return 0;
     }
@@ -893,11 +894,11 @@ int load_track(const char *path, Track *out) {
     if (fstat(fd, &st) != 0 || st.st_size < 16) { close(fd); return 0; }
     size_t fsize = (size_t)st.st_size;
     if (S_ISREG(st.st_mode)) {
-        void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map != MAP_FAILED) {
+        uint8_t *map = filemap_open(fd, fsize);
+        if (map) {
             close(fd);
             madvise(map, fsize, MADV_SEQUENTIAL);
-            return track_init(path, (uint8_t *)map, fsize, 1, out);
+            return track_init(path, map, fsize, 1, out);
         }
     }
     uint8_t *buf = (uint8_t *)malloc(fsize + 16);

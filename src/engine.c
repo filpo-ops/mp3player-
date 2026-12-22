@@ -94,7 +94,8 @@ void *engine_main(void *arg) {
     int prev_speed = 0;
     sigset_t all;
     sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
+    sigdelset(&all, SIGBUS);         /* a file cut short while it is read: see filemap.c */
+    pthread_sigmask(SIG_BLOCK, &all, NULL); /* the other signals belong to the window thread */
     double deadline = now_seconds();
     int sink_retry = 0;
 
