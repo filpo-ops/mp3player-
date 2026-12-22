@@ -79,14 +79,17 @@ static int decode_to_file(const char *in_path, const char *out_path) {
             ok = 0;
     }
     if (fclose(out) != 0) ok = 0;
-    if (ok)
+    int cut = track_cut(&trk);
+    if (cut)
+        fprintf(stderr, "%s was cut short while it was read\n", in_path);
+    else if (ok)
         fprintf(stderr, "%s: %s, %ld samples, %d Hz, %d ch\n", trk.title, trk.kind, trk.total_samples,
                 trk.sample_rate, trk.channels);
     else
         fprintf(stderr, "write failed: %s\n", out_path);
     free(dec);
     track_free(&trk);
-    return ok ? 0 : 1;
+    return ok && !cut ? 0 : 1;
 }
 
 /* Parse CLI MP3 quality: a CBR bitrate (32..320), "vbr" (V2), or "V0".."V9" */
@@ -982,10 +985,18 @@ int main(int argc, char *argv[]) {
                 g_eng.ended = 0; /* it arrived just now: the engine takes it */
             } else {
                 int was = g_pl.cur, i = pl_walk(1, 1, 1);
+                /* A file cut short while it played is read again to start over with what is
+                 * in it now; if nothing changed, it would only end at the same place */
+                int again = 1;
+                if (track_cut(trk) && was >= 0 && (i < 0 || i == was)) {
+                    size_t had = trk->size;
+                    again = engine_jump(was, 0) && trk->size != had;
+                }
                 if (i >= 0 && i == was) {
                     /* Repeating a list of one */
                     g_eng.cur_frame = 0;
                     g_eng.ended = 0;
+                    if (!again) g_eng.paused = 1;
                     track_start(dec, trk);
                 } else if (i < 0 || !engine_jump(i, 1)) {
                     /* Repeat off and the list is done: stop at the start of the last track */

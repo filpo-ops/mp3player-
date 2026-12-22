@@ -1,5 +1,6 @@
 /* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
 #include "track.h"
+#include "filemap.h"
 #include "filterbank.h"
 #include "lyrics.h"
 #include "vorbis.h"
@@ -767,13 +768,17 @@ void track_free(Track *t) {
         tags_free(&t->tags);
         free(t->art_buf);
         free(t->lyrics);
-        if (t->mapped) { if (t->buf) munmap(t->buf, t->size); }
+        if (t->mapped) filemap_close(t->buf);
         else           free(t->buf);
         free(t->offsets);
         free(t->seek);
         free(t->shares);
     }
     memset(t, 0, sizeof(*t));
+}
+
+int track_cut(const Track *t) {
+    return t->mapped && filemap_cut(t->buf);
 }
 
 /* out becomes the same file as src, whole, without reading it again: the file and
@@ -825,7 +830,7 @@ int track_share(Track *src, Track *out) {
 
 static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, Track *out) {
     if (size < 16) {
-        if (mapped) munmap(buf, size);
+        if (mapped) filemap_close(buf);
         else        free(buf);
         return 0;
     }
@@ -836,7 +841,8 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
     t.mapped = mapped;
     snprintf(t.path, sizeof(t.path), "%s", path);
 
-    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || opus_open_track(&t) || mp3_open(&t)) || t.total_samples <= 0) {
+    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || opus_open_track(&t) || mp3_open(&t)) || t.total_samples <= 0 ||
+        track_cut(&t)) {
         track_free(&t);
         return 0;
     }
@@ -893,11 +899,11 @@ int load_track(const char *path, Track *out) {
     if (fstat(fd, &st) != 0 || st.st_size < 16) { close(fd); return 0; }
     size_t fsize = (size_t)st.st_size;
     if (S_ISREG(st.st_mode)) {
-        void *map = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (map != MAP_FAILED) {
+        uint8_t *map = filemap_open(fd, fsize);
+        if (map) {
             close(fd);
             madvise(map, fsize, MADV_SEQUENTIAL);
-            return track_init(path, (uint8_t *)map, fsize, 1, out);
+            return track_init(path, map, fsize, 1, out);
         }
     }
     uint8_t *buf = (uint8_t *)malloc(fsize + 16);
@@ -1009,12 +1015,16 @@ static int track_block_span(const Track *t, int idx, int *from) {
 }
 
 /* Block idx of any track as 24-bit samples; returns the samples per channel, which
- * can be 0 at the ends of a track, or -1 past them */
+ * can be 0 at the ends of a track, or -1 past them and where the file was cut short */
 int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) {
     if (idx < 0 || idx >= t->total_frames) return -1;
-    if (t->format != FMT_MP3) return pcm_block(t, idx, out);
+    if (t->format != FMT_MP3) {
+        int got = pcm_block(t, idx, out);
+        return track_cut(t) ? -1 : got;
+    }
     Mp3FrameHeader hdr;
     decode_track_frame(dec, t, idx, &hdr);
+    if (track_cut(t)) return -1;
     int from, n = track_block_span(t, idx, &from);
     for (int i = 0; i < n; i++)
         for (int c = 0; c < t->channels; c++) out[i * t->channels + c] = dec->pcm24[(from + i) * t->channels + c];
@@ -1023,16 +1033,18 @@ int track_read_block(Track *t, Mp3Decoder *dec, int idx, int32_t out[1152 * 2]) 
 
 /* Block idx for playback: 24-bit PCM in dec->pcm24 and 16-bit in dec->pcm_out, the spectrum in
  * dec->subband_energy, and a header describing the stream for the GUI. Returns
- * how many samples to play, starting at sample *from of the block. */
+ * how many samples to play, starting at sample *from of the block, or -1 when the
+ * file was cut short before the end of it. */
 int track_play_block(Track *t, Mp3Decoder *dec, int idx, Mp3FrameHeader *hdr, int *from) {
     if (t->format == FMT_MP3) {
         decode_track_frame(dec, t, idx, hdr);
-        return track_block_span(t, idx, from);
+        return track_cut(t) ? -1 : track_block_span(t, idx, from);
     }
     static Analysis vis;
     static int32_t blk[1152 * 2];
     static float mono[1152];
     int ch = t->channels, n = pcm_block(t, idx, blk);
+    if (track_cut(t)) return -1;
     for (int i = 0; i < 1152; i++) {
         for (int c = 0; c < ch; c++) {
             int32_t raw = (i < n) ? blk[i * ch + c] : 0, s = (raw + 128) >> 8;

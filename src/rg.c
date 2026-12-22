@@ -209,9 +209,10 @@ int rg_scan_file(const char *path, RgScanner *out_scanner, RgResult *out_result)
         if (n < 0) break;
         if (n > 0) rg_push_i32(s, blk, n);
     }
-    if (out_result) *out_result = rg_finish(s);
-    if (!out_scanner) rg_free(s);
+    int whole = !track_cut(&trk);
+    if (whole && out_result) *out_result = rg_finish(s);
+    if (!whole || !out_scanner) rg_free(s);
     free(dec);
     track_free(&trk);
-    return 1;
+    return whole;
 }

@@ -94,7 +94,8 @@ void *engine_main(void *arg) {
     int prev_speed = 0;
     sigset_t all;
     sigfillset(&all);
-    pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals belong to the window thread */
+    sigdelset(&all, SIGBUS);         /* a file cut short while it is read: see filemap.c */
+    pthread_sigmask(SIG_BLOCK, &all, NULL); /* the other signals belong to the window thread */
     double deadline = now_seconds();
     int sink_retry = 0;
 
@@ -129,7 +130,7 @@ void *engine_main(void *arg) {
                 g_eng.ended = 1;   /* the sleep timer: the window thread pauses at the next track */
                 engine_wake_ui();
                 continue;
-            } else if (g_repeat == REPEAT_ONE) {
+            } else if (g_repeat == REPEAT_ONE && !track_cut(t)) {
                 g_eng.cur_frame = 0;
                 track_start(&g_eng.dec, &g_eng.trk);
                 if (out_rs_active && out_rs) rs_reset(out_rs);
@@ -276,6 +277,13 @@ void *engine_main(void *arg) {
                 int from = 0;
                 if (t->total_frames > 0) n = track_play_block(t, &g_eng.dec, g_eng.cur_frame, &hdr, &from);
                 else                     run_demo_dsp_frame(&g_eng.dec, &hdr, g_eng.cur_frame);
+                if (n < 0) {
+                    /* The file was cut short, or its drive is gone: the track ends here. (One
+                     * without any blocks would be the demo.) */
+                    t->total_frames = g_eng.cur_frame > 0 ? g_eng.cur_frame : 1;
+                    g_eng.cur_frame = expect_frame = t->total_frames;
+                    continue;
+                }
                 if (hdr.valid) g_eng.hdr = hdr;
                 g_eng.cur_frame++;
                 if (n <= 0) continue;
@@ -312,7 +320,8 @@ void *engine_main(void *arg) {
                         n2 = track_read_block(&g_eng.next, &dec2, g_eng.next_frame++, raw2);
                         if (n2 > 0) pcm_adapt_channels(raw2, n2, nch2, adp2, out_ch);
                     }
-                    if (n2 <= 0) continue;
+                    if (n2 < 0) { g_eng.next_frame = g_eng.next.total_frames; break; }   /* cut short */
+                    if (n2 == 0) continue;
                     if (fade_rs_active && fade_rs) {
                         rs_feed_i32(fade_rs, adp2, n2);
                     } else {

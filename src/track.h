@@ -71,6 +71,9 @@ void track_free(Track *t);
 /* Read a file of any format into out (freeing what out held); 0 when it will not play */
 int load_track(const char *path, Track *out);
 int track_share(Track *src, Track *out);
+/* Was the file cut short, or did it become unreadable, while t was read from it? What
+ * was read of the missing part is zeros; the blocks from there on are not handed out. */
+int track_cut(const Track *t);
 /* The same from size bytes in buf, which must have 16 more bytes of room after
  * them; the track takes buf over (and frees it on failure). path is for the title. */
 int track_from_memory(const char *path, uint8_t *buf, size_t size, Track *out);
