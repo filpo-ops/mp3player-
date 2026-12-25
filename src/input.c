@@ -35,6 +35,27 @@ void input_push(int action) {
 
 static void close_all_panels(void) {
     g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+    g_eq_saving = 0;
+}
+
+/* One of the user's own equalizer presets: after SAVE it takes the bands as they are,
+ * otherwise it sets them */
+static void eq_user_pick(int slot) {
+    char note[32];
+    if (g_eq_saving) {
+        eq_user_save(slot);
+        snprintf(note, sizeof(note), "SAVED AS M%d", slot + 1);
+        osd_show(note);
+    } else if (!eq_user_load(slot)) {
+        snprintf(note, sizeof(note), "M%d IS EMPTY", slot + 1);
+        osd_show(note);
+    }
+    g_eq_saving = 0;
+}
+
+static void eq_save_toggle(void) {
+    g_eq_saving = !g_eq_saving;
+    if (g_eq_saving) osd_show("SAVE AS M1, M2 OR M3?");
 }
 
 int input_pop(void) {
@@ -231,6 +252,9 @@ int handle_mouse_click(int button, int mx, int my) {
         if (in_rect(&R_EQ_CLOSE, mx, my))  { g_eq_open = 0; return 1; }
         if (in_rect(&R_EQ_BYPASS, mx, my)) { g_eq.enabled = !g_eq.enabled; return 1; }
         if (in_rect(&R_EQ_FLAT, mx, my)) { eq_set_all(NULL); return 1; }
+        if (in_rect(&R_EQ_SAVE, mx, my)) { gui_push(&R_EQ_SAVE); eq_save_toggle(); return 1; }
+        for (int i = 0; i < EQ_USER; i++)
+            if (in_rect(&R_EQ_USER[i], mx, my)) { gui_push(&R_EQ_USER[i]); eq_user_pick(i); return 1; }
         for (int p = 0; p < EQ_PRESETS; p++)
             if (in_rect(&R_EQ_PRESET[p], mx, my)) { eq_set_all(EQ_PRESET[p].gain_db); return 1; }
         for (int b = 0; b < EQ_BANDS; b++) {
@@ -558,13 +582,19 @@ void handle_key(uint32_t key) {
     }
 
     if (g_eq_open && !bar) {
-        if (key == 0xFF1B) { g_eq_open = 0; return; }
+        if (key == 0xFF1B) {   /* Esc: out of saving first */
+            if (g_eq_saving) g_eq_saving = 0;
+            else             g_eq_open = 0;
+            return;
+        }
         if (key == 0xFF51) { if (g_eq_sel_band > 0) g_eq_sel_band--; return; }
         if (key == 0xFF53) { if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++; return; }
         if (key == 0xFF52) { eq_set_band(g_eq_sel_band, g_eq.gain_db[g_eq_sel_band] + 1); return; }
         if (key == 0xFF54) { eq_set_band(g_eq_sel_band, g_eq.gain_db[g_eq_sel_band] - 1); return; }
         if (key == 'f' || key == 'F') { eq_set_all(NULL); return; }
         if (key == 'b' || key == 'B') { g_eq.enabled = !g_eq.enabled; return; }
+        if (key == 's' || key == 'S') { eq_save_toggle(); return; }
+        if (key >= '5' && key < '5' + EQ_USER) { eq_user_pick((int)key - '5'); return; }
         if (key >= '1' && key < '1' + EQ_PRESETS) { eq_set_all(EQ_PRESET[key - '1'].gain_db); return; }
     }
 

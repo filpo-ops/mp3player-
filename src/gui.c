@@ -129,6 +129,13 @@ const GuiRect R_EQ_PRESET[4] = {
     PANEL_RECT(580, 136, 48, 16),
     PANEL_RECT(632, 136, 38, 16)
 };
+/* the user's own: SAVE, then the slot it goes to */
+const GuiRect R_EQ_SAVE    = PANEL_RECT(196, 136, 48, 16);
+const GuiRect R_EQ_USER[3] = {
+    PANEL_RECT(248, 136, 32, 16),
+    PANEL_RECT(284, 136, 32, 16),
+    PANEL_RECT(320, 136, 32, 16)
+};
 const GuiRect R_EQ_CLOSE  = PANEL_RECT(676, 136, 24, 16);
 
 /* File browser panel, drawn over the visualizers */

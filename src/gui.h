@@ -124,6 +124,8 @@ extern const GuiRect R_EQ_PANEL;
 extern const GuiRect R_EQ_BYPASS;
 extern const GuiRect R_EQ_FLAT;
 extern const GuiRect R_EQ_PRESET[4];
+extern const GuiRect R_EQ_SAVE;
+extern const GuiRect R_EQ_USER[3];
 extern const GuiRect R_EQ_CLOSE;
 /* ... the keys ... */
 extern const GuiRect R_HELP_PANEL;

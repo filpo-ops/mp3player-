@@ -12,6 +12,7 @@
 int g_eq_open = 0;
 int g_eq_sel_band = 0;
 int g_eq_drag = -1;
+int g_eq_saving = 0;
 
 /* The sliders: the first one's middle, and the way from one to the next */
 #define EQ_X0   63
@@ -29,7 +30,7 @@ int eq_gain_at(int y) {
 void gui_equalizer(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "10-BAND ACTIVE" : "BYPASSED");
+    gui_heading(ox + 24, oy + 140, 164, "EQUALIZER", g_eq.enabled ? "10 BANDS" : "BYPASSED");
 
     int push = gui_button(&R_EQ_BYPASS, g_eq.enabled ? &BTN_LIT : &BTN_DARK);
     gui_text(R_EQ_BYPASS.x + 8 + push, R_EQ_BYPASS.y + 4 + push, g_eq.enabled ? "EQ: ON" : "BYPASS", g_eq.enabled ? C_YELLOW : C_MUTED, 1);
@@ -37,8 +38,20 @@ void gui_equalizer(void) {
     push = gui_button(&R_EQ_FLAT, &BTN_DARK);
     gui_text(R_EQ_FLAT.x + 8 + push, R_EQ_FLAT.y + 4 + push, "FLAT", C_ICE, 1);
 
+    /* The preset the bands stand at is lit; of the user's, an empty one is dim, and all
+     * of them wait in yellow for SAVE */
+    push = gui_button(&R_EQ_SAVE, g_eq_saving ? &BTN_YELLOW : &BTN_DARK);
+    gui_text(R_EQ_SAVE.x + (R_EQ_SAVE.w - TEXT_W("SAVE", 1)) / 2 + push, R_EQ_SAVE.y + 4 + push, "SAVE", g_eq_saving ? C_OUTLINE : C_LIME, 1);
+    for (int i = 0; i < EQ_USER; i++) {
+        const char name[3] = { 'M', (char)('1' + i), '\0' };
+        int set = g_eq_user[i].set;
+        push = gui_button(&R_EQ_USER[i], set && eq_is_set_to(g_eq_user[i].gain_db) ? &BTN_LIT : &BTN_DARK);
+        gui_text(R_EQ_USER[i].x + (R_EQ_USER[i].w - TEXT_W(name, 1)) / 2 + push, R_EQ_USER[i].y + 4 + push, name,
+                 g_eq_saving ? C_YELLOW : set ? C_CYAN : C_MUTED, 1);
+    }
+
     for (int p = 0; p < EQ_PRESETS; p++) {
-        push = gui_button(&R_EQ_PRESET[p], &BTN_DARK);
+        push = gui_button(&R_EQ_PRESET[p], eq_is_set_to(EQ_PRESET[p].gain_db) ? &BTN_LIT : &BTN_DARK);
         gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(EQ_PRESET[p].name, 1)) / 2 + push,
                  R_EQ_PRESET[p].y + 4 + push, EQ_PRESET[p].name, C_CYAN, 1);
     }
@@ -543,8 +556,8 @@ void gui_help(void) {
           { NULL, "IN THE EQUALIZER" },
           { "<- ->", "PICK A BAND" },
           { "UP DN", "RAISE / LOWER IT" },
-          { "F", "FLAT" },
-          { NULL, NULL } },
+          { "1-4 F", "PRESETS / FLAT" },
+          { "5-7 S", "YOUR OWN / SAVE ONE" } },
     };
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);

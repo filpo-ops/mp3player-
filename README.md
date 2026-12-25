@@ -35,7 +35,7 @@ clock, extended Unicode bitmap fonts, and procedurally drawn art.
   and join without gaps.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
-  curve, ReplayGain, a 5-band equalizer with presets and a short fade-in after
+  curve, ReplayGain, a 10-band equalizer with four presets and three of your own, and a short fade-in after
   seeks. A sound device that only takes 16 bits gets TPDF dither.
 - **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
@@ -119,7 +119,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | L | Playlist (Alt+Up/Down or drag to reorder, F to sort, U or middle-click for Play Next, Delete removes) |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
 | I | Metadata inspector overlay (tags, year, codec/depth, ReplayGain, cover size, full path) |
-| E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens) |
+| E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens, 1-4 are the presets, 5-7 your own; S then 5-7 saves one) |
 | C | Converter |
 | A | Big cover view |
 | Y | Lyrics (in the mini bar: the line being sung, in place of the title) |

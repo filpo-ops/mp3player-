@@ -3,8 +3,10 @@
 #include "cover.h"
 #include "gui.h"
 #include "input.h"
+#include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
+#include "sound.h"
 
 int main(void) {
     /* Empty queue pops 0; pushing 0 is a no-op */
@@ -54,6 +56,38 @@ int main(void) {
     g_mouse_x = R_SEEK.x;
     handle_drag(1);
     CHECK(input_pop() == 0, "seek drag stops after release");
+
+    /* The equalizer: S or SAVE, then a slot, keeps the bands; the slot alone brings them
+     * back; without SAVE an empty slot changes nothing, and Esc only takes SAVE back */
+    handle_key('e');
+    handle_key('2');
+    CHECK(g_eq_open && eq_is_set_to(EQ_PRESET[1].gain_db), "2 is the second preset");
+    handle_key('5');
+    CHECK(eq_is_set_to(EQ_PRESET[1].gain_db), "an empty slot leaves the bands");
+    handle_key('s');
+    handle_key(0xFF1B);
+    CHECK(g_eq_open && !g_eq_saving, "Esc takes SAVE back and leaves the panel open");
+    handle_key('s');
+    handle_key('5');
+    CHECK(g_eq_user[0].set && !g_eq_saving, "S 5 saves as M1");
+    eq_set_band(9, -7);
+    handle_mouse_click(1, R_EQ_SAVE.x + 4, R_EQ_SAVE.y + 4);
+    handle_mouse_click(1, R_EQ_USER[2].x + 4, R_EQ_USER[2].y + 4);
+    handle_key('f');
+    CHECK(eq_is_set_to((int[EQ_BANDS]){ 0 }), "F is flat");
+    handle_mouse_click(1, R_EQ_USER[2].x + 4, R_EQ_USER[2].y + 4);
+    CHECK(g_eq.gain_db[9] == -7, "M3 has the bands saved with the mouse (%d)", g_eq.gain_db[9]);
+    handle_key('5');
+    CHECK(eq_is_set_to(EQ_PRESET[1].gain_db), "and M1 those saved with the keys");
+    for (int b = 0; b < EQ_BANDS; b++) {
+        GuiRect r = eq_band_rect(b);
+        handle_mouse_click(1, r.x + r.w / 2, r.y + 2);
+        CHECK(g_eq.gain_db[b] == 12, "a click at the top of slider %d gives %d dB", b, g_eq.gain_db[b]);
+        handle_release();
+    }
+    eq_set_all(NULL);
+    handle_key(0xFF1B);
+    CHECK(!g_eq_open && input_pop() == 0, "Esc closes the panel");
 
     /* Playlist scrollbar drag clamps within 0..matched - PL_ROWS */
     pl_clear();
