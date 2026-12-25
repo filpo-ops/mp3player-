@@ -3,6 +3,7 @@
 #include "controls.h"
 #include "gui.h"
 #include "panels.h"
+#include "playlist.h"
 #include "screen.h"
 
 int main(void) {
@@ -61,6 +62,48 @@ int main(void) {
     for (int i = 0; i < GUI_W * 40; i++) if (g_cover[i]) lit++;
     CHECK(lit > 200, "multilingual text drew %d pixels", lit);
 
+    /* Japanese, Chinese and Korean: 12 pixels to a character in both fonts, drawn from
+     * two pixels above the line to two below it, and nowhere else */
+    const char *lucy = "\xE3\x83\xAB\xE3\x83\xBC\xE3\x82\xB7\xE3\x83\xBC";   /* four kana */
+    CHECK(TEXT_W(lucy, 1) == 47 && TEXT_W(lucy, 2) == 94 && SMALL_W(lucy) == 47, "four kana are %d, %d and %d wide",
+          TEXT_W(lucy, 1), TEXT_W(lucy, 2), SMALL_W(lucy));
+    CHECK(TEXT_W("A\xE4\xB8\xAD" "B", 1) == 9 + 12 + 8, "letters and ideographs mixed");
+    memset(g_cover, 0, sizeof(g_cover));
+    gui_text(100, 100, "\xED\x95\x9C\xE4\xB8\xAD", C_WHITE, 2);
+    int inside = 0, outside = 0;
+    for (int y = 0; y < GUI_H; y++)
+        for (int px = 0; px < GUI_W; px++)
+            if (g_cover[y * GUI_W + px]) {
+                if (px >= 100 && px < 148 && y >= 96 && y < 120) inside++;
+                else outside++;
+            }
+    CHECK(inside > 200 && !outside, "two characters at 2x: %d pixels inside, %d outside", inside, outside);
+
+    /* Written apart, as a Mac names files, they are the same: Hangul letters, voiced kana */
+    static const struct { const char *apart, *whole; } SAME[] = {
+        { "\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB", "\xED\x95\x9C" },          /* h + a + n */
+        { "\xE1\x84\x80\xE1\x85\xB3", "\xEA\xB7\xB8" },                      /* g + eu */
+        { "\xE3\x81\x8B\xE3\x82\x99", "\xE3\x81\x8C" },                      /* ka, voiced */
+        { "\xE3\x83\x8F\xE3\x82\x9A", "\xE3\x83\x91" },                      /* katakana pa */
+        { "\xE3\x83\x9B\xE3\x82\x99", "\xE3\x83\x9C" },                      /* katakana bo */
+        { "\xE3\x82\xA6\xE3\x82\x99", "\xE3\x83\xB4" },                      /* katakana vu */
+        { "\xE3\x81\xA8\xE3\x82\x99", "\xE3\x81\xA9" },                      /* do */
+    };
+    static uint8_t first[GUI_W * 40];
+    for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++) {
+        memset(g_cover, 0, sizeof(g_cover));
+        gui_text(10, 10, SAME[i].apart, C_WHITE, 1);
+        memcpy(first, g_cover, sizeof(first));
+        memset(g_cover, 0, sizeof(g_cover));
+        gui_text(10, 10, SAME[i].whole, C_WHITE, 1);
+        CHECK(!memcmp(first, g_cover, sizeof(first)) && TEXT_W(SAME[i].apart, 1) == TEXT_W(SAME[i].whole, 1),
+              "%s written apart is drawn as %s", SAME[i].apart, SAME[i].whole);
+    }
+
+    /* What fits stops at a whole character */
+    CHECK(gui_fit(lucy, 47, 1) == 12 && gui_fit(lucy, 46, 1) == 9 && gui_fit(lucy, 5, 1) == 0, "gui_fit in kana");
+    CHECK(gui_fit("Cafe\xCC\x81s", 35, 1) == 6 && gui_fit("Cafe", 23, 0) == 4 && gui_fit("", 9, 1) == 0, "gui_fit in letters");
+
     /* Color themes: cycle through all themes, verify distinct palettes & key lookup */
     CHECK(gui_theme_by_key("amber") == THEME_AMBER, "theme lookup amber");
     CHECK(gui_theme_by_key("phosphor") == THEME_PHOSPHOR, "theme lookup phosphor");
@@ -101,6 +144,23 @@ int main(void) {
     render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
     CHECK(strstr(g_tui_buf, "dB") != NULL, "TUI VU mode renders dB readout");
     g_viz_mode = VIZ_SPECTRUM;
+
+    /* The terminal's list: the times stand in one column, whatever the names are written in */
+    static const char *const NAMES[3] = { "/m/Plain name.mp3", "/m/Caf\xC3\xA9.mp3", "/m/\xE6\x9C\x88\xE4\xBA\xAE Moon.mp3" };
+    static const int EXTRA[3] = { 0, 1, 2 };   /* bytes less columns: e-acute is 2 for 1, an ideograph 3 for 2 */
+    pl_clear();
+    for (int i = 0; i < 3; i++) { pl_append(NAMES[i]); g_pl.it[i].secs = 61; }
+    g_pl.cur = -1;
+    g_pl_open = 1;
+    render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
+    for (int i = 0; i < 3; i++) {
+        char num[16];
+        snprintf(num, sizeof(num), " %d. ", i + 1);
+        const char *row = strstr(strstr(g_tui_buf, "PLAYLIST"), num), *time = row ? strstr(row, "01:01") : NULL;
+        CHECK(time && time - row == 4 + 58 + 1 + EXTRA[i], "row %d has its time at byte %d", i, time ? (int)(time - row) : -1);
+    }
+    g_pl_open = 0;
+    pl_clear();
 
     /* Metadata inspector overlay renders cleanly with full tags & path */
     snprintf(trk.tags.title, sizeof(trk.tags.title), "Caf\xC3\xA9 de Flore");

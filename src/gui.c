@@ -1,5 +1,6 @@
 /* The software renderer: the framebuffer, the palette, the layout every control is drawn and hit-tested by, the fonts, icons and widgets */
 #include "gui.h"
+#include "cjk.h"
 
 /* ============================================================================
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
@@ -128,6 +129,13 @@ const GuiRect R_EQ_PRESET[4] = {
     PANEL_RECT(532, 136, 44, 16),
     PANEL_RECT(580, 136, 48, 16),
     PANEL_RECT(632, 136, 38, 16)
+};
+/* the user's own: SAVE, then the slot it goes to */
+const GuiRect R_EQ_SAVE    = PANEL_RECT(196, 136, 48, 16);
+const GuiRect R_EQ_USER[3] = {
+    PANEL_RECT(248, 136, 32, 16),
+    PANEL_RECT(284, 136, 32, 16),
+    PANEL_RECT(320, 136, 32, 16)
 };
 const GuiRect R_EQ_CLOSE  = PANEL_RECT(676, 136, 24, 16);
 
@@ -352,6 +360,22 @@ uint32_t gui_utf8_next(const char **p) {
     return cp;
 }
 
+/* Korean and Japanese written apart, as file names from a Mac are: the letters of a
+ * Hangul syllable, or a kana and its voicing mark. The one character a and b make, or 0. */
+static uint32_t cjk_compose(uint32_t a, uint32_t b) {
+    if (a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175)
+        return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28;
+    if (a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2) return a + (b - 0x11A7);
+    if (b != 0x3099 && b != 0x309A) return 0;
+    uint32_t kata = (a >= 0x30A1 && a <= 0x30FD) ? 0x60 : 0, h = a - kata;   /* as hiragana */
+    if (h >= 0x306F && h <= 0x307B && (h - 0x306F) % 3 == 0) return a + (b - 0x3098);   /* ha to ho: ba, pa */
+    if (b == 0x309A) return 0;
+    if ((h >= 0x304B && h <= 0x3061 && (h & 1)) || h == 0x3064 || h == 0x3066 || h == 0x3068) return a + 1;
+    if (h == 0x3046) return 0x3094 + kata;
+    if (h == 0x309D) return a + 1;
+    return 0;
+}
+
 /* Read one base code point plus an optional trailing combining diacritical mark (NFD) */
 static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
     *comb = 0;
@@ -360,7 +384,11 @@ static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
     while (**p) {
         const char *peek = *p;
         uint32_t next = gui_utf8_next(&peek);
-        if (next >= 0x0300 && next <= 0x036F) {
+        uint32_t made = (next >= 0x1161) ? cjk_compose(cp, next) : 0;
+        if (made) {
+            cp = made;
+            *p = peek;
+        } else if (next >= 0x0300 && next <= 0x036F) {
             if (!*comb) *comb = next;
             *p = peek;
         } else {
@@ -368,6 +396,11 @@ static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
         }
     }
     return cp;
+}
+
+uint32_t gui_utf8_char(const char **p) {
+    uint32_t comb;
+    return gui_utf8_cluster(p, &comb);
 }
 
 enum {
@@ -880,22 +913,40 @@ uint64_t gui_font5_glyph(uint32_t cp, uint32_t comb) {
 
 #undef G8
 
-static int gui_count_clusters(const char *str) {
-    int n = 0;
+/* From one character to the next: Japanese, Chinese and Korean ones are wider than the
+ * others, and the same in both fonts */
+static int glyph_step(uint32_t cp, int other) {
+    int wide = cjk_width(cp);
+    return wide ? wide : other;
+}
+
+static int gui_steps(const char *str, int other) {
+    int w = 0;
     const char *p = str;
     uint32_t comb;
-    while (*p && gui_utf8_cluster(&p, &comb)) n++;
-    return n;
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; ) w += glyph_step(cp, other);
+    return w;
 }
 
 int gui_text_w(const char *str, int scale) {
-    int n = gui_count_clusters(str);
-    return n > 0 ? n * 9 * scale - scale : 0;
+    int w = gui_steps(str, 9);
+    return w > 0 ? (w - 1) * scale : 0;
 }
 
 int gui_small_w(const char *str) {
-    int n = gui_count_clusters(str);
-    return n > 0 ? n * 6 - 1 : 0;
+    int w = gui_steps(str, 6);
+    return w > 0 ? w - 1 : 0;
+}
+
+size_t gui_fit(const char *str, int w, int scale) {
+    const char *p = str, *end = str;
+    uint32_t comb;
+    int at = 0;
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; end = p) {
+        at += glyph_step(cp, scale ? 9 : 6) * (scale ? scale : 1);
+        if (at - (scale ? scale : 1) > w) break;
+    }
+    return (size_t)(end - str);
 }
 
 /* One glyph of 8 row bytes packed in a uint64, bit (bits - 1) = left column */
@@ -907,18 +958,38 @@ static void gui_glyph(int x, int y, uint64_t glyph, int bits, uint32_t col, int 
     }
 }
 
-void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
+/* A Japanese, Chinese or Korean character on a line of text at y, centered on it: it is
+ * taller than the letters by two pixels above and two below. 0 when the font has none. */
+static int gui_wide_glyph(int x, int y, uint32_t cp, uint32_t col, int scale) {
+    uint16_t rows[CJK_SIZE];
+    if (!cjk_glyph(cp, rows)) return 0;
+    for (int r = 0; r < CJK_SIZE; r++)
+        for (int c = 0; c < CJK_SIZE; c++)
+            if (rows[r] >> (CJK_SIZE - 1 - c) & 1) gui_rect(x + c * scale, y + (r - 2) * scale, scale, scale, col);
+    return 1;
+}
+
+/* With wide 0, room is left for Japanese, Chinese and Korean characters but they are not drawn */
+static void text_run(int x, int y, const char *str, uint32_t col, int scale, int wide) {
     const char *p = str;
     uint32_t comb;
-    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += 9 * scale)
-        gui_glyph(x, y, gui_font8_glyph(cp, comb), 8, col, scale);
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 9) * scale) {
+        if (!wide && cjk_width(cp)) continue;
+        if (!gui_wide_glyph(x, y, cp, col, scale))
+            gui_glyph(x, y, gui_font8_glyph(cp, comb), 8, col, scale);
+    }
+}
+
+void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
+    text_run(x, y, str, col, scale, 1);
 }
 
 void gui_small(int x, int y, const char *str, uint32_t col) {
     const char *p = str;
     uint32_t comb;
-    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += 6)
-        gui_glyph(x, y, gui_font5_glyph(cp, comb), 5, col, 1);
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 6))
+        if (!gui_wide_glyph(x, y, cp, col, 1))
+            gui_glyph(x, y, gui_font5_glyph(cp, comb), 5, col, 1);
 }
 
 /* Bresenham line drawn with a size x size square brush */
@@ -935,10 +1006,12 @@ void gui_line(int x0, int y0, int x1, int y1, uint32_t col, int size) {
     }
 }
 
-/* Title text with the cyan / pink chromatic split from the wallpaper */
+/* Title text with the cyan / pink chromatic split from the wallpaper. The usual split
+ * of a pixel would fill the gaps between the strokes of Japanese, Chinese and Korean
+ * characters, so they go without it but for the moments it is wider. */
 void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale, int split) {
-    gui_text(x - split, y, str, C_CYAN, scale);
-    gui_text(x + split, y, str, C_PINK, scale);
+    text_run(x - split, y, str, C_CYAN, scale, split > 1);
+    text_run(x + split, y, str, C_PINK, scale, split > 1);
     gui_text(x, y, str, col, scale);
 }
 ButtonStyle BTN_DARK   = { 0x0A1230, 0x172A64, 0x2B4A8A, 0x060C24, 0x5470B0 };

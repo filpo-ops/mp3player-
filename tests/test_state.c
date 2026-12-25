@@ -18,6 +18,10 @@ int main(void) {
     pl_clear();
     pl_append("/music/a.mp3");
     pl_append("/music/b.flac");
+    pl_folder("/music", 1);
+    pl_folder("/more", 0);
+    pl_leave_out("/music/sub/gone.mp3");
+    pl_leave_out("/elsewhere/x.mp3");
     g_pl.cur = 1;
     g_volume = 73;
     g_muted = 1;
@@ -27,7 +31,8 @@ int main(void) {
     g_eq.enabled = 0;
     g_eq.gain_db[0] = 5;
     g_eq.gain_db[2] = -4;
-    g_eq.gain_db[4] = 9;
+    g_eq.gain_db[9] = 9;
+    eq_user_save(1);
     g_replay_gain = RG_ALBUM;
     g_eng.speed_step = 2;
     g_bar_mode = 1;
@@ -50,6 +55,7 @@ int main(void) {
     g_viz_mode = VIZ_SPECTRUM;
     g_win_pos_valid = 0; g_win_x = 0; g_win_y = 0;
     memset(g_eq.gain_db, 0, sizeof(g_eq.gain_db));
+    memset(g_eq_user, 0, sizeof(g_eq_user));
 
     char file[1024];
     double pos = -1.0;
@@ -80,22 +86,39 @@ int main(void) {
 
     gui_set_theme(THEME_SPACE);
     g_viz_mode = VIZ_SPECTRUM;
-    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[4] == 9,
-          "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[4]);
+    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[9] == 9,
+          "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[9]);
+    CHECK(g_eq_user[1].set && eq_is_set_to(g_eq_user[1].gain_db) && !g_eq_user[0].set && !g_eq_user[2].set,
+          "the user's preset came back, in its slot only");
+    eq_set_all(NULL);
+    CHECK(!eq_user_load(0) && eq_is_set_to((int[EQ_BANDS]){ 0 }), "an empty slot changes nothing");
+    CHECK(eq_user_load(1) && g_eq.gain_db[9] == 9, "and the saved one sets the bands");
     CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].path, "/music/a.mp3") && !strcmp(g_pl.it[1].path, "/music/b.flac"),
           "pl_load_saved restored %d items", g_pl.n);
+
+    CHECK(g_pl_folders.n == 2 && !strcmp(g_pl_folders.dir[0].path, "/music") && g_pl_folders.dir[0].deep &&
+          !strcmp(g_pl_folders.dir[1].path, "/more") && !g_pl_folders.dir[1].deep && g_pl_folders.unseen,
+          "the list's folders came back: %d", g_pl_folders.n);
+    CHECK(g_pl_folders.out_n == 1 && pl_left_out("/music/sub/gone.mp3"), "and what was taken out of them, but nothing from elsewhere");
 
     /* Malformed state file: NaN position and bad CUE range must be rejected */
     char spath[320], ppath[320];
     snprintf(spath, sizeof(spath), "%s/mp3_player/state", xdg);
     snprintf(ppath, sizeof(ppath), "%s/mp3_player/playlist", xdg);
     FILE *f = fopen(spath, "w");
-    if (f) { fprintf(f, "file=/music/x.mp3\nposition=nan\nvolume=999\n"); fclose(f); }
+    if (f) { fprintf(f, "file=/music/x.mp3\nposition=nan\nvolume=999\neq_bands=6,6,6,6,6,6,6,6,6,99\n"); fclose(f); }
     f = fopen(ppath, "w");
-    if (f) { fprintf(f, "#cue\t100\t50\t1\t/a.cue\tAlb\tArt\tBadRange\n/music/x.mp3\n"); fclose(f); }
+    if (f) { fprintf(f, "#cue\t100\t50\t1\t/a.cue\tAlb\tArt\tBadRange\n#folder\t7\t/x\n#folder\t1\nx\n#out\t\n/music/x.mp3\n"); fclose(f); }
     state_load(file, sizeof(file), &pos, &item);
     pl_load_saved();
     CHECK(isfinite(pos) && pos == 0.0 && g_volume == 100, "malformed NaN pos rejected (pos=%f vol=%d)", pos, g_volume);
+    CHECK(g_pl_folders.n == 0 && g_pl_folders.out_n == 0 && !g_pl_folders.unseen, "folder lines that make no sense are passed over");
+    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[9] == 9, "eq_bands out of range are not taken");
+    f = fopen(spath, "w");
+    if (f) { fprintf(f, "eq_bands=6,2,0,-4,8\n"); fclose(f); }
+    state_load(file, sizeof(file), &pos, &item);
+    CHECK(g_eq.gain_db[0] == 6 && g_eq.gain_db[3] == 2 && g_eq.gain_db[7] == -4 && g_eq.gain_db[9] == 8,
+          "a state file with five bands is read as the same curve");
     CHECK(g_pl.n == 1 && g_pl.it[0].cue == NULL, "invalid CUE range (end <= start) ignored");
 
     /* Cover art decoding & folder lookup */

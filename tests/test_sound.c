@@ -75,7 +75,7 @@ int main(void) {
 
     /* A 1 kHz band at +6 dB lifts a 1 kHz tone by about that much, and leaves 60 Hz alone */
     for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
-    g_eq.gain_db[2] = 6;
+    g_eq.gain_db[5] = 6;
     g_eq.dirty = 1;
     g_eq.enabled = 1;
     eq_reset();
@@ -90,7 +90,41 @@ int main(void) {
     eq_process(pcm, RATE, 1, RATE);
     db = 20 * log10(rms(pcm, RATE / 2, RATE) / rms(ref, RATE / 2, RATE));
     CHECK(fabs(db) < 0.3, "EQ at 1 kHz moves 60 Hz by %.2f dB", db);
-    g_eq.gain_db[2] = 0;
+    g_eq.gain_db[5] = 0;
+
+    /* Neighbours at the same gain make a shelf without holes: +6 dB on every band is
+     * between 6 and 12 dB up all the way from the first to the last */
+    for (int b = 0; b < EQ_BANDS; b++) eq_set_band(b, 6);
+    double low = 99, high = -99;
+    for (double hz = 32; hz < 16000; hz *= 1.19) {
+        eq_reset();
+        sine(ref, RATE, hz, 0.1);
+        memcpy(pcm, ref, sizeof(int32_t) * RATE);
+        eq_process(pcm, RATE, 1, RATE);
+        db = 20 * log10(rms(pcm, RATE / 2, RATE) / rms(ref, RATE / 2, RATE));
+        if (db < low) low = db;
+        if (db > high) high = db;
+    }
+    CHECK(low > 6.0 && high < 12.0 && high - low < 3.0, "all bands at +6 dB: %.2f to %.2f dB", low, high);
+    eq_set_all(NULL);
+
+    /* The old five bands' curve on the ten: the ends as they were, between them in between */
+    static const int old5[EQ_OLD_BANDS] = { 6, 2, 0, -4, 8 };
+    eq_set_old(old5);
+    CHECK(g_eq.gain_db[0] == 6 && g_eq.gain_db[1] == 6 && g_eq.gain_db[2] == 4 && g_eq.gain_db[3] == 2 &&
+          g_eq.gain_db[5] == 0 && g_eq.gain_db[7] == -4 && g_eq.gain_db[8] == 4 && g_eq.gain_db[9] == 8,
+          "five bands to ten: %d %d %d %d . %d . %d %d %d", g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2],
+          g_eq.gain_db[3], g_eq.gain_db[5], g_eq.gain_db[7], g_eq.gain_db[8], g_eq.gain_db[9]);
+    eq_set_all(NULL);
+
+    /* A band above what the sample rate can carry does nothing, at its edge either */
+    eq_set_band(EQ_BANDS - 1, 12);
+    eq_reset();
+    sine(ref, 8000, 3700, 0.25);
+    memcpy(pcm, ref, sizeof(int32_t) * 8000);
+    eq_process(pcm, 8000, 1, 8000);
+    CHECK(!memcmp(pcm, ref, sizeof(int32_t) * 8000), "the top band changes sound at 8 kHz");
+    eq_set_all(NULL);
 
     /* The sink: 24-bit samples go out as 32-bit words with nothing lost */
     sine(ref, n, 997, 0.9);
@@ -126,7 +160,7 @@ int main(void) {
 
     /* Unified DSP pipeline: +12 dB EQ boost with -12 dB ReplayGain must not hard-clip */
     for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
-    g_eq.gain_db[2] = 12;
+    g_eq.gain_db[5] = 12;
     g_eq.dirty = 1;
     g_eq.enabled = 1;
     eq_reset();
@@ -140,7 +174,7 @@ int main(void) {
     double unity_db = 20 * log10(rms(pcm, RATE / 2, RATE) / rms(ref, RATE / 2, RATE));
     CHECK(clipped == 0 && fabs(unity_db) < 0.5,
           "unified DSP +12 dB EQ with -12 dB RG does not clip (clipped=%d, %.2f dB)", clipped, unity_db);
-    g_eq.gain_db[2] = 0;
+    g_eq.gain_db[5] = 0;
     g_eq.dirty = 1;
 
     /* Speed: a 440 Hz tone, fed in blocks as the engine does, comes out as long as

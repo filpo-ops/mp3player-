@@ -4,6 +4,7 @@
 #define TEST_H
 
 #include "common.h"
+#include <ftw.h>
 
 static int t_checks, t_failed;
 
@@ -17,10 +18,8 @@ static int t_checks, t_failed;
     } \
 } while (0)
 
-/* The run's temporary folder under $TMPDIR, and the files named in it so far */
+/* The run's temporary folder under $TMPDIR */
 static char t_dir[512];
-static char t_paths[64][640];
-static int t_npaths;
 
 /* A path in the temporary folder, made on first use. The last eight stay valid. */
 static inline const char *test_tmp(const char *file) {
@@ -33,13 +32,17 @@ static inline const char *test_tmp(const char *file) {
         if (!mkdtemp(t_dir)) { perror("mkdtemp"); exit(2); }
     }
     snprintf(path, 640, "%s/%s", t_dir, file);
-    if (t_npaths < 64) snprintf(t_paths[t_npaths++], 640, "%s", path);
     return path;
 }
 
+static int test_remove(const char *path, const struct stat *st, int kind, struct FTW *at) {
+    (void)st; (void)kind; (void)at;
+    remove(path);
+    return 0;
+}
+
 static int test_done(const char *name) {
-    for (int i = 0; i < t_npaths; i++) unlink(t_paths[i]);
-    if (t_dir[0]) rmdir(t_dir);
+    if (t_dir[0]) nftw(t_dir, test_remove, 16, FTW_DEPTH | FTW_PHYS);
     printf("%-14s %4d checks, %d failed\n", name, t_checks, t_failed);
     return t_failed ? 1 : 0;
 }

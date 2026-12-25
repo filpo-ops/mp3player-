@@ -8,7 +8,7 @@ uint32_t id3_size(const uint8_t *p, int syncsafe) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-/* The GUI font is ASCII: append code point cp with accented Latin letters
+/* For where only ASCII will do: append code point cp with accented Latin letters
  * reduced to their base letter, typographic dashes, quotes, spaces and the
  * ellipsis as their plain look-alikes, and anything else outside ASCII as '?' */
 static void ascii_put(char *out, size_t *n, size_t out_max, uint32_t cp) {
@@ -102,6 +102,14 @@ void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
         for (int k = 0; k <= extra; k++) out[n++] = (char)p[i++];
     }
     out[n] = '\0';
+}
+
+void utf8_line(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    utf8_copy(p, len, out, out_max);
+    for (uint8_t *c = (uint8_t *)out; *c; c++) {
+        if (*c < 32 || *c == 127) *c = ' ';
+        else if (*c == 0xC2 && c[1] < 0xA0) { c[0] = c[1] = ' '; c++; }   /* U+0080 to U+009F */
+    }
 }
 
 /* Whether the NUL-terminated text s is UTF-8 */

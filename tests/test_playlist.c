@@ -292,5 +292,84 @@ int main(void) {
     g_shuffle = 0;
 
     pl_clear();
+    /* What is new in a folder: files neither listed nor taken out of the list before */
+    char live[640], old[800];
+    snprintf(live, sizeof(live), "%s", test_tmp("live"));
+    mkdir(live, 0700);
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%c.mp3", live, 'a' + i);
+        touch(path);
+    }
+    pl_clear();
+    g_shuffle = 0;
+    snprintf(path, sizeof(path), "%s/./", live);
+    CHECK(pl_add_path(path, 1, 0, 0) == 3 && g_pl_folders.n == 1 && !strcmp(g_pl_folders.dir[0].path, live) && g_pl_folders.dir[0].deep,
+          "a folder added is remembered");
+    pl_add_path(path, 0, 0, 0);
+    CHECK(g_pl_folders.n == 1 && g_pl_folders.dir[0].deep, "once, and still deep");
+    while (g_pl.n > 3) pl_remove(3);
+    CHECK(g_pl_folders.out_n == 0, "one of two entries for a file removed: it is not left out");
+    CHECK(pl_add_new(live, 1) == 0, "nothing is new yet");
+    pl_remove(1);
+    CHECK(g_pl_folders.out_n == 1 && pl_add_new(live, 1) == 0 && !strcmp(labels(), "a.mp3|c.mp3"), "a removed track stays out: %s", labels());
+    snprintf(path, sizeof(path), "%s/0 new.flac", live);
+    touch(path);
+    snprintf(old, sizeof(old), "%s/more", live);
+    mkdir(old, 0700);
+    snprintf(path, sizeof(path), "%s/more/d.mp3", live);
+    touch(path);
+    CHECK(pl_add_new(live, 0) == 1 && !strcmp(labels(), "a.mp3|c.mp3|0 new.flac"), "a new file goes to the end: %s", labels());
+    CHECK(pl_add_new(live, 1) == 1 && !strcmp(labels(), "a.mp3|c.mp3|0 new.flac|d.mp3"), "and one in a folder: %s", labels());
+
+    /* With shuffle on, new tracks come up later in the same round, never right next */
+    int next_kept = 1, all_once = 1;
+    for (int round = 0; round < 40; round++) {
+        pl_clear();
+        for (int i = 0; i < 6; i++) { snprintf(path, sizeof(path), "/m/%d.mp3", i); pl_append(path); }
+        g_shuffle = 1;
+        g_repeat = REPEAT_OFF;
+        g_pl.cur = 0;
+        pl_walk(1, 1, 1);
+        pl_walk(1, 1, 1);
+        int seen[10] = { 0 }, next = pl_walk(1, 1, 0), left = 0;
+        for (int k = 0; k <= g_pl.pos; k++) seen[g_pl.order[k]]++;
+        pl_add_new(live, 1);
+        if (pl_walk(1, 1, 0) != next || g_pl.n != 11) next_kept = 0;
+        for (int i; (i = pl_walk(1, 1, 1)) >= 0 && left < 20; left++) seen[i < 10 ? i : 0] += i < 10;
+        for (int i = 0; i < 10; i++) if (seen[i] != 1) all_once = 0;
+    }
+    CHECK(next_kept, "the next of the shuffle stays the next");
+    CHECK(all_once, "and each track, old or new, plays once");
+    g_shuffle = 0;
+
+    /* A renamed folder: the list, what is left out of it and the playing track follow */
+    pl_clear();
+    pl_add_path(live, 1, 0, 0);
+    pl_remove(pl_find(live) < 0 ? 1 : 0);
+    int had = g_pl.n;
+    snprintf(g_eng.trk.path, sizeof(g_eng.trk.path), "%s", g_pl.it[1].path);
+    g_pl.it[1].bad = 1;
+    char gone[900];
+    snprintf(gone, sizeof(gone), "%s", g_pl_folders.out[0]);
+    snprintf(old, sizeof(old), "%s 2", live);
+    CHECK(pl_renamed(live, old) == had && !strcmp(g_eng.trk.path, g_pl.it[1].path) && !strncmp(g_pl.it[1].path, old, strlen(old)) &&
+          !g_pl.it[1].bad && !strcmp(g_pl_folders.dir[0].path, old) && strcmp(g_pl_folders.out[0], gone), "a folder renamed");
+    snprintf(path, sizeof(path), "%s/new name.mp3", old);
+    snprintf(gone, sizeof(gone), "%s", g_pl.it[1].path);
+    CHECK(pl_renamed(gone, path) == 1 && !strcmp(g_pl.it[1].label, "new name") && !g_pl.it[1].probed, "a file renamed: '%s'", g_pl.it[1].label);
+    CHECK(pl_renamed(g_pl.it[0].path, path) == 0 && g_pl.n == had, "a name that is taken");
+    g_pl.it[1].probed = g_pl.it[1].bad = 1;
+    CHECK(pl_rewritten(path) == 1 && !g_pl.it[1].probed && !g_pl.it[1].bad && pl_rewritten("/none") == 0, "a file written anew");
+    snprintf(gone, sizeof(gone), "%s", g_pl_folders.out[0]);
+    pl_left_out_gone(gone);
+    CHECK(!pl_left_out(gone) && g_pl_folders.out_n == 0, "a file left out that is gone");
+    g_eng.trk.path[0] = '\0';
+    pl_clear();
+    CHECK(g_pl_folders.n == 0 && g_pl_folders.out_n == 0, "a new list has forgotten the folders");
+
+    /* A path is the same however it was typed */
+    char tidy[256];
+    pl_absolute("/m//a/./b/", tidy, sizeof(tidy));
+    CHECK(!strcmp(tidy, "/m/a/b"), "tidied: '%s'", tidy);
     return test_done("playlist");
 }

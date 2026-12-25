@@ -1,4 +1,4 @@
-/* The sound on its way out: volume, mute, ReplayGain and the 5-band equalizer */
+/* The sound on its way out: volume, mute, ReplayGain and the 10-band equalizer */
 #include "sound.h"
 
 /* Volume (0-100), mute and ReplayGain on or off, saved between runs */
@@ -6,15 +6,64 @@ int g_volume = 100;
 int g_muted;
 int g_replay_gain = 1;
 
-static const double EQ_FREQS[EQ_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
-const char *const EQ_LABELS[EQ_BANDS] = { "60 HZ", "250 HZ", "1 KHZ", "4 KHZ", "12 KHZ" };
+static const double EQ_FREQS[EQ_BANDS] = {
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+};
+const char *const EQ_LABELS[EQ_BANDS] = {
+    "31 HZ", "62 HZ", "125 HZ", "250 HZ", "500 HZ", "1 KHZ", "2 KHZ", "4 KHZ", "8 KHZ", "16 KHZ"
+};
 
 EqState g_eq = {
     .enabled = 1,
-    .gain_db = { 0, 0, 0, 0, 0 },
     .last_rate = 0,
     .dirty = 1
 };
+
+const EqPreset EQ_PRESET[EQ_PRESETS] = {
+    { "BASS",  { 5, 6, 5, 3, 1, 0, 0, 0, 1, 1 } },
+    { "ROCK",  { 4, 4, 3, 1, -1, -1, 1, 2, 4, 5 } },
+    { "VOCAL", { -3, -2, -1, 1, 3, 4, 3, 2, 0, -1 } },
+    { "ELEC",  { 5, 5, 3, 1, -1, -1, 1, 2, 3, 4 } }
+};
+
+void eq_set_band(int band, int gain_db) {
+    if (band < 0 || band >= EQ_BANDS) return;
+    g_eq.gain_db[band] = gain_db > 12 ? 12 : gain_db < -12 ? -12 : gain_db;
+    g_eq.dirty = 1;
+}
+
+void eq_set_all(const int *gain_db) {
+    for (int b = 0; b < EQ_BANDS; b++) eq_set_band(b, gain_db ? gain_db[b] : 0);
+}
+
+EqUser g_eq_user[EQ_USER];
+
+void eq_user_save(int slot) {
+    if (slot < 0 || slot >= EQ_USER) return;
+    memcpy(g_eq_user[slot].gain_db, g_eq.gain_db, sizeof(g_eq.gain_db));
+    g_eq_user[slot].set = 1;
+}
+
+int eq_user_load(int slot) {
+    if (slot < 0 || slot >= EQ_USER || !g_eq_user[slot].set) return 0;
+    eq_set_all(g_eq_user[slot].gain_db);
+    return 1;
+}
+
+int eq_is_set_to(const int *gain_db) {
+    return !memcmp(g_eq.gain_db, gain_db, sizeof(g_eq.gain_db));
+}
+
+void eq_set_old(const int old_db[EQ_OLD_BANDS]) {
+    static const double AT[EQ_OLD_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
+    for (int b = 0; b < EQ_BANDS; b++) {
+        double f = EQ_FREQS[b], db = old_db[f < AT[0] ? 0 : EQ_OLD_BANDS - 1];
+        for (int k = 0; k + 1 < EQ_OLD_BANDS; k++)
+            if (f >= AT[k] && f < AT[k + 1])
+                db = old_db[k] + (old_db[k + 1] - old_db[k]) * log(f / AT[k]) / log(AT[k + 1] / AT[k]);
+        eq_set_band(b, (int)lround(db));
+    }
+}
 
 void eq_reset(void) {
     for (int b = 0; b < EQ_BANDS; b++) {
@@ -31,21 +80,23 @@ static void eq_update_coeffs(int sample_rate) {
     for (int b = 0; b < EQ_BANDS; b++) {
         EqBiquad *eq = &g_eq.filters[b];
         int gain = g_eq.gain_db[b];
-        if (gain == 0) {
+        double f0 = EQ_FREQS[b];
+        /* A band the sample rate has no room for stays flat: moved down to where it would
+         * fit, it would pile onto the bands already there */
+        if (gain == 0 || f0 >= (double)sample_rate * 0.48) {
             eq->b0 = 1.0; eq->b1 = 0.0; eq->b2 = 0.0;
             eq->a1 = 0.0; eq->a2 = 0.0;
             eq->d1[0] = eq->d1[1] = 0.0;
             eq->d2[0] = eq->d2[1] = 0.0;
             continue;
         }
-        double f0 = EQ_FREQS[b];
-        if (f0 >= (double)sample_rate * 0.48) f0 = (double)sample_rate * 0.48;
         double w0 = 2.0 * M_PI * f0 / (double)sample_rate;
         double cos_w = cos(w0);
         double sin_w = sin(w0);
         double A = pow(10.0, (double)gain / 40.0);
-        double Q = 1.2;
-        double alpha = sin_w / (2.0 * Q);
+        /* An octave wide, the way to the next band; w0 / sin_w makes up for how the
+         * filter would narrow towards the top of the range and leave a hole there */
+        double alpha = sin_w * sinh(M_LN2 / 2.0 * w0 / sin_w);
 
         double b0 = 1.0 + alpha * A;
         double b1 = -2.0 * cos_w;

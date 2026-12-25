@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     char *path;
     PlCue *cue;        /* NULL but for a CUE sheet's track */
-    char label[100];   /* the file name, then "ARTIST - TITLE" once the tags are read */
+    char label[200];   /* the file name, then "ARTIST - TITLE" once the tags are read */
     int secs;          /* -1 until known */
     uint8_t probed;    /* the file has been looked into for tags and length */
     uint8_t bad;       /* it would not load: playback steps over it */
@@ -46,7 +46,21 @@ typedef struct {
     uint64_t rev;      /* bumped whenever items or their labels change */
 } Playlist;
 
+/* The folders the list was made from, and the files in them that it goes without: the
+ * tracks taken out of the list, and what the converter wrote. A new file in one of the
+ * folders is one that is neither listed nor among these. */
+typedef struct { char *path; int deep; } PlFolder;
+typedef struct {
+    PlFolder *dir;
+    int n, cap;
+    char **out;
+    int out_n, out_cap;
+    unsigned rev;      /* bumped whenever a folder comes or goes */
+    int unseen;        /* the list is from an earlier run: files may have come since */
+} PlFolders;
+
 extern Playlist g_pl;
+extern PlFolders g_pl_folders;
 extern int g_pl_open;
 
 void pl_clear(void);
@@ -59,6 +73,21 @@ void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_append_cue(const char *path, const PlCue *cue);
+/* Remember a folder of the list (deep: with those in it); leave a file in one out of it */
+void pl_folder(const char *path, int deep);
+void pl_leave_out(const char *path);
+int pl_left_out(const char *path);
+/* A file left out is gone: another of its name would be a new one */
+void pl_left_out_gone(const char *path);
+/* A file, or a folder, has another name now: the list follows, the playing track too.
+ * Returns how many items it was; 0 also when the new name is listed already. Takes the
+ * playback lock. */
+int pl_renamed(const char *from, const char *to);
+/* A listed file was written anew: its tags are read again. 0 when it is not listed. */
+int pl_rewritten(const char *path);
+/* Add what is new in a folder to the end of the list; returns how many tracks. A shuffle
+ * under way goes on, with them somewhere in what is left of it. */
+int pl_add_new(const char *dir, int deep);
 int cue_parse(const char *cue_path, CueEntry **out_entries, int *out_count);
 int pl_load(int i, Track *t, Track *playing);
 int pl_shares(int i, const Track *playing);

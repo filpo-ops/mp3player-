@@ -10,8 +10,13 @@
 extern int g_eq_open;
 extern int g_eq_sel_band;
 extern int g_eq_drag;
+/* SAVE was pressed: the slot picked next takes the bands as they are */
+extern int g_eq_saving;
 
 void gui_equalizer(void);
+/* Where a band's slider takes clicks, and the gain a height on it stands for */
+GuiRect eq_band_rect(int band);
+int eq_gain_at(int y);
 void gui_spectrum_panel(void);
 void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int paused);
 void gui_cover_panel(const Track *trk);

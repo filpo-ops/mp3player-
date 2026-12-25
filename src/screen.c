@@ -1,5 +1,6 @@
 /* The two frames the window shows: the full player and the mini bar, drawn from the playback state */
 #include "screen.h"
+#include "cjk.h"
 #include <stdarg.h>
 #include "pixel_art.h"
 #include "art.h"
@@ -365,16 +366,10 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
     char line[256] = "";
     if (sung >= 0) utf8_copy((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
     if (SMALL_W(line) > 364) {   /* too long even small: cut at a space on a UTF-8 boundary, with an ellipsis */
-        const char *p = line, *last_sp = NULL, *cut_p = line;
-        int cols = 0, limit = 364 / 6 - 3;
-        while (*p && cols < limit) {
-            if (*p == ' ') last_sp = p;
-            gui_utf8_next(&p);
-            cols++;
-            cut_p = p;
-        }
-        if (last_sp && last_sp > line + 20) cut_p = last_sp;
-        size_t pos = (size_t)(cut_p - line);
+        size_t pos = gui_fit(line, 364 - 3 * 6, 0), sp = pos;
+        while (sp > 0 && line[sp] != ' ') sp--;
+        if (sp > 20) pos = sp;
+        if (pos > sizeof(line) - 4) pos = sizeof(line) - 4;
         snprintf(line + pos, sizeof(line) - pos, "...");
     }
     char bar_title[320];
@@ -420,19 +415,28 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
 
 char g_tui_buf[8192];
 
+/* The columns a character takes in a terminal: two for Japanese, Chinese and Korean ones
+ * and for emoji, none for a mark on the one before */
+static int tui_columns(uint32_t cp) {
+    if ((cp >= 0x0300 && cp <= 0x036F) || cp == 0x3099 || cp == 0x309A || (cp >= 0x1160 && cp <= 0x11FF)) return 0;
+    return (cp >= 0x1100 && cp <= 0x115F) || cjk_width(cp) == CJK_SIZE || (cp >= 0x1F300 && cp <= 0x1FAFF) ? 2 : 1;
+}
+
 /* Sanitize untrusted UTF-8 text for terminal display: strips C0/C1 control codes
- * (blocking ANSI/OSC escape injection) and truncates cleanly on whole code points. */
-static void tui_sanitize(const char *src, char *out, size_t out_max, int max_cp) {
+ * (blocking ANSI/OSC escape injection) and truncates cleanly on whole code points, to
+ * max_cols columns. Returns the columns it takes. */
+static int tui_sanitize(const char *src, char *out, size_t out_max, int max_cols) {
     size_t n = 0;
-    int cp_count = 0;
+    int cols = 0;
     const uint8_t *p = (const uint8_t *)src;
-    while (*p && cp_count < max_cp && n + 1 < out_max) {
+    while (*p && n + 1 < out_max) {
         uint8_t c = *p;
         if (c < 0x80) {
             p++;
             if (c < 0x20 || c == 0x7F) continue; /* strip ESC, CR, LF, BEL, DEL, etc. */
+            if (cols + 1 > max_cols) break;
             out[n++] = (char)c;
-            cp_count++;
+            cols++;
             continue;
         }
         int extra = (c >= 0xC2 && c < 0xE0) ? 1 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xF0 && c < 0xF5) ? 3 : -1;
@@ -440,12 +444,15 @@ static void tui_sanitize(const char *src, char *out, size_t out_max, int max_cp)
         for (int k = 1; ok && k <= extra; k++) ok = (p[k] & 0xC0) == 0x80;
         if (ok && extra == 1 && c == 0xC2 && p[1] < 0xA0) { p += 2; continue; } /* C1 controls U+0080..U+009F */
         if (!ok) { p++; continue; }
-        if (n + (size_t)extra + 1 >= out_max) break;
+        const char *q = (const char *)p;
+        int w = tui_columns(gui_utf8_next(&q));
+        if (n + (size_t)extra + 1 >= out_max || cols + w > max_cols) break;
         for (int k = 0; k <= extra; k++) out[n++] = (char)p[k];
         p += extra + 1;
-        cp_count++;
+        cols += w;
     }
     out[n] = '\0';
+    return cols;
 }
 
 /* Readable ANSI terminal view for headless / SSH fallback (mode 3) */
@@ -585,12 +592,12 @@ void render_tui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         if (start < 0) start = 0;
         for (int i = start; i < start + rows && i < g_pl.n; i++) {
             char slbl[256], dur[16] = "--:--";
-            tui_sanitize(g_pl.it[i].label, slbl, sizeof(slbl), 58);
+            int cols = tui_sanitize(g_pl.it[i].label, slbl, sizeof(slbl), 58);
             if (g_pl.it[i].secs >= 0) fmt_time(dur, sizeof(dur), g_pl.it[i].secs);
             int is_cur = (i == g_pl.cur), is_sel = (i == focus);
-            TUI(" %s%3d. %-58s %s\033[0m\033[K\n",
+            TUI(" %s%3d. %s%*s %s\033[0m\033[K\n",
                 is_cur ? "\033[1;33m▶" : is_sel ? "\033[1;36m›" : "\033[37m ",
-                i + 1, slbl, dur);
+                i + 1, slbl, 58 - cols, "", dur);
         }
     } else if (g_lyrics.n > 0 && g_lyrics.synced) {
         int li = lyrics_at(&g_lyrics, file_seconds(trk, cur_frame, rate));

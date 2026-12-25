@@ -1,5 +1,6 @@
 /* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter, the lyrics and the keys */
 #include "panels.h"
+#include "cjk.h"
 #include "controls.h"
 #include "convert.h"
 #include "cover.h"
@@ -12,10 +13,25 @@
 int g_eq_open = 0;
 int g_eq_sel_band = 0;
 int g_eq_drag = -1;
+int g_eq_saving = 0;
+
+/* The sliders: the first one's middle, and the way from one to the next */
+#define EQ_X0   63
+#define EQ_STEP 66
+
+GuiRect eq_band_rect(int band) {
+    return (GuiRect)PANEL_RECT(EQ_X0 - 26 + band * EQ_STEP, 160, 52, 120);
+}
+
+int eq_gain_at(int y) {
+    int gain = (PANEL_Y + 222 - y) * 12 / 44;
+    return gain > 12 ? 12 : gain < -12 ? -12 : gain;
+}
+
 void gui_equalizer(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "5-BAND ACTIVE" : "BYPASSED");
+    gui_heading(ox + 24, oy + 140, 164, "EQUALIZER", g_eq.enabled ? "10 BANDS" : "BYPASSED");
 
     int push = gui_button(&R_EQ_BYPASS, g_eq.enabled ? &BTN_LIT : &BTN_DARK);
     gui_text(R_EQ_BYPASS.x + 8 + push, R_EQ_BYPASS.y + 4 + push, g_eq.enabled ? "EQ: ON" : "BYPASS", g_eq.enabled ? C_YELLOW : C_MUTED, 1);
@@ -23,11 +39,22 @@ void gui_equalizer(void) {
     push = gui_button(&R_EQ_FLAT, &BTN_DARK);
     gui_text(R_EQ_FLAT.x + 8 + push, R_EQ_FLAT.y + 4 + push, "FLAT", C_ICE, 1);
 
-    static const char *const PRESET_NAMES[4] = { "BASS", "ROCK", "VOCAL", "ELEC" };
-    for (int p = 0; p < 4; p++) {
-        push = gui_button(&R_EQ_PRESET[p], &BTN_DARK);
-        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(PRESET_NAMES[p], 1)) / 2 + push,
-                 R_EQ_PRESET[p].y + 4 + push, PRESET_NAMES[p], C_CYAN, 1);
+    /* The preset the bands stand at is lit; of the user's, an empty one is dim, and all
+     * of them wait in yellow for SAVE */
+    push = gui_button(&R_EQ_SAVE, g_eq_saving ? &BTN_YELLOW : &BTN_DARK);
+    gui_text(R_EQ_SAVE.x + (R_EQ_SAVE.w - TEXT_W("SAVE", 1)) / 2 + push, R_EQ_SAVE.y + 4 + push, "SAVE", g_eq_saving ? C_OUTLINE : C_LIME, 1);
+    for (int i = 0; i < EQ_USER; i++) {
+        const char name[3] = { 'M', (char)('1' + i), '\0' };
+        int set = g_eq_user[i].set;
+        push = gui_button(&R_EQ_USER[i], set && eq_is_set_to(g_eq_user[i].gain_db) ? &BTN_LIT : &BTN_DARK);
+        gui_text(R_EQ_USER[i].x + (R_EQ_USER[i].w - TEXT_W(name, 1)) / 2 + push, R_EQ_USER[i].y + 4 + push, name,
+                 g_eq_saving ? C_YELLOW : set ? C_CYAN : C_MUTED, 1);
+    }
+
+    for (int p = 0; p < EQ_PRESETS; p++) {
+        push = gui_button(&R_EQ_PRESET[p], eq_is_set_to(EQ_PRESET[p].gain_db) ? &BTN_LIT : &BTN_DARK);
+        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(EQ_PRESET[p].name, 1)) / 2 + push,
+                 R_EQ_PRESET[p].y + 4 + push, EQ_PRESET[p].name, C_CYAN, 1);
     }
 
     push = gui_button(&R_EQ_CLOSE, &BTN_DARK);
@@ -37,8 +64,8 @@ void gui_equalizer(void) {
     gui_line(ox + 30, oy + 222, ox + 690, oy + 222, C_SEG_OFF, 2);
 
     for (int b = 0; b < EQ_BANDS; b++) {
-        int cx = ox + 76 + b * 135;
-        GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+        int cx = ox + EQ_X0 + b * EQ_STEP;
+        GuiRect hit = eq_band_rect(b);
         int hover = gui_hover(&hit) || (g_eq_drag == b) || (g_eq_sel_band == b);
 
         gui_rect(cx - 2, oy + 172, 4, 100, C_OUTLINE);
@@ -244,27 +271,31 @@ void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int 
     }
 }
 
-/* Text broken at spaces over up to max_lines lines of width w (UTF-8 aware); returns the y below it */
+/* Text over up to max_lines lines of width w, broken at spaces, or beside a Japanese,
+ * Chinese or Korean character, which are written without; returns the y below it */
 static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int max_lines) {
-    int per_line = (w + 1) / 9;
-    if (per_line < 1) per_line = 1;
+    int step = 11;
+    for (const char *p = text; *p; ) if (cjk_width(gui_utf8_char(&p))) step = 13;
     for (int line = 0; line < max_lines && *text; line++) {
-        const char *p = text, *last_sp = NULL, *take_end = text;
-        int cols = 0;
-        while (*p && cols < per_line) {
-            if (*p == ' ') last_sp = p;
-            gui_utf8_next(&p);
-            cols++;
-            take_end = p;
+        const char *take_end = text + gui_fit(text, w, 1), *brk = NULL;
+        if (take_end == text) gui_utf8_char(&take_end);   /* always some, however narrow */
+        if (*take_end && line + 1 < max_lines) {
+            for (const char *p = text; p < take_end; ) {
+                const char *at = p;
+                int wide = cjk_width(gui_utf8_char(&p)) > 0;
+                if (*at == ' ' || (wide && at > text)) brk = at;
+                if (wide) brk = p;
+            }
+            if (*take_end == ' ') brk = take_end;
+            if (brk) take_end = brk;
         }
-        if (*p && last_sp && line + 1 < max_lines) take_end = last_sp;
         size_t bytes = (size_t)(take_end - text);
         char buf[256];
         if (bytes >= sizeof(buf)) bytes = sizeof(buf) - 1;
         memcpy(buf, text, bytes);
         buf[bytes] = '\0';
         gui_text(x, y, buf, col, 1);
-        y += 11;
+        y += step;
         text = take_end;
         while (*text == ' ') text++;
     }
@@ -362,12 +393,12 @@ void gui_converter(const Track *trk, unsigned tick) {
             for (const char *q = base; q < end; q++) if (*q == '.') dot = q;
             if (end - dot <= 5) end = dot; /* drop the extension */
             char name[80];
-            text_utf8((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
+            utf8_line((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
             int w = snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
             if (w > 0) n += ((size_t)w < sizeof(names) - n) ? (size_t)w : (sizeof(names) - n - 1);
             p += len + (p[len] == '\n');
         }
-        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 14 };
+        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 18 };
         gui_small(nx, oy + 164, names, C_CYAN);
         g_clip = FULL_CLIP;
     } else if (files) {
@@ -377,7 +408,7 @@ void gui_converter(const Track *trk, unsigned tick) {
         snprintf(buf, sizeof(buf), "%s  %s", trk->kind, size);
         int info_x = send - SMALL_W(buf);
         gui_small(info_x, oy + 164, buf, C_DIM);
-        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 14 };
+        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 18 };
         gui_text(sx, oy + 163, trk->title, C_WHITE, 1);
         g_clip = FULL_CLIP;
     } else {
@@ -436,14 +467,14 @@ void gui_converter(const Track *trk, unsigned tick) {
     if (out_path[0]) {
         const char *base = strrchr(out_path, '/'), *fname = base ? base + 1 : out_path;
         char name[100];
-        text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
+        utf8_line((const uint8_t *)fname, strlen(fname), name, sizeof(name));
         if (cv->state == CONV_DONE && cv->n_files > 1) {
             char first[110];
             snprintf(first, sizeof(first), "%s, ...", name);
             memcpy(name, first, sizeof(name) - 1);
             name[sizeof(name) - 1] = '\0';
         }
-        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 14 };
+        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 18 };
         gui_small(cx, oy + 246, name, C_CYAN);
         g_clip = FULL_CLIP;
     } else if (files && has_src && !busy) {
@@ -530,8 +561,8 @@ void gui_help(void) {
           { NULL, "IN THE EQUALIZER" },
           { "<- ->", "PICK A BAND" },
           { "UP DN", "RAISE / LOWER IT" },
-          { "F", "FLAT" },
-          { NULL, NULL } },
+          { "1-4 F", "PRESETS / FLAT" },
+          { "5-7 S", "YOUR OWN / SAVE ONE" } },
     };
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
