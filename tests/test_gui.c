@@ -78,6 +78,27 @@ int main(void) {
             }
     CHECK(inside > 200 && !outside, "two characters at 2x: %d pixels inside, %d outside", inside, outside);
 
+    /* Written apart, as a Mac names files, they are the same: Hangul letters, voiced kana */
+    static const struct { const char *apart, *whole; } SAME[] = {
+        { "\xE1\x84\x92\xE1\x85\xA1\xE1\x86\xAB", "\xED\x95\x9C" },          /* h + a + n */
+        { "\xE1\x84\x80\xE1\x85\xB3", "\xEA\xB7\xB8" },                      /* g + eu */
+        { "\xE3\x81\x8B\xE3\x82\x99", "\xE3\x81\x8C" },                      /* ka, voiced */
+        { "\xE3\x83\x8F\xE3\x82\x9A", "\xE3\x83\x91" },                      /* katakana pa */
+        { "\xE3\x83\x9B\xE3\x82\x99", "\xE3\x83\x9C" },                      /* katakana bo */
+        { "\xE3\x82\xA6\xE3\x82\x99", "\xE3\x83\xB4" },                      /* katakana vu */
+        { "\xE3\x81\xA8\xE3\x82\x99", "\xE3\x81\xA9" },                      /* do */
+    };
+    static uint8_t first[GUI_W * 40];
+    for (size_t i = 0; i < sizeof(SAME) / sizeof(SAME[0]); i++) {
+        memset(g_cover, 0, sizeof(g_cover));
+        gui_text(10, 10, SAME[i].apart, C_WHITE, 1);
+        memcpy(first, g_cover, sizeof(first));
+        memset(g_cover, 0, sizeof(g_cover));
+        gui_text(10, 10, SAME[i].whole, C_WHITE, 1);
+        CHECK(!memcmp(first, g_cover, sizeof(first)) && TEXT_W(SAME[i].apart, 1) == TEXT_W(SAME[i].whole, 1),
+              "%s written apart is drawn as %s", SAME[i].apart, SAME[i].whole);
+    }
+
     /* What fits stops at a whole character */
     CHECK(gui_fit(lucy, 47, 1) == 12 && gui_fit(lucy, 46, 1) == 9 && gui_fit(lucy, 5, 1) == 0, "gui_fit in kana");
     CHECK(gui_fit("Cafe\xCC\x81s", 35, 1) == 6 && gui_fit("Cafe", 23, 0) == 4 && gui_fit("", 9, 1) == 0, "gui_fit in letters");

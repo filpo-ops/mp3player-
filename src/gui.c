@@ -360,6 +360,22 @@ uint32_t gui_utf8_next(const char **p) {
     return cp;
 }
 
+/* Korean and Japanese written apart, as file names from a Mac are: the letters of a
+ * Hangul syllable, or a kana and its voicing mark. The one character a and b make, or 0. */
+static uint32_t cjk_compose(uint32_t a, uint32_t b) {
+    if (a >= 0x1100 && a <= 0x1112 && b >= 0x1161 && b <= 0x1175)
+        return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28;
+    if (a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b >= 0x11A8 && b <= 0x11C2) return a + (b - 0x11A7);
+    if (b != 0x3099 && b != 0x309A) return 0;
+    uint32_t kata = (a >= 0x30A1 && a <= 0x30FD) ? 0x60 : 0, h = a - kata;   /* as hiragana */
+    if (h >= 0x306F && h <= 0x307B && (h - 0x306F) % 3 == 0) return a + (b - 0x3098);   /* ha to ho: ba, pa */
+    if (b == 0x309A) return 0;
+    if ((h >= 0x304B && h <= 0x3061 && (h & 1)) || h == 0x3064 || h == 0x3066 || h == 0x3068) return a + 1;
+    if (h == 0x3046) return 0x3094 + kata;
+    if (h == 0x309D) return a + 1;
+    return 0;
+}
+
 /* Read one base code point plus an optional trailing combining diacritical mark (NFD) */
 static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
     *comb = 0;
@@ -368,7 +384,11 @@ static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
     while (**p) {
         const char *peek = *p;
         uint32_t next = gui_utf8_next(&peek);
-        if (next >= 0x0300 && next <= 0x036F) {
+        uint32_t made = (next >= 0x1161) ? cjk_compose(cp, next) : 0;
+        if (made) {
+            cp = made;
+            *p = peek;
+        } else if (next >= 0x0300 && next <= 0x036F) {
             if (!*comb) *comb = next;
             *p = peek;
         } else {
