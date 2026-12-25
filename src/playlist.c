@@ -980,7 +980,7 @@ static int pl_sort_cmp(const void *va, const void *vb) {
         c = name_cmp(path_base(a->it.path), path_base(b->it.path));
         if (!c && a->it.cue && b->it.cue) c = a->it.cue->start - b->it.cue->start;
     } else {
-        char aa[104], ta[104], ab[104], tb[104];
+        char aa[200], ta[200], ab[200], tb[200];   /* as long as a label */
         split_artist_title(&a->it, aa, sizeof(aa), ta, sizeof(ta));
         split_artist_title(&b->it, ab, sizeof(ab), tb, sizeof(tb));
         if (g_sort_key_mode == PL_SORT_ARTIST) {

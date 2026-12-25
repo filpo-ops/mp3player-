@@ -24,7 +24,7 @@ typedef struct {
 typedef struct {
     char *path;
     PlCue *cue;        /* NULL but for a CUE sheet's track */
-    char label[100];   /* the file name, then "ARTIST - TITLE" once the tags are read */
+    char label[200];   /* the file name, then "ARTIST - TITLE" once the tags are read */
     int secs;          /* -1 until known */
     uint8_t probed;    /* the file has been looked into for tags and length */
     uint8_t bad;       /* it would not load: playback steps over it */
