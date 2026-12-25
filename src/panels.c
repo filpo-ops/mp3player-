@@ -398,7 +398,7 @@ void gui_converter(const Track *trk, unsigned tick) {
             if (w > 0) n += ((size_t)w < sizeof(names) - n) ? (size_t)w : (sizeof(names) - n - 1);
             p += len + (p[len] == '\n');
         }
-        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 14 };
+        g_clip = (GuiRect){ nx, oy + 158, size_x - nx - 10, 18 };
         gui_small(nx, oy + 164, names, C_CYAN);
         g_clip = FULL_CLIP;
     } else if (files) {
@@ -408,7 +408,7 @@ void gui_converter(const Track *trk, unsigned tick) {
         snprintf(buf, sizeof(buf), "%s  %s", trk->kind, size);
         int info_x = send - SMALL_W(buf);
         gui_small(info_x, oy + 164, buf, C_DIM);
-        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 14 };
+        g_clip = (GuiRect){ sx, oy + 158, info_x - sx - 10, 18 };
         gui_text(sx, oy + 163, trk->title, C_WHITE, 1);
         g_clip = FULL_CLIP;
     } else {
@@ -474,7 +474,7 @@ void gui_converter(const Track *trk, unsigned tick) {
             memcpy(name, first, sizeof(name) - 1);
             name[sizeof(name) - 1] = '\0';
         }
-        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 14 };
+        g_clip = (GuiRect){ cx, oy + 241, info_x - cx - 12, 18 };
         gui_small(cx, oy + 246, name, C_CYAN);
         g_clip = FULL_CLIP;
     } else if (files && has_src && !busy) {

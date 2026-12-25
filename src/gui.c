@@ -969,12 +969,19 @@ static int gui_wide_glyph(int x, int y, uint32_t cp, uint32_t col, int scale) {
     return 1;
 }
 
-void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
+/* With wide 0, room is left for Japanese, Chinese and Korean characters but they are not drawn */
+static void text_run(int x, int y, const char *str, uint32_t col, int scale, int wide) {
     const char *p = str;
     uint32_t comb;
-    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 9) * scale)
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 9) * scale) {
+        if (!wide && cjk_width(cp)) continue;
         if (!gui_wide_glyph(x, y, cp, col, scale))
             gui_glyph(x, y, gui_font8_glyph(cp, comb), 8, col, scale);
+    }
+}
+
+void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
+    text_run(x, y, str, col, scale, 1);
 }
 
 void gui_small(int x, int y, const char *str, uint32_t col) {
@@ -999,10 +1006,12 @@ void gui_line(int x0, int y0, int x1, int y1, uint32_t col, int size) {
     }
 }
 
-/* Title text with the cyan / pink chromatic split from the wallpaper */
+/* Title text with the cyan / pink chromatic split from the wallpaper. The usual split
+ * of a pixel would fill the gaps between the strokes of Japanese, Chinese and Korean
+ * characters, so they go without it but for the moments it is wider. */
 void gui_text_glitch(int x, int y, const char *str, uint32_t col, int scale, int split) {
-    gui_text(x - split, y, str, C_CYAN, scale);
-    gui_text(x + split, y, str, C_PINK, scale);
+    text_run(x - split, y, str, C_CYAN, scale, split > 1);
+    text_run(x + split, y, str, C_PINK, scale, split > 1);
     gui_text(x, y, str, col, scale);
 }
 ButtonStyle BTN_DARK   = { 0x0A1230, 0x172A64, 0x2B4A8A, 0x060C24, 0x5470B0 };
