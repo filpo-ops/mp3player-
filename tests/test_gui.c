@@ -154,7 +154,7 @@ int main(void) {
     g_pl_open = 1;
     render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
     for (int i = 0; i < 3; i++) {
-        char num[8];
+        char num[16];
         snprintf(num, sizeof(num), " %d. ", i + 1);
         const char *row = strstr(strstr(g_tui_buf, "PLAYLIST"), num), *time = row ? strstr(row, "01:01") : NULL;
         CHECK(time && time - row == 4 + 58 + 1 + EXTRA[i], "row %d has its time at byte %d", i, time ? (int)(time - row) : -1);

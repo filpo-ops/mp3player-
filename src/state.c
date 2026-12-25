@@ -90,7 +90,7 @@ void state_save(const Track *trk, double position) {
     fprintf(f, "eq_on=%d\nreplaygain=%d\n", g_eq.enabled, g_replay_gain);
     put_gains(f, "eq_bands", g_eq.gain_db);
     for (int i = 0; i < EQ_USER; i++) {
-        char key[16];
+        char key[24];
         snprintf(key, sizeof(key), "eq_user%d", i + 1);
         if (g_eq_user[i].set) put_gains(f, key, g_eq_user[i].gain_db);
     }
