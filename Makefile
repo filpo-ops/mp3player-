@@ -50,13 +50,19 @@ fuzz: $(FUZZERS)
 build/fuzz/%: tests/fuzz/%.c $(filter-out src/main.c,$(SRCS)) $(wildcard src/*.h) | build/fuzz
 	$(FUZZ_CC) $(FUZZ_FLAGS) -pthread -Isrc -o $@ $< $(filter-out src/main.c,$(SRCS)) $(LDLIBS)
 
+# The tool that makes src/cjk_font.h; not part of the player
+build/cjkfont: tools/cjkfont.c | build
+	$(CC) $(CFLAGS) -o $@ $<
+
 install: mp3_player
 	install -Dm755 mp3_player "$(DESTDIR)$(PREFIX)/bin/mp3_player"
 	install -Dm644 mp3_player.desktop "$(DESTDIR)$(PREFIX)/share/applications/mp3_player.desktop"
+	install -Dm644 -t "$(DESTDIR)$(PREFIX)/share/licenses/mp3_player/fusion-pixel-font" licenses/fusion-pixel-font/*.txt
 
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mp3_player" \
 	      "$(DESTDIR)$(PREFIX)/share/applications/mp3_player.desktop"
+	rm -rf "$(DESTDIR)$(PREFIX)/share/licenses/mp3_player"
 
 build build/tests build/san build/san/tests build/fuzz:
 	mkdir -p $@
