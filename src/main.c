@@ -44,6 +44,7 @@
 #include "state.h"
 #include "tempo.h"
 #include "track.h"
+#include "watch.h"
 #include "writer.h"
 #include "x11.h"
 
@@ -583,12 +584,15 @@ int main(int argc, char *argv[]) {
                 if (osd_ms > timeout) timeout = osd_ms;
             }
         }
-        struct pollfd fds[6] = {
+        int watch_ms = watch_timeout();
+        if (watch_ms >= 0 && (timeout < 0 || watch_ms < timeout)) timeout = watch_ms;
+        struct pollfd fds[7] = {
             { gui_fd(&gui), POLLIN, 0 }, { g_eng.wake_fd[0], POLLIN, 0 }, { g_bus.fd, POLLIN, 0 },
-            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }, { ipc_fd(), POLLIN, 0 }
+            { picker.fd, POLLIN, 0 }, { g_conv.fd, POLLIN, 0 }, { ipc_fd(), POLLIN, 0 },
+            { watch_fd(), POLLIN, 0 }
         };
         pthread_mutex_unlock(&g_lock);
-        poll(fds, 6, timeout);
+        poll(fds, 7, timeout);
         if (g_suspend) {
             g_suspend = 0;
             gui_tui_suspend(&gui);
@@ -634,6 +638,9 @@ int main(int argc, char *argv[]) {
         if (g_eng.swaps) {
             g_eng.swaps = 0;
             pl_walk(1, 1, 1);
+            /* a track that joined the list just now may stand between the two */
+            for (int i = 0; i < g_pl.n && !pl_item_is(g_pl.cur, trk); i++)
+                if (pl_item_is(i, trk)) pl_set_cur(i);
         }
 
         const char *to_load = NULL;   /* a file to open, its folder becoming the list */
@@ -952,6 +959,22 @@ int main(int argc, char *argv[]) {
             g_open_uri_path[0] = '\0';
         }
 
+        /* New files in the list's folders. Without the lock, as it reads the disk; a renamed
+         * file's track goes on under its new name. */
+        if ((fds[6].revents & POLLIN) || watch_timeout() == 0) {
+            unsigned rev = (unsigned)g_pl.rev;
+            pthread_mutex_unlock(&g_lock);
+            int fresh = watch_poll();
+            pthread_mutex_lock(&g_lock);
+            if (fresh > 0) {
+                char note[32];
+                snprintf(note, sizeof(note), "%d NEW TRACK%s", fresh, fresh == 1 ? "" : "S");
+                osd_show(note);
+            }
+            if ((unsigned)g_pl.rev != rev) need_draw = 1;
+            if (g_eng.serial == seen_serial && !first_pass) snprintf(prev_track_path, sizeof(prev_track_path), "%s", trk->path);
+        }
+
         /* The sleep timer: as it goes off the sound fades out over 8 s, then pauses */
         now = now_seconds();
         if (g_eng.sleep_at > 0 && now >= g_eng.sleep_at) {
@@ -1114,6 +1137,7 @@ int main(int argc, char *argv[]) {
     state_save(trk, position);
     picker_cancel(&picker);
     conv_cancel(&g_conv);
+    watch_close();
     if (g_albumart.file_is_temp) unlink(g_albumart.file);
 
     ipc_close();
