@@ -118,6 +118,8 @@ static void test_gui_converter_parallel(void) {
     conv_choose(&cv, list);
     CHECK(cv.n_chosen == 4 && cv.use_files == 1, "conv_choose picked %d files", cv.n_chosen);
 
+    pl_clear();
+    pl_folder(dir, 0);
     Track dummy;
     memset(&dummy, 0, sizeof(dummy));
     conv_start(&cv, &dummy);
@@ -133,6 +135,9 @@ static void test_gui_converter_parallel(void) {
     CHECK(cv.n_ok == 4 && cv.n_failed == 0 && cv.cur == 4, "n_ok=%d n_failed=%d cur=%d", cv.n_ok, cv.n_failed, cv.cur);
     CHECK(conv_overall(&cv) == 1000, "final overall=%d", conv_overall(&cv));
     CHECK(cv.first_out[0] != '\0' && access(cv.first_out, F_OK) == 0, "first_out exists: %s", cv.first_out);
+    CHECK(g_pl_folders.out_n == 4 && pl_add_new(dir, 0) == 4 && pl_find(cv.first_out) < 0,
+          "of the folder's 8 files, the 4 converted ones are not new: %d left out, %d listed", g_pl_folders.out_n, g_pl.n);
+    pl_clear();
     free(cv.chosen);
 }
 
