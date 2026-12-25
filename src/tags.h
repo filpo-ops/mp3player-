@@ -4,7 +4,7 @@
 
 #include "common.h"
 
-/* Tags as written, in UTF-8, for the desktop (the GUI font only has ASCII), and
+/* Tags as written, in UTF-8, for the window and the desktop, and
  * where the embedded cover picture is */
 typedef struct {
     char title[256], artist[256], album[256];

@@ -9,7 +9,7 @@ in `src/`.
 The window is a frameless pixel-art player drawn by the program itself, with
 switchable color themes, 4 visualizers (32-band spectrum, stereo VU meters,
 waterfall spectrogram, Lissajous X-Y scope), an oscilloscope, a seven-segment
-clock, extended Unicode bitmap fonts, and procedurally drawn art.
+clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally drawn art.
 
 ## Features
 
@@ -24,6 +24,11 @@ clock, extended Unicode bitmap fonts, and procedurally drawn art.
   a "Play Next" queue, shuffle, repeat (off / all / one) and search. State, UI
   preferences, and per-file resume positions for long mixes/podcasts are saved
   between runs. SAVE writes out an M3U8 file.
+- **New music joins by itself:** the folders the list was made from are watched,
+  and files that are copied, moved or downloaded into them go to the end of the
+  list, also those that came while the player was not running. Tracks you took out
+  stay out, and so do files the converter writes. Renamed files keep their place;
+  deleted ones stay listed and are stepped over.
 - **CUE sheets:** an album ripped to one file plays as its tracks, with their
   names, and runs from one into the next without a seam. A folder's sheet
   stands in for the file it splits, so opening either gives the tracks.
@@ -35,8 +40,9 @@ clock, extended Unicode bitmap fonts, and procedurally drawn art.
   and join without gaps.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
-  curve, ReplayGain, a 10-band equalizer with four presets and three of your own, and a short fade-in after
-  seeks. A sound device that only takes 16 bits gets TPDF dither.
+  curve, ReplayGain, a 10-band equalizer with four presets and three of your own,
+  and a short fade-in after seeks. A sound device that only takes 16 bits gets
+  TPDF dither.
 - **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
 - **Lyrics:** synced (LRC) or plain, from a `song.lrc` beside `song.mp3` or from
@@ -144,12 +150,25 @@ pauses at the start of the next one, so play carries on from there. The A-B
 loop's ends show on the seek bar; it ends with the track. A speed other than 1x
 is shown in the title bar too, and the desktop's media controls can set it.
 
+## Font
+
+The Japanese, Chinese and Korean characters are those of
+[Fusion Pixel Font](https://github.com/TakWolf/fusion-pixel-font) (12 px,
+monospaced, Japanese shapes), under the SIL Open Font License 1.1; its licence
+and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
+`src/cjk_font.h` is that font as C data, written by `tools/cjkfont.c`
+(`make build/cjkfont`). It makes the program about 0.8 MB larger.
+
 ## Limitations
 
 - MP3 means Layer III: Layer I and II files are not supported. The converter
   reads Ogg Vorbis and Ogg Opus but does not write them.
-- The bitmap pixel font covers ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
-  and common symbols; other scripts (e.g. CJK) render as a placeholder box.
+- The bitmap pixel fonts cover ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
+  common symbols, Japanese, Chinese and Korean; other scripts (e.g. Arabic, Thai,
+  emoji) render as a placeholder box. Characters that Chinese and Japanese write
+  differently have their Japanese shape.
+- Folders on network drives are not watched for what other computers put there;
+  that shows up the next time the player starts.
 - The MP3 encoder supports CBR and VBR (`V0` to `V9`) with Bark-domain
   psychoacoustic masking and per-granule M/S stereo evaluation, though its
   psychoacoustic model is still simpler than LAME's.
