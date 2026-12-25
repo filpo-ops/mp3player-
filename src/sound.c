@@ -48,15 +48,16 @@ static void eq_update_coeffs(int sample_rate) {
     for (int b = 0; b < EQ_BANDS; b++) {
         EqBiquad *eq = &g_eq.filters[b];
         int gain = g_eq.gain_db[b];
-        if (gain == 0) {
+        double f0 = EQ_FREQS[b];
+        /* A band the sample rate has no room for stays flat: moved down to where it would
+         * fit, it would pile onto the bands already there */
+        if (gain == 0 || f0 >= (double)sample_rate * 0.48) {
             eq->b0 = 1.0; eq->b1 = 0.0; eq->b2 = 0.0;
             eq->a1 = 0.0; eq->a2 = 0.0;
             eq->d1[0] = eq->d1[1] = 0.0;
             eq->d2[0] = eq->d2[1] = 0.0;
             continue;
         }
-        double f0 = EQ_FREQS[b];
-        if (f0 >= (double)sample_rate * 0.48) f0 = (double)sample_rate * 0.48;
         double w0 = 2.0 * M_PI * f0 / (double)sample_rate;
         double cos_w = cos(w0);
         double sin_w = sin(w0);

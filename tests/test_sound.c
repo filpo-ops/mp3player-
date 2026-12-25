@@ -92,6 +92,15 @@ int main(void) {
     CHECK(fabs(db) < 0.3, "EQ at 1 kHz moves 60 Hz by %.2f dB", db);
     g_eq.gain_db[2] = 0;
 
+    /* A band above what the sample rate can carry does nothing, at its edge either */
+    eq_set_band(EQ_BANDS - 1, 12);
+    eq_reset();
+    sine(ref, 8000, 3700, 0.25);
+    memcpy(pcm, ref, sizeof(int32_t) * 8000);
+    eq_process(pcm, 8000, 1, 8000);
+    CHECK(!memcmp(pcm, ref, sizeof(int32_t) * 8000), "the top band changes sound at 8 kHz");
+    eq_set_all(NULL);
+
     /* The sink: 24-bit samples go out as 32-bit words with nothing lost */
     sine(ref, n, 997, 0.9);
     ref[0] = 8388607;
