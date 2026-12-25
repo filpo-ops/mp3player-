@@ -29,7 +29,15 @@ extern int g_replay_gain;
 extern const char *const EQ_LABELS[EQ_BANDS];
 extern EqState g_eq;
 
+/* The built-in presets, in the order of their buttons */
+#define EQ_PRESETS 4
+typedef struct { const char *name; int gain_db[EQ_BANDS]; } EqPreset;
+extern const EqPreset EQ_PRESET[EQ_PRESETS];
+
 void eq_reset(void);
+/* Set one band, held to -12..12 dB; or all of them, from EQ_BANDS gains (NULL: flat) */
+void eq_set_band(int band, int gain_db);
+void eq_set_all(const int *gain_db);
 /* Linear gain factor for ReplayGain, capped at +6 dB and peak-limited against clipping */
 float replay_gain_factor(float gain_db, int has_peak, float peak);
 /* Unified double-precision DSP chain: EQ -> ReplayGain/volume -> soft limiter -> 24-bit PCM */

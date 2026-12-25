@@ -12,6 +12,20 @@
 int g_eq_open = 0;
 int g_eq_sel_band = 0;
 int g_eq_drag = -1;
+
+/* The sliders: the first one's middle, and the way from one to the next */
+#define EQ_X0   76
+#define EQ_STEP 135
+
+GuiRect eq_band_rect(int band) {
+    return (GuiRect)PANEL_RECT(EQ_X0 - 26 + band * EQ_STEP, 160, 52, 120);
+}
+
+int eq_gain_at(int y) {
+    int gain = (PANEL_Y + 222 - y) * 12 / 44;
+    return gain > 12 ? 12 : gain < -12 ? -12 : gain;
+}
+
 void gui_equalizer(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
@@ -23,11 +37,10 @@ void gui_equalizer(void) {
     push = gui_button(&R_EQ_FLAT, &BTN_DARK);
     gui_text(R_EQ_FLAT.x + 8 + push, R_EQ_FLAT.y + 4 + push, "FLAT", C_ICE, 1);
 
-    static const char *const PRESET_NAMES[4] = { "BASS", "ROCK", "VOCAL", "ELEC" };
-    for (int p = 0; p < 4; p++) {
+    for (int p = 0; p < EQ_PRESETS; p++) {
         push = gui_button(&R_EQ_PRESET[p], &BTN_DARK);
-        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(PRESET_NAMES[p], 1)) / 2 + push,
-                 R_EQ_PRESET[p].y + 4 + push, PRESET_NAMES[p], C_CYAN, 1);
+        gui_text(R_EQ_PRESET[p].x + (R_EQ_PRESET[p].w - TEXT_W(EQ_PRESET[p].name, 1)) / 2 + push,
+                 R_EQ_PRESET[p].y + 4 + push, EQ_PRESET[p].name, C_CYAN, 1);
     }
 
     push = gui_button(&R_EQ_CLOSE, &BTN_DARK);
@@ -37,8 +50,8 @@ void gui_equalizer(void) {
     gui_line(ox + 30, oy + 222, ox + 690, oy + 222, C_SEG_OFF, 2);
 
     for (int b = 0; b < EQ_BANDS; b++) {
-        int cx = ox + 76 + b * 135;
-        GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+        int cx = ox + EQ_X0 + b * EQ_STEP;
+        GuiRect hit = eq_band_rect(b);
         int hover = gui_hover(&hit) || (g_eq_drag == b) || (g_eq_sel_band == b);
 
         gui_rect(cx - 2, oy + 172, 4, 100, C_OUTLINE);

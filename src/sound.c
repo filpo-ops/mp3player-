@@ -16,6 +16,23 @@ EqState g_eq = {
     .dirty = 1
 };
 
+const EqPreset EQ_PRESET[EQ_PRESETS] = {
+    { "BASS",  { 6, 3, 0, 0, 1 } },
+    { "ROCK",  { 4, 2, -1, 2, 5 } },
+    { "VOCAL", { -2, 1, 4, 2, -1 } },
+    { "ELEC",  { 5, 3, -1, 2, 4 } }
+};
+
+void eq_set_band(int band, int gain_db) {
+    if (band < 0 || band >= EQ_BANDS) return;
+    g_eq.gain_db[band] = gain_db > 12 ? 12 : gain_db < -12 ? -12 : gain_db;
+    g_eq.dirty = 1;
+}
+
+void eq_set_all(const int *gain_db) {
+    for (int b = 0; b < EQ_BANDS; b++) eq_set_band(b, gain_db ? gain_db[b] : 0);
+}
+
 void eq_reset(void) {
     for (int b = 0; b < EQ_BANDS; b++) {
         g_eq.filters[b].d1[0] = g_eq.filters[b].d1[1] = 0.0;

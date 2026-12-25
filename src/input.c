@@ -98,13 +98,9 @@ int handle_mouse_click(int button, int mx, int my) {
         /* Over the equalizer the wheel raises or lowers the band under the pointer, 1 dB a notch */
         if (!g_bar_mode && g_eq_open && in_rect(&R_EQ_PANEL, mx, my)) {
             for (int b = 0; b < EQ_BANDS; b++) {
-                GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+                GuiRect hit = eq_band_rect(b);
                 if (!in_rect(&hit, mx, my)) continue;
-                int gain = g_eq.gain_db[b] + (button == 4 ? 1 : -1);
-                if (gain >= -12 && gain <= 12) {
-                    g_eq.gain_db[b] = gain;
-                    g_eq.dirty = 1;
-                }
+                eq_set_band(b, g_eq.gain_db[b] + (button == 4 ? 1 : -1));
                 g_eq_sel_band = b;
             }
             return 1;
@@ -234,32 +230,13 @@ int handle_mouse_click(int button, int mx, int my) {
     if (g_eq_open) {
         if (in_rect(&R_EQ_CLOSE, mx, my))  { g_eq_open = 0; return 1; }
         if (in_rect(&R_EQ_BYPASS, mx, my)) { g_eq.enabled = !g_eq.enabled; return 1; }
-        if (in_rect(&R_EQ_FLAT, mx, my)) {
-            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
-            g_eq.dirty = 1;
-            return 1;
-        }
-        for (int p = 0; p < 4; p++) {
-            if (in_rect(&R_EQ_PRESET[p], mx, my)) {
-                static const int PRESETS[4][5] = {
-                    { 6, 3, 0, 0, 1 },    /* Bass */
-                    { 4, 2, -1, 2, 5 },   /* Rock */
-                    { -2, 1, 4, 2, -1 },  /* Vocal */
-                    { 5, 3, -1, 2, 4 }    /* Elec */
-                };
-                for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = PRESETS[p][b];
-                g_eq.dirty = 1;
-                return 1;
-            }
-        }
+        if (in_rect(&R_EQ_FLAT, mx, my)) { eq_set_all(NULL); return 1; }
+        for (int p = 0; p < EQ_PRESETS; p++)
+            if (in_rect(&R_EQ_PRESET[p], mx, my)) { eq_set_all(EQ_PRESET[p].gain_db); return 1; }
         for (int b = 0; b < EQ_BANDS; b++) {
-            GuiRect hit = PANEL_RECT(50 + b * 135, 160, 52, 120);
+            GuiRect hit = eq_band_rect(b);
             if (in_rect(&hit, mx, my)) {
-                int gain = (PANEL_Y + 222 - my) * 12 / 44;
-                if (gain > 12) gain = 12;
-                if (gain < -12) gain = -12;
-                g_eq.gain_db[b] = gain;
-                g_eq.dirty = 1;
+                eq_set_band(b, eq_gain_at(my));
                 g_eq_drag = b;
                 g_eq_sel_band = b;
                 return 1;
@@ -366,15 +343,8 @@ void handle_drag(int held) {
         else g_fb_bar_drag = 0;
     }
     if (g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
-        if (held) {
-            int gain = (PANEL_Y + 222 - g_mouse_y) * 12 / 44;
-            if (gain > 12) gain = 12;
-            if (gain < -12) gain = -12;
-            g_eq.gain_db[g_eq_drag] = gain;
-            g_eq.dirty = 1;
-        } else {
-            g_eq_drag = -1;
-        }
+        if (held) eq_set_band(g_eq_drag, eq_gain_at(g_mouse_y));
+        else      g_eq_drag = -1;
     }
 }
 
@@ -591,28 +561,11 @@ void handle_key(uint32_t key) {
         if (key == 0xFF1B) { g_eq_open = 0; return; }
         if (key == 0xFF51) { if (g_eq_sel_band > 0) g_eq_sel_band--; return; }
         if (key == 0xFF53) { if (g_eq_sel_band + 1 < EQ_BANDS) g_eq_sel_band++; return; }
-        if (key == 0xFF52) {
-            if (g_eq.gain_db[g_eq_sel_band] < 12) { g_eq.gain_db[g_eq_sel_band]++; g_eq.dirty = 1; }
-            return;
-        }
-        if (key == 0xFF54) {
-            if (g_eq.gain_db[g_eq_sel_band] > -12) { g_eq.gain_db[g_eq_sel_band]--; g_eq.dirty = 1; }
-            return;
-        }
-        if (key == 'f' || key == 'F') {
-            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = 0;
-            g_eq.dirty = 1;
-            return;
-        }
+        if (key == 0xFF52) { eq_set_band(g_eq_sel_band, g_eq.gain_db[g_eq_sel_band] + 1); return; }
+        if (key == 0xFF54) { eq_set_band(g_eq_sel_band, g_eq.gain_db[g_eq_sel_band] - 1); return; }
+        if (key == 'f' || key == 'F') { eq_set_all(NULL); return; }
         if (key == 'b' || key == 'B') { g_eq.enabled = !g_eq.enabled; return; }
-        if (key >= '1' && key <= '4') {
-            static const int PRESETS[4][5] = {
-                { 6, 3, 0, 0, 1 }, { 4, 2, -1, 2, 5 }, { -2, 1, 4, 2, -1 }, { 5, 3, -1, 2, 4 }
-            };
-            for (int b = 0; b < EQ_BANDS; b++) g_eq.gain_db[b] = PRESETS[key - '1'][b];
-            g_eq.dirty = 1;
-            return;
-        }
+        if (key >= '1' && key < '1' + EQ_PRESETS) { eq_set_all(EQ_PRESET[key - '1'].gain_db); return; }
     }
 
     switch (key) {
