@@ -89,6 +89,11 @@ void state_save(const Track *trk, double position) {
     fprintf(f, "crossfade=%d\nspeed=%d\n", g_eng.xfade, g_eng.speed_step);
     fprintf(f, "eq_on=%d\nreplaygain=%d\n", g_eq.enabled, g_replay_gain);
     put_gains(f, "eq_bands", g_eq.gain_db);
+    for (int i = 0; i < EQ_USER; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "eq_user%d", i + 1);
+        if (g_eq_user[i].set) put_gains(f, key, g_eq_user[i].gain_db);
+    }
     fprintf(f, "bar_mode=%d\nbig_cover=%d\ntheme=%s\nviz=%s\n",
             g_bar_mode ? 1 : 0, g_albumart.show_big ? 1 : 0,
             GUI_THEMES[g_theme_idx].key, VIZ_KEY[g_viz_mode]);
@@ -214,6 +219,13 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
             int gains[EQ_BANDS], n = get_gains(val, gains);
             if (n == EQ_BANDS)          eq_set_all(gains);
             else if (n == EQ_OLD_BANDS) eq_set_old(gains);   /* from before there were ten */
+        }
+        else if (!strncmp(line, "eq_user", 7)) {
+            int slot = atoi(line + 7) - 1, gains[EQ_BANDS];
+            if (slot >= 0 && slot < EQ_USER && get_gains(val, gains) == EQ_BANDS) {
+                memcpy(g_eq_user[slot].gain_db, gains, sizeof(gains));
+                g_eq_user[slot].set = 1;
+            }
         }
         else if (!strcmp(line, "repeat"))
             for (int i = 0; i < 3; i++)

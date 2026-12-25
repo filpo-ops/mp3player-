@@ -35,10 +35,20 @@ extern EqState g_eq;
 typedef struct { const char *name; int gain_db[EQ_BANDS]; } EqPreset;
 extern const EqPreset EQ_PRESET[EQ_PRESETS];
 
+/* The user's own presets: M1 to M3, empty until saved to */
+#define EQ_USER 3
+typedef struct { int set; int gain_db[EQ_BANDS]; } EqUser;
+extern EqUser g_eq_user[EQ_USER];
+
 void eq_reset(void);
 /* Set one band, held to -12..12 dB; or all of them, from EQ_BANDS gains (NULL: flat) */
 void eq_set_band(int band, int gain_db);
 void eq_set_all(const int *gain_db);
+/* Keep the bands as they stand in the user's preset slot; set them from it (0: it is empty) */
+void eq_user_save(int slot);
+int eq_user_load(int slot);
+/* Are the bands set to exactly these gains? */
+int eq_is_set_to(const int *gain_db);
 /* The bands from the gains of the 5-band equalizer: the same curve, read at ten places */
 void eq_set_old(const int old_db[EQ_OLD_BANDS]);
 /* Linear gain factor for ReplayGain, capped at +6 dB and peak-limited against clipping */

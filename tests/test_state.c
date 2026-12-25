@@ -28,6 +28,7 @@ int main(void) {
     g_eq.gain_db[0] = 5;
     g_eq.gain_db[2] = -4;
     g_eq.gain_db[9] = 9;
+    eq_user_save(1);
     g_replay_gain = RG_ALBUM;
     g_eng.speed_step = 2;
     g_bar_mode = 1;
@@ -50,6 +51,7 @@ int main(void) {
     g_viz_mode = VIZ_SPECTRUM;
     g_win_pos_valid = 0; g_win_x = 0; g_win_y = 0;
     memset(g_eq.gain_db, 0, sizeof(g_eq.gain_db));
+    memset(g_eq_user, 0, sizeof(g_eq_user));
 
     char file[1024];
     double pos = -1.0;
@@ -82,6 +84,11 @@ int main(void) {
     g_viz_mode = VIZ_SPECTRUM;
     CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[9] == 9,
           "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[9]);
+    CHECK(g_eq_user[1].set && eq_is_set_to(g_eq_user[1].gain_db) && !g_eq_user[0].set && !g_eq_user[2].set,
+          "the user's preset came back, in its slot only");
+    eq_set_all(NULL);
+    CHECK(!eq_user_load(0) && eq_is_set_to((int[EQ_BANDS]){ 0 }), "an empty slot changes nothing");
+    CHECK(eq_user_load(1) && g_eq.gain_db[9] == 9, "and the saved one sets the bands");
     CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].path, "/music/a.mp3") && !strcmp(g_pl.it[1].path, "/music/b.flac"),
           "pl_load_saved restored %d items", g_pl.n);
 

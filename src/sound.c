@@ -36,6 +36,24 @@ void eq_set_all(const int *gain_db) {
     for (int b = 0; b < EQ_BANDS; b++) eq_set_band(b, gain_db ? gain_db[b] : 0);
 }
 
+EqUser g_eq_user[EQ_USER];
+
+void eq_user_save(int slot) {
+    if (slot < 0 || slot >= EQ_USER) return;
+    memcpy(g_eq_user[slot].gain_db, g_eq.gain_db, sizeof(g_eq.gain_db));
+    g_eq_user[slot].set = 1;
+}
+
+int eq_user_load(int slot) {
+    if (slot < 0 || slot >= EQ_USER || !g_eq_user[slot].set) return 0;
+    eq_set_all(g_eq_user[slot].gain_db);
+    return 1;
+}
+
+int eq_is_set_to(const int *gain_db) {
+    return !memcmp(g_eq.gain_db, gain_db, sizeof(g_eq.gain_db));
+}
+
 void eq_set_old(const int old_db[EQ_OLD_BANDS]) {
     static const double AT[EQ_OLD_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
     for (int b = 0; b < EQ_BANDS; b++) {
