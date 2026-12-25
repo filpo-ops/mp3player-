@@ -42,6 +42,8 @@ typedef struct {
 uint32_t id3_size(const uint8_t *p, int syncsafe);
 void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max);
 void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max);
+/* The same as one line of text: line breaks and other control characters become spaces */
+void utf8_line(const uint8_t *p, size_t len, char *out, size_t out_max);
 int utf8_ok(const char *s);
 int latin1_utf8(const char *in, char *out, size_t max);
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max, char *title, size_t title_max, ExtraTags *x);

@@ -868,16 +868,19 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
         snprintf(t.kind, sizeof(t.kind), "%s L3", !t.first_hdr.lsf ? "MPEG-1" : t.first_hdr.version == 2 ? "MPEG-2" : "MPEG-2.5");
     }
 
-    /* Header text: the tags, or the file name without its extension */
-    if (t.song[0] && t.artist[0]) snprintf(t.title, sizeof(t.title), "%s - %s", t.artist, t.song);
-    else if (t.song[0])           snprintf(t.title, sizeof(t.title), "%s", t.song);
-    else {
+    /* Header text, in UTF-8: the tags, or the file name without its extension */
+    const char *song = t.tags.title[0] ? t.tags.title : t.song, *artist = t.tags.artist[0] ? t.tags.artist : t.artist;
+    if (song[0]) {
+        char both[sizeof(t.tags.title) + sizeof(t.tags.artist) + 4];
+        snprintf(both, sizeof(both), "%s%s%s", artist, artist[0] ? " - " : "", song);
+        utf8_line((const uint8_t *)both, strlen(both), t.title, sizeof(t.title));
+    } else {
         const char *name = strrchr(path, '/');
         name = name ? name + 1 : path;
         const char *dot = strrchr(name, '.');
         size_t len = strlen(name);
         if (dot && dot != name && strlen(dot) <= 5) len = (size_t)(dot - name);
-        text_utf8((const uint8_t *)name, len, t.title, sizeof(t.title));
+        utf8_line((const uint8_t *)name, len, t.title, sizeof(t.title));
     }
     if (t.tags.has_replay_gain) {
         t.replay_gain = t.tags.replay_gain;

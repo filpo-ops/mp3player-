@@ -104,6 +104,14 @@ void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max) {
     out[n] = '\0';
 }
 
+void utf8_line(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    utf8_copy(p, len, out, out_max);
+    for (uint8_t *c = (uint8_t *)out; *c; c++) {
+        if (*c < 32 || *c == 127) *c = ' ';
+        else if (*c == 0xC2 && c[1] < 0xA0) { c[0] = c[1] = ' '; c++; }   /* U+0080 to U+009F */
+    }
+}
+
 /* Whether the NUL-terminated text s is UTF-8 */
 int utf8_ok(const char *s) {
     for (const uint8_t *p = (const uint8_t *)s; *p; ) {

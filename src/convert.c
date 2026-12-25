@@ -549,7 +549,7 @@ static void conv_gui_progress(void *ctx, int idx, int done_files, int n_files,
         } else {
             const char *base = strrchr(it->in_path, '/'), *fname = base ? base + 1 : it->in_path;
             char name[64];
-            text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
+            utf8_line((const uint8_t *)fname, strlen(fname), name, sizeof(name));
             dprintf(job->wfd, "X %s: %s\n", name, it->err);
         }
         if (overall_permille != job->last_reported_pm) {

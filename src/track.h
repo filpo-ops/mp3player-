@@ -17,7 +17,7 @@ typedef struct { size_t offset; uint64_t first; } FlacSeek;
 typedef struct {
     int format;                  /* FMT_* */
     char path[1024];
-    char title[168];             /* "ARTIST - TITLE" for the header */
+    char title[168];             /* "ARTIST - TITLE" for the header, UTF-8 */
     char artist[64], song[100];  /* tags, carried over by the converter */
     char kind[24];               /* header chip, e.g. "FLAC 16-BIT" */
     uint8_t *buf;                /* the file (mmap'd when mapped != 0, else malloc'd) */

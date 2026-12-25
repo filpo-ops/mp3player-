@@ -1,6 +1,9 @@
 /* The Japanese, Chinese and Korean font: what it has, and that the lookup finds the right glyph */
 #include "test.h"
 #include "cjk.h"
+#include "mp3dec.h"
+#include "tags.h"
+#include "track.h"
 
 static int same(uint32_t cp, const char *const want[CJK_SIZE]) {
     uint16_t rows[CJK_SIZE];
@@ -48,5 +51,21 @@ int main(void) {
     static const uint32_t NONE[] = { 0, 'A', 0x2FFF, 0x3031, 0xD7A4, 0xE000, 0xFFFD, 0xFFFF, 0x20000, 0x10FFFF, 0xFFFFFFFF };
     for (size_t i = 0; i < sizeof(NONE) / sizeof(NONE[0]); i++)
         CHECK(!cjk_glyph(NONE[i], rows) && !cjk_width(NONE[i]), "U+%04X is not in the font", NONE[i]);
+    /* A file without tags shows its name as it is */
+    init_dsp_tables();
+    const char *path = test_tmp("\xE5\xA4\x9C\xE3\x81\xAB.mp3");
+    uint8_t *buf = (uint8_t *)malloc(1 << 20);
+    FILE *in = fopen("tests/data/tones_44.mp3", "rb"), *to = fopen(path, "wb");
+    if (buf && in && to) fwrite(buf, 1, fread(buf, 1, 1 << 20, in), to);
+    if (in) fclose(in);
+    if (to) fclose(to);
+    free(buf);
+    static Track t;
+    CHECK(load_track(path, &t) && !strcmp(t.title, "\xE5\xA4\x9C\xE3\x81\xAB"), "untagged file: '%s'", t.title);
+    track_free(&t);
+
+    char line[16];
+    utf8_line((const uint8_t *)"a\nb\x1B[\xC2\x9B\xE4\xB8\xAD\x7F\xFF", 13, line, sizeof(line));
+    CHECK(!strcmp(line, "a b [  \xE4\xB8\xAD ?"), "control characters become spaces: '%s'", line);
     return test_done("cjk");
 }

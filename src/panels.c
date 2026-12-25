@@ -393,7 +393,7 @@ void gui_converter(const Track *trk, unsigned tick) {
             for (const char *q = base; q < end; q++) if (*q == '.') dot = q;
             if (end - dot <= 5) end = dot; /* drop the extension */
             char name[80];
-            text_utf8((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
+            utf8_line((const uint8_t *)base, (size_t)(end - base), name, sizeof(name));
             int w = snprintf(names + n, sizeof(names) - n, "%s%s", n ? ", " : "", name);
             if (w > 0) n += ((size_t)w < sizeof(names) - n) ? (size_t)w : (sizeof(names) - n - 1);
             p += len + (p[len] == '\n');
@@ -467,7 +467,7 @@ void gui_converter(const Track *trk, unsigned tick) {
     if (out_path[0]) {
         const char *base = strrchr(out_path, '/'), *fname = base ? base + 1 : out_path;
         char name[100];
-        text_utf8((const uint8_t *)fname, strlen(fname), name, sizeof(name));
+        utf8_line((const uint8_t *)fname, strlen(fname), name, sizeof(name));
         if (cv->state == CONV_DONE && cv->n_files > 1) {
             char first[110];
             snprintf(first, sizeof(first), "%s, ...", name);
