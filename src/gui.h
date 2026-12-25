@@ -86,6 +86,8 @@ typedef struct { int x, y, w, h; } GuiRect;
 int gui_text_w(const char *str, int scale);
 int gui_small_w(const char *str);
 uint32_t gui_utf8_next(const char **p);
+/* The next character as it is drawn, with the marks and letters that go into it */
+uint32_t gui_utf8_char(const char **p);
 /* How much of str, in bytes and whole characters, fits in w pixels: at a scale of the
  * big font, or with scale 0 in the small one */
 size_t gui_fit(const char *str, int w, int scale);

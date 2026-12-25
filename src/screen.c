@@ -365,16 +365,10 @@ void render_bar_frame(const Mp3Decoder *dec, const Track *trk, int cur_frame, in
     char line[256] = "";
     if (sung >= 0) utf8_copy((const uint8_t *)g_lyrics.line[sung].text, strlen(g_lyrics.line[sung].text), line, sizeof(line));
     if (SMALL_W(line) > 364) {   /* too long even small: cut at a space on a UTF-8 boundary, with an ellipsis */
-        const char *p = line, *last_sp = NULL, *cut_p = line;
-        int cols = 0, limit = 364 / 6 - 3;
-        while (*p && cols < limit) {
-            if (*p == ' ') last_sp = p;
-            gui_utf8_next(&p);
-            cols++;
-            cut_p = p;
-        }
-        if (last_sp && last_sp > line + 20) cut_p = last_sp;
-        size_t pos = (size_t)(cut_p - line);
+        size_t pos = gui_fit(line, 364 - 3 * 6, 0), sp = pos;
+        while (sp > 0 && line[sp] != ' ') sp--;
+        if (sp > 20) pos = sp;
+        if (pos > sizeof(line) - 4) pos = sizeof(line) - 4;
         snprintf(line + pos, sizeof(line) - pos, "...");
     }
     char bar_title[320];

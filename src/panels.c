@@ -1,5 +1,6 @@
 /* The panels drawn over the visualizers: the equalizer, the spectrum, the big cover, the converter, the lyrics and the keys */
 #include "panels.h"
+#include "cjk.h"
 #include "controls.h"
 #include "convert.h"
 #include "cover.h"
@@ -270,27 +271,31 @@ void gui_visualizer_panel(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, int 
     }
 }
 
-/* Text broken at spaces over up to max_lines lines of width w (UTF-8 aware); returns the y below it */
+/* Text over up to max_lines lines of width w, broken at spaces, or beside a Japanese,
+ * Chinese or Korean character, which are written without; returns the y below it */
 static int gui_wrapped(int x, int y, int w, const char *text, uint32_t col, int max_lines) {
-    int per_line = (w + 1) / 9;
-    if (per_line < 1) per_line = 1;
+    int step = 11;
+    for (const char *p = text; *p; ) if (cjk_width(gui_utf8_char(&p))) step = 13;
     for (int line = 0; line < max_lines && *text; line++) {
-        const char *p = text, *last_sp = NULL, *take_end = text;
-        int cols = 0;
-        while (*p && cols < per_line) {
-            if (*p == ' ') last_sp = p;
-            gui_utf8_next(&p);
-            cols++;
-            take_end = p;
+        const char *take_end = text + gui_fit(text, w, 1), *brk = NULL;
+        if (take_end == text) gui_utf8_char(&take_end);   /* always some, however narrow */
+        if (*take_end && line + 1 < max_lines) {
+            for (const char *p = text; p < take_end; ) {
+                const char *at = p;
+                int wide = cjk_width(gui_utf8_char(&p)) > 0;
+                if (*at == ' ' || (wide && at > text)) brk = at;
+                if (wide) brk = p;
+            }
+            if (*take_end == ' ') brk = take_end;
+            if (brk) take_end = brk;
         }
-        if (*p && last_sp && line + 1 < max_lines) take_end = last_sp;
         size_t bytes = (size_t)(take_end - text);
         char buf[256];
         if (bytes >= sizeof(buf)) bytes = sizeof(buf) - 1;
         memcpy(buf, text, bytes);
         buf[bytes] = '\0';
         gui_text(x, y, buf, col, 1);
-        y += 11;
+        y += step;
         text = take_end;
         while (*text == ' ') text++;
     }

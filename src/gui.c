@@ -398,6 +398,11 @@ static uint32_t gui_utf8_cluster(const char **p, uint32_t *comb) {
     return cp;
 }
 
+uint32_t gui_utf8_char(const char **p) {
+    uint32_t comb;
+    return gui_utf8_cluster(p, &comb);
+}
+
 enum {
     ACC_NONE = 0, ACC_GRAVE, ACC_ACUTE, ACC_CIRC, ACC_TILDE, ACC_DIAER,
     ACC_RING, ACC_MACRON, ACC_BREVE, ACC_DOT, ACC_CARON, ACC_DACUTE,
