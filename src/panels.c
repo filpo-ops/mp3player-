@@ -14,8 +14,8 @@ int g_eq_sel_band = 0;
 int g_eq_drag = -1;
 
 /* The sliders: the first one's middle, and the way from one to the next */
-#define EQ_X0   76
-#define EQ_STEP 135
+#define EQ_X0   63
+#define EQ_STEP 66
 
 GuiRect eq_band_rect(int band) {
     return (GuiRect)PANEL_RECT(EQ_X0 - 26 + band * EQ_STEP, 160, 52, 120);
@@ -29,7 +29,7 @@ int eq_gain_at(int y) {
 void gui_equalizer(void) {
     const int ox = PANEL_X, oy = PANEL_Y;
     gui_panel(ox + 12, oy + 132, 696, 178, C_PANEL, C_PANEL_HI, 8);
-    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "5-BAND ACTIVE" : "BYPASSED");
+    gui_heading(ox + 24, oy + 140, 320, "EQUALIZER", g_eq.enabled ? "10-BAND ACTIVE" : "BYPASSED");
 
     int push = gui_button(&R_EQ_BYPASS, g_eq.enabled ? &BTN_LIT : &BTN_DARK);
     gui_text(R_EQ_BYPASS.x + 8 + push, R_EQ_BYPASS.y + 4 + push, g_eq.enabled ? "EQ: ON" : "BYPASS", g_eq.enabled ? C_YELLOW : C_MUTED, 1);

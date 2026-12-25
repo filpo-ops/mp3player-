@@ -27,7 +27,7 @@ int main(void) {
     g_eq.enabled = 0;
     g_eq.gain_db[0] = 5;
     g_eq.gain_db[2] = -4;
-    g_eq.gain_db[4] = 9;
+    g_eq.gain_db[9] = 9;
     g_replay_gain = RG_ALBUM;
     g_eng.speed_step = 2;
     g_bar_mode = 1;
@@ -80,8 +80,8 @@ int main(void) {
 
     gui_set_theme(THEME_SPACE);
     g_viz_mode = VIZ_SPECTRUM;
-    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[4] == 9,
-          "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[4]);
+    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[2] == -4 && g_eq.gain_db[9] == 9,
+          "state_load eq_bands: %d %d %d", g_eq.gain_db[0], g_eq.gain_db[2], g_eq.gain_db[9]);
     CHECK(g_pl.n == 2 && !strcmp(g_pl.it[0].path, "/music/a.mp3") && !strcmp(g_pl.it[1].path, "/music/b.flac"),
           "pl_load_saved restored %d items", g_pl.n);
 
@@ -90,12 +90,18 @@ int main(void) {
     snprintf(spath, sizeof(spath), "%s/mp3_player/state", xdg);
     snprintf(ppath, sizeof(ppath), "%s/mp3_player/playlist", xdg);
     FILE *f = fopen(spath, "w");
-    if (f) { fprintf(f, "file=/music/x.mp3\nposition=nan\nvolume=999\n"); fclose(f); }
+    if (f) { fprintf(f, "file=/music/x.mp3\nposition=nan\nvolume=999\neq_bands=6,6,6,6,6,6,6,6,6,99\n"); fclose(f); }
     f = fopen(ppath, "w");
     if (f) { fprintf(f, "#cue\t100\t50\t1\t/a.cue\tAlb\tArt\tBadRange\n/music/x.mp3\n"); fclose(f); }
     state_load(file, sizeof(file), &pos, &item);
     pl_load_saved();
     CHECK(isfinite(pos) && pos == 0.0 && g_volume == 100, "malformed NaN pos rejected (pos=%f vol=%d)", pos, g_volume);
+    CHECK(g_eq.gain_db[0] == 5 && g_eq.gain_db[9] == 9, "eq_bands out of range are not taken");
+    f = fopen(spath, "w");
+    if (f) { fprintf(f, "eq_bands=6,2,0,-4,8\n"); fclose(f); }
+    state_load(file, sizeof(file), &pos, &item);
+    CHECK(g_eq.gain_db[0] == 6 && g_eq.gain_db[3] == 2 && g_eq.gain_db[7] == -4 && g_eq.gain_db[9] == 8,
+          "a state file with five bands is read as the same curve");
     CHECK(g_pl.n == 1 && g_pl.it[0].cue == NULL, "invalid CUE range (end <= start) ignored");
 
     /* Cover art decoding & folder lookup */

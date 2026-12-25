@@ -47,6 +47,27 @@ static void atomic_finish(FILE *f, const char *tmp, const char *path) {
     if (fclose(f) != 0 || bad || rename(tmp, path) != 0) unlink(tmp);
 }
 
+/* The equalizer's bands, as key=5,3,0,... */
+static void put_gains(FILE *f, const char *key, const int *gain_db) {
+    fprintf(f, "%s=", key);
+    for (int b = 0; b < EQ_BANDS; b++) fprintf(f, "%s%d", b ? "," : "", gain_db[b]);
+    fputc('\n', f);
+}
+
+/* ... and back: how many there are, none if one of them is not a gain */
+static int get_gains(const char *val, int gain_db[EQ_BANDS]) {
+    int n = 0;
+    while (n < EQ_BANDS) {
+        char *end = NULL;
+        long v = strtol(val, &end, 10);
+        if (end == val || v < -12 || v > 12) return 0;
+        gain_db[n++] = (int)v;
+        if (*end != ',') return *end ? 0 : n;
+        val = end + 1;
+    }
+    return 0;   /* more than there are bands */
+}
+
 static uint64_t g_saved_pl_rev = UINT64_MAX;
 static char g_saved_pl_path[1100] = "";
 
@@ -66,8 +87,8 @@ void state_save(const Track *trk, double position) {
     if (trk->path[0] && pl_item_is(g_pl.cur, trk)) fprintf(f, "item=%d\n", g_pl.cur);   /* which, of a CUE sheet's tracks */
     fprintf(f, "volume=%d\nmuted=%d\nrepeat=%s\nshuffle=%d\n", g_volume, g_muted, REPEAT_KEY[g_repeat], g_shuffle);
     fprintf(f, "crossfade=%d\nspeed=%d\n", g_eng.xfade, g_eng.speed_step);
-    fprintf(f, "eq_on=%d\neq_bands=%d,%d,%d,%d,%d\nreplaygain=%d\n",
-            g_eq.enabled, g_eq.gain_db[0], g_eq.gain_db[1], g_eq.gain_db[2], g_eq.gain_db[3], g_eq.gain_db[4], g_replay_gain);
+    fprintf(f, "eq_on=%d\nreplaygain=%d\n", g_eq.enabled, g_replay_gain);
+    put_gains(f, "eq_bands", g_eq.gain_db);
     fprintf(f, "bar_mode=%d\nbig_cover=%d\ntheme=%s\nviz=%s\n",
             g_bar_mode ? 1 : 0, g_albumart.show_big ? 1 : 0,
             GUI_THEMES[g_theme_idx].key, VIZ_KEY[g_viz_mode]);
@@ -190,12 +211,9 @@ void state_load(char *file, size_t file_max, double *position, int *item) {
             }
         }
         else if (!strcmp(line, "eq_bands")) {
-            sscanf(val, "%d,%d,%d,%d,%d", &g_eq.gain_db[0], &g_eq.gain_db[1], &g_eq.gain_db[2], &g_eq.gain_db[3], &g_eq.gain_db[4]);
-            for (int b = 0; b < EQ_BANDS; b++) {
-                if (g_eq.gain_db[b] < -12) g_eq.gain_db[b] = -12;
-                if (g_eq.gain_db[b] > 12)  g_eq.gain_db[b] = 12;
-            }
-            g_eq.dirty = 1;
+            int gains[EQ_BANDS], n = get_gains(val, gains);
+            if (n == EQ_BANDS)          eq_set_all(gains);
+            else if (n == EQ_OLD_BANDS) eq_set_old(gains);   /* from before there were ten */
         }
         else if (!strcmp(line, "repeat"))
             for (int i = 0; i < 3; i++)

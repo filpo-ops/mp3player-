@@ -1,4 +1,4 @@
-/* The sound on its way out: volume, mute, ReplayGain and the 5-band equalizer */
+/* The sound on its way out: volume, mute, ReplayGain and the 10-band equalizer */
 #include "sound.h"
 
 /* Volume (0-100), mute and ReplayGain on or off, saved between runs */
@@ -6,21 +6,24 @@ int g_volume = 100;
 int g_muted;
 int g_replay_gain = 1;
 
-static const double EQ_FREQS[EQ_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
-const char *const EQ_LABELS[EQ_BANDS] = { "60 HZ", "250 HZ", "1 KHZ", "4 KHZ", "12 KHZ" };
+static const double EQ_FREQS[EQ_BANDS] = {
+    31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+};
+const char *const EQ_LABELS[EQ_BANDS] = {
+    "31 HZ", "62 HZ", "125 HZ", "250 HZ", "500 HZ", "1 KHZ", "2 KHZ", "4 KHZ", "8 KHZ", "16 KHZ"
+};
 
 EqState g_eq = {
     .enabled = 1,
-    .gain_db = { 0, 0, 0, 0, 0 },
     .last_rate = 0,
     .dirty = 1
 };
 
 const EqPreset EQ_PRESET[EQ_PRESETS] = {
-    { "BASS",  { 6, 3, 0, 0, 1 } },
-    { "ROCK",  { 4, 2, -1, 2, 5 } },
-    { "VOCAL", { -2, 1, 4, 2, -1 } },
-    { "ELEC",  { 5, 3, -1, 2, 4 } }
+    { "BASS",  { 5, 6, 5, 3, 1, 0, 0, 0, 1, 1 } },
+    { "ROCK",  { 4, 4, 3, 1, -1, -1, 1, 2, 4, 5 } },
+    { "VOCAL", { -3, -2, -1, 1, 3, 4, 3, 2, 0, -1 } },
+    { "ELEC",  { 5, 5, 3, 1, -1, -1, 1, 2, 3, 4 } }
 };
 
 void eq_set_band(int band, int gain_db) {
@@ -31,6 +34,17 @@ void eq_set_band(int band, int gain_db) {
 
 void eq_set_all(const int *gain_db) {
     for (int b = 0; b < EQ_BANDS; b++) eq_set_band(b, gain_db ? gain_db[b] : 0);
+}
+
+void eq_set_old(const int old_db[EQ_OLD_BANDS]) {
+    static const double AT[EQ_OLD_BANDS] = { 60.0, 250.0, 1000.0, 4000.0, 12000.0 };
+    for (int b = 0; b < EQ_BANDS; b++) {
+        double f = EQ_FREQS[b], db = old_db[f < AT[0] ? 0 : EQ_OLD_BANDS - 1];
+        for (int k = 0; k + 1 < EQ_OLD_BANDS; k++)
+            if (f >= AT[k] && f < AT[k + 1])
+                db = old_db[k] + (old_db[k + 1] - old_db[k]) * log(f / AT[k]) / log(AT[k + 1] / AT[k]);
+        eq_set_band(b, (int)lround(db));
+    }
 }
 
 void eq_reset(void) {
@@ -62,8 +76,9 @@ static void eq_update_coeffs(int sample_rate) {
         double cos_w = cos(w0);
         double sin_w = sin(w0);
         double A = pow(10.0, (double)gain / 40.0);
-        double Q = 1.2;
-        double alpha = sin_w / (2.0 * Q);
+        /* An octave wide, the way to the next band; w0 / sin_w makes up for how the
+         * filter would narrow towards the top of the range and leave a hole there */
+        double alpha = sin_w * sinh(M_LN2 / 2.0 * w0 / sin_w);
 
         double b0 = 1.0 + alpha * A;
         double b1 = -2.0 * cos_w;

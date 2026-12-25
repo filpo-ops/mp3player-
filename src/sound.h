@@ -1,11 +1,12 @@
-/* The sound on its way out: volume, mute, ReplayGain and the 5-band equalizer */
+/* The sound on its way out: volume, mute, ReplayGain and the 10-band equalizer */
 #ifndef SOUND_H
 #define SOUND_H
 
 #include "common.h"
 
-/* The 5-band graphic equalizer */
-#define EQ_BANDS 5
+/* The 10-band graphic equalizer, an octave from band to band */
+#define EQ_BANDS 10
+#define EQ_OLD_BANDS 5   /* what it had before, as older state files hold it */
 
 typedef struct {
     double b0, b1, b2, a1, a2;
@@ -38,6 +39,8 @@ void eq_reset(void);
 /* Set one band, held to -12..12 dB; or all of them, from EQ_BANDS gains (NULL: flat) */
 void eq_set_band(int band, int gain_db);
 void eq_set_all(const int *gain_db);
+/* The bands from the gains of the 5-band equalizer: the same curve, read at ten places */
+void eq_set_old(const int old_db[EQ_OLD_BANDS]);
 /* Linear gain factor for ReplayGain, capped at +6 dB and peak-limited against clipping */
 float replay_gain_factor(float gain_db, int has_peak, float peak);
 /* Unified double-precision DSP chain: EQ -> ReplayGain/volume -> soft limiter -> 24-bit PCM */
