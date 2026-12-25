@@ -1,5 +1,6 @@
 /* The software renderer: the framebuffer, the palette, the layout every control is drawn and hit-tested by, the fonts, icons and widgets */
 #include "gui.h"
+#include "cjk.h"
 
 /* ============================================================================
  * PURE C SOFTWARE-RENDERED 32-BIT RGBA GRAPHICAL INTERFACE
@@ -887,22 +888,40 @@ uint64_t gui_font5_glyph(uint32_t cp, uint32_t comb) {
 
 #undef G8
 
-static int gui_count_clusters(const char *str) {
-    int n = 0;
+/* From one character to the next: Japanese, Chinese and Korean ones are wider than the
+ * others, and the same in both fonts */
+static int glyph_step(uint32_t cp, int other) {
+    int wide = cjk_width(cp);
+    return wide ? wide : other;
+}
+
+static int gui_steps(const char *str, int other) {
+    int w = 0;
     const char *p = str;
     uint32_t comb;
-    while (*p && gui_utf8_cluster(&p, &comb)) n++;
-    return n;
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; ) w += glyph_step(cp, other);
+    return w;
 }
 
 int gui_text_w(const char *str, int scale) {
-    int n = gui_count_clusters(str);
-    return n > 0 ? n * 9 * scale - scale : 0;
+    int w = gui_steps(str, 9);
+    return w > 0 ? (w - 1) * scale : 0;
 }
 
 int gui_small_w(const char *str) {
-    int n = gui_count_clusters(str);
-    return n > 0 ? n * 6 - 1 : 0;
+    int w = gui_steps(str, 6);
+    return w > 0 ? w - 1 : 0;
+}
+
+size_t gui_fit(const char *str, int w, int scale) {
+    const char *p = str, *end = str;
+    uint32_t comb;
+    int at = 0;
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; end = p) {
+        at += glyph_step(cp, scale ? 9 : 6) * (scale ? scale : 1);
+        if (at - (scale ? scale : 1) > w) break;
+    }
+    return (size_t)(end - str);
 }
 
 /* One glyph of 8 row bytes packed in a uint64, bit (bits - 1) = left column */
@@ -914,18 +933,31 @@ static void gui_glyph(int x, int y, uint64_t glyph, int bits, uint32_t col, int 
     }
 }
 
+/* A Japanese, Chinese or Korean character on a line of text at y, centered on it: it is
+ * taller than the letters by two pixels above and two below. 0 when the font has none. */
+static int gui_wide_glyph(int x, int y, uint32_t cp, uint32_t col, int scale) {
+    uint16_t rows[CJK_SIZE];
+    if (!cjk_glyph(cp, rows)) return 0;
+    for (int r = 0; r < CJK_SIZE; r++)
+        for (int c = 0; c < CJK_SIZE; c++)
+            if (rows[r] >> (CJK_SIZE - 1 - c) & 1) gui_rect(x + c * scale, y + (r - 2) * scale, scale, scale, col);
+    return 1;
+}
+
 void gui_text(int x, int y, const char *str, uint32_t col, int scale) {
     const char *p = str;
     uint32_t comb;
-    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += 9 * scale)
-        gui_glyph(x, y, gui_font8_glyph(cp, comb), 8, col, scale);
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 9) * scale)
+        if (!gui_wide_glyph(x, y, cp, col, scale))
+            gui_glyph(x, y, gui_font8_glyph(cp, comb), 8, col, scale);
 }
 
 void gui_small(int x, int y, const char *str, uint32_t col) {
     const char *p = str;
     uint32_t comb;
-    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += 6)
-        gui_glyph(x, y, gui_font5_glyph(cp, comb), 5, col, 1);
+    for (uint32_t cp; (cp = gui_utf8_cluster(&p, &comb)) != 0; x += glyph_step(cp, 6))
+        if (!gui_wide_glyph(x, y, cp, col, 1))
+            gui_glyph(x, y, gui_font5_glyph(cp, comb), 5, col, 1);
 }
 
 /* Bresenham line drawn with a size x size square brush */

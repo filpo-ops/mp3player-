@@ -61,6 +61,27 @@ int main(void) {
     for (int i = 0; i < GUI_W * 40; i++) if (g_cover[i]) lit++;
     CHECK(lit > 200, "multilingual text drew %d pixels", lit);
 
+    /* Japanese, Chinese and Korean: 12 pixels to a character in both fonts, drawn from
+     * two pixels above the line to two below it, and nowhere else */
+    const char *lucy = "\xE3\x83\xAB\xE3\x83\xBC\xE3\x82\xB7\xE3\x83\xBC";   /* four kana */
+    CHECK(TEXT_W(lucy, 1) == 47 && TEXT_W(lucy, 2) == 94 && SMALL_W(lucy) == 47, "four kana are %d, %d and %d wide",
+          TEXT_W(lucy, 1), TEXT_W(lucy, 2), SMALL_W(lucy));
+    CHECK(TEXT_W("A\xE4\xB8\xAD" "B", 1) == 9 + 12 + 8, "letters and ideographs mixed");
+    memset(g_cover, 0, sizeof(g_cover));
+    gui_text(100, 100, "\xED\x95\x9C\xE4\xB8\xAD", C_WHITE, 2);
+    int inside = 0, outside = 0;
+    for (int y = 0; y < GUI_H; y++)
+        for (int px = 0; px < GUI_W; px++)
+            if (g_cover[y * GUI_W + px]) {
+                if (px >= 100 && px < 148 && y >= 96 && y < 120) inside++;
+                else outside++;
+            }
+    CHECK(inside > 200 && !outside, "two characters at 2x: %d pixels inside, %d outside", inside, outside);
+
+    /* What fits stops at a whole character */
+    CHECK(gui_fit(lucy, 47, 1) == 12 && gui_fit(lucy, 46, 1) == 9 && gui_fit(lucy, 5, 1) == 0, "gui_fit in kana");
+    CHECK(gui_fit("Cafe\xCC\x81s", 35, 1) == 6 && gui_fit("Cafe", 23, 0) == 4 && gui_fit("", 9, 1) == 0, "gui_fit in letters");
+
     /* Color themes: cycle through all themes, verify distinct palettes & key lookup */
     CHECK(gui_theme_by_key("amber") == THEME_AMBER, "theme lookup amber");
     CHECK(gui_theme_by_key("phosphor") == THEME_PHOSPHOR, "theme lookup phosphor");
