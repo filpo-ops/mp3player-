@@ -107,6 +107,10 @@ void state_save(const Track *trk, double position) {
     if (g_saved_pl_rev == g_pl.rev && !strcmp(g_saved_pl_path, path)) return;
     f = atomic_open(path, tmp, sizeof(tmp));
     if (!f) return;
+    for (int i = 0; i < g_pl_folders.n; i++)
+        if (!strpbrk(g_pl_folders.dir[i].path, "\r\n")) fprintf(f, "#folder\t%d\t%s\n", g_pl_folders.dir[i].deep, g_pl_folders.dir[i].path);
+    for (int i = 0; i < g_pl_folders.out_n; i++)
+        if (!strpbrk(g_pl_folders.out[i], "\r\n")) fprintf(f, "#out\t%s\n", g_pl_folders.out[i]);
     for (int i = 0; i < g_pl.n; i++) {
         const PlItem *it = &g_pl.it[i];
         if (strpbrk(it->path, "\r\n")) continue;
@@ -161,13 +165,18 @@ void pl_load_saved(void) {
             }
             continue;
         }
-        if (line[0] == '/') {
+        /* its folders, and what was taken out of them; before the tracks */
+        if (!strncmp(line, "#folder\t", 8) && (line[8] == '0' || line[8] == '1') && line[9] == '\t' && line[10] == '/')
+            pl_folder(line + 10, line[8] == '1');
+        else if (!strncmp(line, "#out\t/", 6)) pl_leave_out(line + 5);
+        else if (line[0] == '/') {
             if (cued) pl_append_cue(line, &cue);
             else      pl_append(line);
         }
         cued = 0;
     }
     fclose(f);
+    g_pl_folders.unseen = g_pl_folders.n > 0;
 }
 
 /* Restore the volume and modes, and hand back the track and position to resume */
