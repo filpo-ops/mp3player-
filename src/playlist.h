@@ -46,7 +46,21 @@ typedef struct {
     uint64_t rev;      /* bumped whenever items or their labels change */
 } Playlist;
 
+/* The folders the list was made from, and the files in them that it goes without: the
+ * tracks taken out of the list, and what the converter wrote. A new file in one of the
+ * folders is one that is neither listed nor among these. */
+typedef struct { char *path; int deep; } PlFolder;
+typedef struct {
+    PlFolder *dir;
+    int n, cap;
+    char **out;
+    int out_n, out_cap;
+    unsigned rev;      /* bumped whenever a folder comes or goes */
+    int unseen;        /* the list is from an earlier run: files may have come since */
+} PlFolders;
+
 extern Playlist g_pl;
+extern PlFolders g_pl_folders;
 extern int g_pl_open;
 
 void pl_clear(void);
@@ -59,6 +73,13 @@ void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_append_cue(const char *path, const PlCue *cue);
+/* Remember a folder of the list (deep: with those in it); leave a file in one out of it */
+void pl_folder(const char *path, int deep);
+void pl_leave_out(const char *path);
+int pl_left_out(const char *path);
+/* Add what is new in a folder to the end of the list; returns how many tracks. A shuffle
+ * under way goes on, with them somewhere in what is left of it. */
+int pl_add_new(const char *dir, int deep);
 int cue_parse(const char *cue_path, CueEntry **out_entries, int *out_count);
 int pl_load(int i, Track *t, Track *playing);
 int pl_shares(int i, const Track *playing);

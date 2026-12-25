@@ -151,6 +151,7 @@ void fbrowse_all(void) {
             if (pl_append(g_fbrowse.entries[i].path)) added++;
         }
     }
+    if (added > 0) pl_folder(g_fbrowse.dir, 0);   /* all of it, as the folder itself would add */
     pl_update_filter();
     if (added > 0) {
         char note[64];

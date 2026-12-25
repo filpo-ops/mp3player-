@@ -11,6 +11,7 @@
 #include "opus.h"
 
 Playlist g_pl = { .cur = -1 };
+PlFolders g_pl_folders;
 
 int g_pl_open;  /* the panel is showing */
 static uint32_t g_rng;
@@ -29,8 +30,17 @@ static void item_free(PlItem *it) {
     free(it->cue);
 }
 
+static void folders_clear(void) {
+    PlFolders *f = &g_pl_folders;
+    for (int i = 0; i < f->n; i++) free(f->dir[i].path);
+    for (int i = 0; i < f->out_n; i++) free(f->out[i]);
+    f->n = f->out_n = f->unseen = 0;
+    f->rev++;
+}
+
 void pl_clear(void) {
     for (int i = 0; i < g_pl.n; i++) item_free(&g_pl.it[i]);
+    folders_clear();
     g_pl.n = 0;
     g_pl.cur = -1;
     g_pl.gap = 0;
@@ -150,6 +160,8 @@ void pl_absolute(const char *path, char *out, size_t out_max) {
 /* ============================================================================
  * PLAYLIST FILES: M3U (M3U8 is the same in UTF-8), PLS, and CUE sheets
  * ============================================================================ */
+
+static int is_known(const char *path);
 
 static int list_kind(const char *path) {
     const char *slash = strrchr(path, '/'), *dot = strrchr(path, '.');
@@ -442,6 +454,7 @@ static int cue_file(const char *dir, const char *name, char *out, size_t max) {
 static int cue_flush(const char *sheet, const char *file, const PlCue *album, CueTrack *tr, int n,
                      int count_only, CueEntry **entries, int *nentries, int *cap) {
     int added = 0;
+    if (!entries && !count_only && is_known(file)) return 0;
     for (int k = 0; file[0] && k < n; k++) {
         int start = (tr[k].start >= 0) ? tr[k].start : tr[k].pregap, end = -1;
         for (int j = k + 1; j < n && end < 0; j++) end = (tr[j].start >= 0) ? tr[j].start : tr[j].pregap;
@@ -679,6 +692,72 @@ int pl_save_m3u(const char *path) {
     return n;
 }
 
+/* ============================================================================
+ * THE LIST'S FOLDERS, and what is new in them
+ * ============================================================================ */
+
+/* Is path in the folder dir, or, deep, in one of those in it? */
+static int in_folder(const char *path, const char *dir, int deep) {
+    size_t n = strlen(dir);
+    if (n == 1) n = 0;   /* the root's slash is the one before the name */
+    return !strncmp(path, dir, n) && path[n] == '/' && (deep || !strchr(path + n + 1, '/'));
+}
+
+void pl_folder(const char *path, int deep) {
+    PlFolders *f = &g_pl_folders;
+    for (int i = 0; i < f->n; i++) {
+        if (strcmp(f->dir[i].path, path)) continue;
+        if (deep && !f->dir[i].deep) { f->dir[i].deep = 1; f->rev++; g_pl.rev++; }
+        return;
+    }
+    if (f->n == f->cap) {
+        int cap = f->cap ? f->cap * 2 : 8;
+        PlFolder *grown = (PlFolder *)realloc(f->dir, sizeof(PlFolder) * (size_t)cap);
+        if (!grown) return;
+        f->dir = grown;
+        f->cap = cap;
+    }
+    char *copy = strdup(path);
+    if (!copy) return;
+    f->dir[f->n++] = (PlFolder){ copy, deep };
+    f->rev++;
+    g_pl.rev++;   /* the folders are saved with the list */
+}
+
+int pl_left_out(const char *path) {
+    for (int i = 0; i < g_pl_folders.out_n; i++)
+        if (!strcmp(g_pl_folders.out[i], path)) return 1;
+    return 0;
+}
+
+void pl_leave_out(const char *path) {
+    PlFolders *f = &g_pl_folders;
+    int inside = 0;
+    for (int i = 0; i < f->n && !inside; i++) inside = in_folder(path, f->dir[i].path, f->dir[i].deep);
+    if (!inside || pl_left_out(path)) return;
+    if (f->out_n == f->out_cap) {
+        int cap = f->out_cap ? f->out_cap * 2 : 16;
+        char **grown = (char **)realloc(f->out, sizeof(char *) * (size_t)cap);
+        if (!grown) return;
+        f->out = grown;
+        f->out_cap = cap;
+    }
+    if ((f->out[f->out_n] = strdup(path))) f->out_n++;
+    g_pl.rev++;
+}
+
+/* While pl_add_new() is at work: the paths listed or left out, in order; adding passes them over */
+static const char **g_known;
+static int g_known_n;
+
+static int path_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static int is_known(const char *path) {
+    return g_known && bsearch(&path, g_known, (size_t)g_known_n, sizeof(char *), path_cmp) != NULL;
+}
+
 typedef struct { dev_t dev; ino_t ino; } DirId;
 
 static int pl_add_path_rec(const char *path, int deep, int count_only, int level, DirId *anc, int nanc) {
@@ -687,6 +766,7 @@ static int pl_add_path_rec(const char *path, int deep, int count_only, int level
     if (S_ISREG(st.st_mode)) {
         if (pl_is_list(path)) return add_list(path, count_only, level);
         if (format_from_path(path) < 0) return 0;
+        if (is_known(path)) return 0;
         if (count_only) return 1;
         return pl_append(path);
     }
@@ -741,9 +821,47 @@ static int pl_add_path_rec(const char *path, int deep, int count_only, int level
     return added;
 }
 
-int pl_add_path(const char *path, int deep, int count_only, int level) {
+int pl_add_path(const char *path0, int deep, int count_only, int level) {
     DirId anc[32];
+    char path[1024];
+    struct stat st;
+    if (strlen(path0) >= sizeof(path)) return 0;
+    strcpy(path, path0);
+    path_tidy(path);
+    /* a folder given as such, not by a list */
+    if (!count_only && level == 0 && path[0] == '/' && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) pl_folder(path, deep);
     return pl_add_path_rec(path, deep, count_only, level, anc, 0);
+}
+
+int pl_add_new(const char *dir, int deep) {
+    PlFolders *f = &g_pl_folders;
+    int before = g_pl.n, order_n = g_pl.order_n;
+    const char **known = (const char **)malloc(sizeof(char *) * (size_t)(g_pl.n + f->out_n + 1));
+    if (!known) return 0;
+    /* (the items may move as the list grows, their paths do not) */
+    for (int i = 0; i < g_pl.n; i++) known[i] = g_pl.it[i].path;
+    for (int i = 0; i < f->out_n; i++) known[g_pl.n + i] = f->out[i];
+    g_known = known;
+    g_known_n = g_pl.n + f->out_n;
+    qsort(known, (size_t)g_known_n, sizeof(char *), path_cmp);
+    DirId anc[32];
+    int added = pl_add_path_rec(dir, deep, 0, 0, anc, 0);
+    free(known);
+    g_known = NULL;
+    g_known_n = 0;
+    if (order_n == before && added > 0 && g_shuffle) {
+        /* Each to a random place in the rest of the shuffle, though not right after the
+         * playing track: the one there may be fading in already */
+        for (int i = before; i < g_pl.n; i++) {
+            int from = g_pl.pos + 2 < order_n ? g_pl.pos + 2 : order_n;
+            int at = from + (int)(pl_random() % (uint32_t)(order_n - from + 1));
+            memmove(g_pl.order + at + 1, g_pl.order + at, sizeof(int) * (size_t)(order_n - at));
+            g_pl.order[at] = i;
+            order_n++;
+        }
+        g_pl.order_n = order_n;
+    }
+    return added;
 }
 
 int pl_find(const char *path) {
@@ -857,6 +975,10 @@ void pl_set_cur(int i) {
 
 void pl_remove(int i) {
     if (i < 0 || i >= g_pl.n) return;
+    /* it is to stay out of the list, unless others of a CUE sheet's tracks still play its file */
+    int others = 0;
+    for (int k = 0; k < g_pl.n && !others; k++) others = k != i && !strcmp(g_pl.it[k].path, g_pl.it[i].path);
+    if (!others) pl_leave_out(g_pl.it[i].path);
     item_free(&g_pl.it[i]);
     memmove(&g_pl.it[i], &g_pl.it[i + 1], sizeof(PlItem) * (size_t)(g_pl.n - i - 1));
     g_pl.n--;
