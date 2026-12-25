@@ -3,6 +3,7 @@
 #include "controls.h"
 #include "gui.h"
 #include "panels.h"
+#include "playlist.h"
 #include "screen.h"
 
 int main(void) {
@@ -143,6 +144,23 @@ int main(void) {
     render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
     CHECK(strstr(g_tui_buf, "dB") != NULL, "TUI VU mode renders dB readout");
     g_viz_mode = VIZ_SPECTRUM;
+
+    /* The terminal's list: the times stand in one column, whatever the names are written in */
+    static const char *const NAMES[3] = { "/m/Plain name.mp3", "/m/Caf\xC3\xA9.mp3", "/m/\xE6\x9C\x88\xE4\xBA\xAE Moon.mp3" };
+    static const int EXTRA[3] = { 0, 1, 2 };   /* bytes less columns: e-acute is 2 for 1, an ideograph 3 for 2 */
+    pl_clear();
+    for (int i = 0; i < 3; i++) { pl_append(NAMES[i]); g_pl.it[i].secs = 61; }
+    g_pl.cur = -1;
+    g_pl_open = 1;
+    render_tui_frame(dec, &hdr, &trk, 10, 100, 0);
+    for (int i = 0; i < 3; i++) {
+        char num[8];
+        snprintf(num, sizeof(num), " %d. ", i + 1);
+        const char *row = strstr(strstr(g_tui_buf, "PLAYLIST"), num), *time = row ? strstr(row, "01:01") : NULL;
+        CHECK(time && time - row == 4 + 58 + 1 + EXTRA[i], "row %d has its time at byte %d", i, time ? (int)(time - row) : -1);
+    }
+    g_pl_open = 0;
+    pl_clear();
 
     /* Metadata inspector overlay renders cleanly with full tags & path */
     snprintf(trk.tags.title, sizeof(trk.tags.title), "Caf\xC3\xA9 de Flore");
