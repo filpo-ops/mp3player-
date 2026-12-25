@@ -292,5 +292,9 @@ int main(void) {
     g_shuffle = 0;
 
     pl_clear();
+    /* A path is the same however it was typed */
+    char tidy[256];
+    pl_absolute("/m//a/./b/", tidy, sizeof(tidy));
+    CHECK(!strcmp(tidy, "/m/a/b"), "tidied: '%s'", tidy);
     return test_done("playlist");
 }

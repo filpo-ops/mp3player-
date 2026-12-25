@@ -125,12 +125,26 @@ int url_to_path(const char *url, size_t url_len, char *out, size_t max) {
     return n > 0;
 }
 
+/* Drop the . folders and doubled slashes from a path, in place. (.. stays: through a
+ * link it need not mean the folder the text before it names.) */
+static void path_tidy(char *p) {
+    char *w = p;
+    for (const char *r = p; *r; ) {
+        if (*r == '/' && w > p && w[-1] == '/') { r++; continue; }
+        if (*r == '.' && (r == p || r[-1] == '/') && (r[1] == '/' || !r[1]) && r != p) { r += r[1] ? 2 : 1; continue; }
+        *w++ = *r++;
+    }
+    if (w > p + 1 && w[-1] == '/') w--;
+    *w = '\0';
+}
+
 /* Relative paths become absolute, so the list still means the same files later */
 void pl_absolute(const char *path, char *out, size_t out_max) {
     char cwd[PATH_MAX];
     int n = (path[0] != '/' && getcwd(cwd, sizeof(cwd))) ? snprintf(out, out_max, "%s/%s", cwd, path)
                                                          : snprintf(out, out_max, "%s", path);
     if (n < 0 || (size_t)n >= out_max) out[0] = '\0'; /* too long to be any use cut short */
+    path_tidy(out);
 }
 
 /* ============================================================================
@@ -147,19 +161,6 @@ static int list_kind(const char *path) {
 }
 
 int pl_is_list(const char *path) { return list_kind(path) != 0; }
-
-/* Drop the . folders and doubled slashes from a path, in place. (.. stays: through a
- * link it need not mean the folder the text before it names.) */
-static void path_tidy(char *p) {
-    char *w = p;
-    for (const char *r = p; *r; ) {
-        if (*r == '/' && w > p && w[-1] == '/') { r++; continue; }
-        if (*r == '.' && (r == p || r[-1] == '/') && (r[1] == '/' || !r[1]) && r != p) { r += r[1] ? 2 : 1; continue; }
-        *w++ = *r++;
-    }
-    if (w > p + 1 && w[-1] == '/') w--;
-    *w = '\0';
-}
 
 /* A name a list gives, absolute or from the list's folder dir, as a path; and if
  * that is not there, as a list written on Windows means it: backslashes for
