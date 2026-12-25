@@ -341,6 +341,29 @@ int main(void) {
     CHECK(next_kept, "the next of the shuffle stays the next");
     CHECK(all_once, "and each track, old or new, plays once");
     g_shuffle = 0;
+
+    /* A renamed folder: the list, what is left out of it and the playing track follow */
+    pl_clear();
+    pl_add_path(live, 1, 0, 0);
+    pl_remove(pl_find(live) < 0 ? 1 : 0);
+    int had = g_pl.n;
+    snprintf(g_eng.trk.path, sizeof(g_eng.trk.path), "%s", g_pl.it[1].path);
+    g_pl.it[1].bad = 1;
+    char gone[900];
+    snprintf(gone, sizeof(gone), "%s", g_pl_folders.out[0]);
+    snprintf(old, sizeof(old), "%s 2", live);
+    CHECK(pl_renamed(live, old) == had && !strcmp(g_eng.trk.path, g_pl.it[1].path) && !strncmp(g_pl.it[1].path, old, strlen(old)) &&
+          !g_pl.it[1].bad && !strcmp(g_pl_folders.dir[0].path, old) && strcmp(g_pl_folders.out[0], gone), "a folder renamed");
+    snprintf(path, sizeof(path), "%s/new name.mp3", old);
+    snprintf(gone, sizeof(gone), "%s", g_pl.it[1].path);
+    CHECK(pl_renamed(gone, path) == 1 && !strcmp(g_pl.it[1].label, "new name") && !g_pl.it[1].probed, "a file renamed: '%s'", g_pl.it[1].label);
+    CHECK(pl_renamed(g_pl.it[0].path, path) == 0 && g_pl.n == had, "a name that is taken");
+    g_pl.it[1].probed = g_pl.it[1].bad = 1;
+    CHECK(pl_rewritten(path) == 1 && !g_pl.it[1].probed && !g_pl.it[1].bad && pl_rewritten("/none") == 0, "a file written anew");
+    snprintf(gone, sizeof(gone), "%s", g_pl_folders.out[0]);
+    pl_left_out_gone(gone);
+    CHECK(!pl_left_out(gone) && g_pl_folders.out_n == 0, "a file left out that is gone");
+    g_eng.trk.path[0] = '\0';
     pl_clear();
     CHECK(g_pl_folders.n == 0 && g_pl_folders.out_n == 0, "a new list has forgotten the folders");
 

@@ -77,6 +77,14 @@ int pl_append_cue(const char *path, const PlCue *cue);
 void pl_folder(const char *path, int deep);
 void pl_leave_out(const char *path);
 int pl_left_out(const char *path);
+/* A file left out is gone: another of its name would be a new one */
+void pl_left_out_gone(const char *path);
+/* A file, or a folder, has another name now: the list follows, the playing track too.
+ * Returns how many items it was; 0 also when the new name is listed already. Takes the
+ * playback lock. */
+int pl_renamed(const char *from, const char *to);
+/* A listed file was written anew: its tags are read again. 0 when it is not listed. */
+int pl_rewritten(const char *path);
 /* Add what is new in a folder to the end of the list; returns how many tracks. A shuffle
  * under way goes on, with them somewhere in what is left of it. */
 int pl_add_new(const char *dir, int deep);

@@ -50,6 +50,16 @@ void pl_clear(void) {
     g_pl.rev++;
 }
 
+/* An item's name until its tags are read: the file's, without the extension */
+static void label_from_path(PlItem *it) {
+    const char *base = strrchr(it->path, '/');
+    base = base ? base + 1 : it->path;
+    const char *dot = strrchr(base, '.');
+    size_t len = strlen(base);
+    if (dot && dot != base && strlen(dot) <= 5) len = (size_t)(dot - base);
+    utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
+}
+
 int pl_append(const char *path) {
     if (g_pl.n == g_pl.cap) {
         int cap = g_pl.cap ? g_pl.cap * 2 : 128;
@@ -65,12 +75,7 @@ int pl_append(const char *path) {
     it->path = strdup(path);
     if (!it->path) return 0;
     it->secs = -1;
-    const char *base = strrchr(path, '/');
-    base = base ? base + 1 : path;
-    const char *dot = strrchr(base, '.');
-    size_t len = strlen(base);
-    if (dot && dot != base && strlen(dot) <= 5) len = (size_t)(dot - base);
-    utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
+    label_from_path(it);
     g_pl.n++;
     g_pl.order_n = 0;
     g_pl.rev++;
@@ -744,6 +749,70 @@ void pl_leave_out(const char *path) {
     }
     if ((f->out[f->out_n] = strdup(path))) f->out_n++;
     g_pl.rev++;
+}
+
+void pl_left_out_gone(const char *path) {
+    PlFolders *f = &g_pl_folders;
+    for (int i = 0; i < f->out_n; i++) {
+        if (strcmp(f->out[i], path)) continue;
+        free(f->out[i]);
+        f->out[i] = f->out[--f->out_n];
+        g_pl.rev++;
+        return;
+    }
+}
+
+/* What from became, for path: that itself or something in it; NULL for any other path */
+static char *renamed(const char *path, const char *from, const char *to) {
+    size_t n = strlen(from);
+    if (strncmp(path, from, n) || (path[n] && path[n] != '/')) return NULL;
+    char *out = (char *)malloc(strlen(to) + strlen(path + n) + 1);
+    if (out) { strcpy(out, to); strcat(out, path + n); }
+    return out;
+}
+
+static void rename_in(char **path, const char *from, const char *to) {
+    char *now = renamed(*path, from, to);
+    if (now) { free(*path); *path = now; }
+}
+
+int pl_renamed(const char *from, const char *to) {
+    if (pl_find(to) >= 0) return 0;
+    int count = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        PlItem *it = &g_pl.it[i];
+        if (it->cue) rename_in(&it->cue->sheet, from, to);
+        char *now = renamed(it->path, from, to);
+        if (!now) continue;
+        free(it->path);
+        it->path = now;
+        it->bad = 0;
+        if (!it->cue) { label_from_path(it); it->probed = 0; }
+        count++;
+    }
+    for (int i = 0; i < g_pl_folders.n; i++) rename_in(&g_pl_folders.dir[i].path, from, to);
+    for (int i = 0; i < g_pl_folders.out_n; i++) rename_in(&g_pl_folders.out[i], from, to);
+    if (count) g_pl.rev++;
+    pthread_mutex_lock(&g_lock);
+    Track *open[2] = { &g_eng.trk, &g_eng.next };
+    for (int i = 0; i < 2; i++) {
+        char *now = open[i]->path[0] ? renamed(open[i]->path, from, to) : NULL;
+        if (now && strlen(now) < sizeof(open[i]->path)) strcpy(open[i]->path, now);
+        free(now);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return count;
+}
+
+int pl_rewritten(const char *path) {
+    int count = 0;
+    for (int i = 0; i < g_pl.n; i++) {
+        if (strcmp(g_pl.it[i].path, path)) continue;
+        g_pl.it[i].bad = 0;
+        if (!g_pl.it[i].cue) g_pl.it[i].probed = 0;
+        count++;
+    }
+    return count;
 }
 
 /* While pl_add_new() is at work: the paths listed or left out, in order; adding passes them over */
