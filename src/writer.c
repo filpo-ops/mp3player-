@@ -26,8 +26,8 @@ static size_t riff_info(uint8_t *p, const WriterMeta *m) {
     size_t n = 12;
     char trk[16] = "", text[256];
     if (m->track_no > 0) snprintf(trk, sizeof(trk), "%d", m->track_no);
-    const char *ids[] = { "INAM", "IART", "IPRD", "ITRK", "ICRD" };
-    const char *texts[] = { m->title, m->artist, m->album, trk, m->year };
+    const char *ids[] = { "INAM", "IART", "IPRD", "ITRK", "ICRD", "IGNR" };
+    const char *texts[] = { m->title, m->artist, m->album, trk, m->year, m->genre };
     for (size_t k = 0; k < sizeof(ids) / sizeof(ids[0]); k++) {
         size_t len = header_text(texts[k], text) + 1;
         if (len == 1) continue;
@@ -113,6 +113,7 @@ static void write_flac_meta(const Writer *w) {
     ADD_VC("ARTIST=", m->artist);
     ADD_VC("ALBUM=", m->album);
     ADD_VC("DATE=", m->year);
+    ADD_VC("GENRE=", m->genre);
     if (m->track_no > 0) { snprintf(trk, sizeof(trk), "%d", m->track_no); ADD_VC("TRACKNUMBER=", trk); }
     if (m->has_replay_gain) { snprintf(tg, sizeof(tg), "%+.2f dB", m->replay_gain); ADD_VC("REPLAYGAIN_TRACK_GAIN=", tg); }
     if (m->has_replay_peak) { snprintf(tp, sizeof(tp), "%.6f", m->replay_peak);     ADD_VC("REPLAYGAIN_TRACK_PEAK=", tp); }
@@ -175,7 +176,7 @@ static void write_flac_meta(const Writer *w) {
 /* Keep a copy of the tags for as long as the file is written, all in one block */
 static int writer_keep_meta(Writer *w, const WriterMeta *meta) {
     w->meta = *meta;
-    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album, &w->meta.year, &w->meta.lyrics };
+    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album, &w->meta.year, &w->meta.genre, &w->meta.lyrics };
     const size_t count = sizeof(text) / sizeof(text[0]);
     if (!meta->art) w->meta.art_len = 0;
     size_t size = 1 + w->meta.art_len;
