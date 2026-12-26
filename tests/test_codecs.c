@@ -221,6 +221,7 @@ static void convert_metadata(void) {
         .title = "Caf\xC3\xA9 \xE2\x99\xAA",
         .artist = "Bj\xC3\xB6rk",
         .album = "Homog\xC3\xA9nic",
+        .year = "1997-09-22",
         .track_no = 4,
         .has_replay_gain = 1, .replay_gain = -5.25f,
         .has_replay_peak = 1, .replay_peak = 0.912345f,
@@ -251,6 +252,7 @@ static void convert_metadata(void) {
         CHECK(load_track(paths[k], &t), "load %s", paths[k]);
         CHECK(!strcmp(t.tags.title, meta.title) && !strcmp(t.tags.artist, meta.artist) && !strcmp(t.tags.album, meta.album),
               "%s UTF-8 tags: '%s' / '%s' / '%s'", paths[k], t.tags.title, t.tags.artist, t.tags.album);
+        CHECK(!strcmp(t.tags.year, meta.year), "%s year '%s'", paths[k], t.tags.year);
         CHECK(t.tags.track_no == 4, "%s track_no %d", paths[k], t.tags.track_no);
         CHECK(t.tags.has_replay_gain && fabsf(t.tags.replay_gain + 5.25f) < 0.02f &&
               t.tags.has_replay_peak && fabsf(t.tags.replay_peak - 0.912345f) < 0.001f,
@@ -270,6 +272,7 @@ static void convert_metadata(void) {
     CHECK(!strcmp(tw.tags.title, meta.title) && !strcmp(tw.tags.artist, meta.artist) &&
           !strcmp(tw.tags.album, meta.album) && tw.tags.track_no == 4,
           "WAV UTF-8 tags: '%s' / '%s' / '%s' #%d", tw.tags.title, tw.tags.artist, tw.tags.album, tw.tags.track_no);
+    CHECK(!strcmp(tw.tags.year, meta.year), "WAV year '%s'", tw.tags.year);
     track_free(&tw);
     free(in);
 }

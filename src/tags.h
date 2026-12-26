@@ -29,7 +29,7 @@ void tags_free(ExtraTags *x);
 
 /* Metadata passed into audio encoders (UTF-8; empty/NULL fields are omitted) */
 typedef struct {
-    const char *title, *artist, *album;
+    const char *title, *artist, *album, *year;
     int track_no;
     int has_replay_gain, has_replay_peak;
     float replay_gain, replay_peak;

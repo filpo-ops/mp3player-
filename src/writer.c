@@ -26,9 +26,9 @@ static size_t riff_info(uint8_t *p, const WriterMeta *m) {
     size_t n = 12;
     char trk[16] = "", text[256];
     if (m->track_no > 0) snprintf(trk, sizeof(trk), "%d", m->track_no);
-    const char *ids[4] = { "INAM", "IART", "IPRD", "ITRK" };
-    const char *texts[4] = { m->title, m->artist, m->album, trk };
-    for (int k = 0; k < 4; k++) {
+    const char *ids[] = { "INAM", "IART", "IPRD", "ITRK", "ICRD" };
+    const char *texts[] = { m->title, m->artist, m->album, trk, m->year };
+    for (size_t k = 0; k < sizeof(ids) / sizeof(ids[0]); k++) {
         size_t len = header_text(texts[k], text) + 1;
         if (len == 1) continue;
         memcpy(p + n, ids[k], 4);
@@ -46,11 +46,11 @@ static size_t riff_info(uint8_t *p, const WriterMeta *m) {
 
 /* Header for the WAV / AIFF data written so far (rewritten at the end with the sizes) */
 static void pcm_header(Writer *w) {
-    uint8_t h[1200];
+    uint8_t h[1700];
     size_t n = 0;
     uint32_t bytes = (uint32_t)(w->samples * w->channels * (w->bits / 8)), align = (uint32_t)w->channels * (w->bits / 8);
     if (w->format == FMT_WAV) {
-        uint8_t info[1024];
+        uint8_t info[1600];          /* six texts at most */
         size_t il = riff_info(info, &w->meta);
         memcpy(h, "RIFF", 4);
         put_le32(h + 4, (uint32_t)(4 + 24 + il + 8 + bytes + (bytes & 1)));
@@ -105,13 +105,14 @@ static void pcm_header(Writer *w) {
 static void write_flac_meta(const Writer *w) {
     const WriterMeta *m = &w->meta;
     static const char VENDOR[] = "mp3_player";
-    const char *keys[9], *vals[9];
+    const char *keys[16], *vals[16];
     char trk[16], tg[32], tp[32], ag[32], ap[32];
     int count = 0;
 #define ADD_VC(k, v) do { const char *val_ = (v); if (val_ && val_[0]) { keys[count] = (k); vals[count] = val_; count++; } } while (0)
     ADD_VC("TITLE=", m->title);
     ADD_VC("ARTIST=", m->artist);
     ADD_VC("ALBUM=", m->album);
+    ADD_VC("DATE=", m->year);
     if (m->track_no > 0) { snprintf(trk, sizeof(trk), "%d", m->track_no); ADD_VC("TRACKNUMBER=", trk); }
     if (m->has_replay_gain) { snprintf(tg, sizeof(tg), "%+.2f dB", m->replay_gain); ADD_VC("REPLAYGAIN_TRACK_GAIN=", tg); }
     if (m->has_replay_peak) { snprintf(tp, sizeof(tp), "%.6f", m->replay_peak);     ADD_VC("REPLAYGAIN_TRACK_PEAK=", tp); }
@@ -174,7 +175,7 @@ static void write_flac_meta(const Writer *w) {
 /* Keep a copy of the tags for as long as the file is written, all in one block */
 static int writer_keep_meta(Writer *w, const WriterMeta *meta) {
     w->meta = *meta;
-    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album, &w->meta.lyrics };
+    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album, &w->meta.year, &w->meta.lyrics };
     const size_t count = sizeof(text) / sizeof(text[0]);
     if (!meta->art) w->meta.art_len = 0;
     size_t size = 1 + w->meta.art_len;
