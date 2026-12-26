@@ -228,8 +228,9 @@ static void test_cue_split_batch(void) {
             CHECK(load_track(items[i].out_path, &t), "load split track %d: %s", i + 1, items[i].out_path);
             CHECK(t.total_samples == want_samples[i], "split track %d samples %ld != %ld", i + 1, t.total_samples, want_samples[i]);
             CHECK(!strcmp(t.tags.title, want_title[i]) && !strcmp(t.tags.artist, want_artist[i]) &&
-                  !strcmp(t.tags.album, "Greatest Hits") && t.tags.track_no == i + 1,
-                  "split track %d tags: '%s' / '%s' / '%s' #%d", i + 1, t.tags.title, t.tags.artist, t.tags.album, t.tags.track_no);
+                  !strcmp(t.tags.album, "Greatest Hits") && t.tags.track_no == i + 1 && t.tags.track_total == 3,
+                  "split track %d tags: '%s' / '%s' / '%s' #%d of %d", i + 1, t.tags.title, t.tags.artist, t.tags.album,
+                  t.tags.track_no, t.tags.track_total);
             sum_samples += t.total_samples;
             track_free(&t);
         }

@@ -36,7 +36,7 @@ typedef struct {
     int has_range;
     int range[2];                /* CD frames (1/75 s): [start, end], end <= 0 means to EOF */
     char title[256], artist[256], album[256];
-    int track_no;
+    int track_no, track_total;
     /* Results populated by convert_batch() */
     int ok;
     long in_bytes, out_bytes;
