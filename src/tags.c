@@ -126,6 +126,61 @@ void tag_number(const char *s, int *no, int *total) {
     if (of) *total = of;
 }
 
+void genre_add(char *out, size_t out_max, const char *genre) {
+    while (*genre == ' ') genre++;
+    size_t len = strlen(genre), n = strlen(out);
+    while (len > 0 && genre[len - 1] == ' ') len--;
+    if (len == 0) return;
+    for (const char *p = out; *p; ) {
+        const char *end = strstr(p, "; ");
+        size_t have = end ? (size_t)(end - p) : strlen(p);
+        if (have == len && !strncasecmp(p, genre, len)) return;
+        p += have + (end ? 2 : 0);
+    }
+    if (n + (n ? 2 : 0) + len >= out_max) return;
+    snprintf(out + n, out_max - n, "%s%.*s", n ? "; " : "", (int)len, genre);
+}
+
+/* The genres ID3 has numbers for: ID3v1's 80, and those Winamp added */
+static const char *const GENRES[192] = {
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz", "Metal", "New Age",
+    "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno", "Industrial", "Alternative", "Ska",
+    "Death Metal", "Pranks", "Soundtrack", "Euro-Techno", "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion",
+    "Trance", "Classical", "Instrumental", "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise",
+    "Alternative Rock", "Bass", "Soul", "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock",
+    "Ethnic", "Gothic", "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream",
+    "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle", "Native American",
+    "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer", "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz",
+    "Polka", "Retro", "Musical", "Rock & Roll", "Hard Rock", "Folk", "Folk-Rock", "National Folk", "Swing",
+    "Fast Fusion", "Bebop", "Latin", "Revival", "Celtic", "Bluegrass", "Avantgarde", "Gothic Rock",
+    "Progressive Rock", "Psychedelic Rock", "Symphonic Rock", "Slow Rock", "Big Band", "Chorus", "Easy Listening",
+    "Acoustic", "Humour", "Speech", "Chanson", "Opera", "Chamber Music", "Sonata", "Symphony", "Booty Bass", "Primus",
+    "Porn Groove", "Satire", "Slow Jam", "Club", "Tango", "Samba", "Folklore", "Ballad", "Power Ballad",
+    "Rhythmic Soul", "Freestyle", "Duet", "Punk Rock", "Drum Solo", "A Cappella", "Euro-House", "Dance Hall", "Goa",
+    "Drum & Bass", "Club-House", "Hardcore Techno", "Terror", "Indie", "BritPop", "Afro-Punk", "Polsk Punk", "Beat",
+    "Christian Gangsta Rap", "Heavy Metal", "Black Metal", "Crossover", "Contemporary Christian", "Christian Rock",
+    "Merengue", "Salsa", "Thrash Metal", "Anime", "JPop", "Synthpop", "Abstract", "Art Rock", "Baroque", "Bhangra",
+    "Big Beat", "Breakbeat", "Chillout", "Downtempo", "Dub", "EBM", "Eclectic", "Electro", "Electroclash", "Emo",
+    "Experimental", "Garage", "Global", "IDM", "Illbient", "Industro-Goth", "Jam Band", "Krautrock", "Leftfield",
+    "Lounge", "Math Rock", "New Romantic", "Nu-Breakz", "Post-Punk", "Post-Rock", "Psytrance", "Shoegaze",
+    "Space Rock", "Trop Rock", "World Music", "Neoclassical", "Audiobook", "Audio Theatre", "Neue Deutsche Welle",
+    "Podcast", "Indie Rock", "G-Funk", "Dubstep", "Garage Rock", "Psybient"
+};
+
+/* What the len bytes at s stand for in an ID3 genre: a number, RX or CR; NULL when
+ * they are no code, "" for a number without a name */
+static const char *genre_code(const char *s, size_t len) {
+    if (len == 2 && !memcmp(s, "RX", 2)) return "Remix";
+    if (len == 2 && !memcmp(s, "CR", 2)) return "Cover";
+    if (len < 1 || len > 3) return NULL;
+    int v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return NULL;
+        v = v * 10 + (s[i] - '0');
+    }
+    return v < (int)(sizeof(GENRES) / sizeof(GENRES[0])) ? GENRES[v] : "";
+}
+
 /* Whether the NUL-terminated text s is UTF-8 */
 int utf8_ok(const char *s) {
     for (const uint8_t *p = (const uint8_t *)s; *p; ) {
@@ -274,6 +329,33 @@ static void id3_string(int enc, const uint8_t *p, size_t len, char *out, size_t 
         for (size_t i = 0; i < len && p[i]; i++) if (!utf8_put(out, n, out_max, p[i])) break;
     }
     out[*n] = '\0';
+}
+
+/* TCON, into names joined with "; ". Up to v2.3 a genre is "(17)", "(17)Hard Rock",
+ * "(4)(17)" or plain text, whose own first bracket is doubled; v2.4 has a list of
+ * numbers and names with NULs between them. Files mix the two, so both are always read. */
+static void id3_genre(const uint8_t *p, size_t len, char *out, size_t out_max) {
+    out[0] = '\0';
+    if (len < 2 || p[0] > 3) return;
+    int enc = p[0];
+    for (size_t i = 1; i < len; ) {
+        char value[128];
+        size_t n = 0, end = i + id3_string_end(enc, p + i, len - i);
+        /* only the first string need have the byte order mark */
+        if (enc == 1 && i == 1 && end >= 3 && p[1] == 0xFE && p[2] == 0xFF) { enc = 2; i = 3; }
+        id3_string(enc, p + i, end - i, value, &n, sizeof(value));
+        i = end;
+        const char *s = value, *name = genre_code(value, n);
+        if (name && name[0]) { genre_add(out, out_max, name); continue; }
+        while (*s == '(') {
+            const char *close = strchr(s, ')');
+            if (s[1] == '(') { s++; break; }
+            if (!close || !(name = genre_code(s + 1, (size_t)(close - s - 1)))) break;
+            genre_add(out, out_max, name);
+            s = close + 1;
+        }
+        genre_add(out, out_max, s);
+    }
 }
 
 /* USLT: encoding, language, a description, then the words */
@@ -430,6 +512,7 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             if (!memcmp(fid, ver == 2 ? "TP1" : "TPE1", id_len)) id3_text_utf8(body, blen, x->artist, sizeof(x->artist));
             if (!memcmp(fid, ver == 2 ? "TAL" : "TALB", id_len)) id3_text_utf8(body, blen, x->album, sizeof(x->album));
             if (!memcmp(fid, ver == 2 ? "TP2" : "TPE2", id_len)) id3_text_utf8(body, blen, x->album_artist, sizeof(x->album_artist));
+            if (!memcmp(fid, ver == 2 ? "TCO" : "TCON", id_len)) id3_genre(body, blen, x->genre, sizeof(x->genre));
             if (!memcmp(fid, ver == 2 ? "TRK" : "TRCK", id_len)) {
                 char num[16];
                 id3_text(body, blen, num, sizeof(num));
@@ -571,6 +654,7 @@ int parse_id3v1(const uint8_t *data, size_t size, char *artist, size_t artist_ma
                 ascii_end(x->year, n);
             }
         }
+        if (!x->genre[0] && t[127] < sizeof(GENRES) / sizeof(GENRES[0])) genre_add(x->genre, sizeof(x->genre), GENRES[t[127]]);
         if (x->track_no == 0 && t[125] == 0 && t[126] != 0) x->track_no = t[126];
     }
     return 1;
