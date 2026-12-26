@@ -1111,7 +1111,7 @@ static void id3_add_txxx(uint8_t **buf, size_t *len, size_t *cap, const char *de
     *len += 10 + blen;
 }
 
-/* ID3v2.4 tag in UTF-8: title, artist, album, year, genre, track number, ReplayGain, lyrics, cover art */
+/* ID3v2.4 tag in UTF-8: title, artist, album and its artist, year, genre, track number, ReplayGain, lyrics, cover art */
 static void write_id3_meta(FILE *f, const WriterMeta *m) {
     if (!m) return;
     uint8_t *tag = NULL;
@@ -1122,6 +1122,7 @@ static void write_id3_meta(FILE *f, const WriterMeta *m) {
     id3_add_text(&tag, &n, &cap, "TIT2", m->title);
     id3_add_text(&tag, &n, &cap, "TPE1", m->artist);
     id3_add_text(&tag, &n, &cap, "TALB", m->album);
+    id3_add_text(&tag, &n, &cap, "TPE2", m->album_artist);
     id3_add_text(&tag, &n, &cap, "TDRC", m->year);
     id3_add_text(&tag, &n, &cap, "TCON", m->genre);
     if (m->track_no > 0) {

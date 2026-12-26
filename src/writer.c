@@ -112,6 +112,7 @@ static void write_flac_meta(const Writer *w) {
     ADD_VC("TITLE=", m->title);
     ADD_VC("ARTIST=", m->artist);
     ADD_VC("ALBUM=", m->album);
+    ADD_VC("ALBUMARTIST=", m->album_artist);
     ADD_VC("DATE=", m->year);
     ADD_VC("GENRE=", m->genre);
     if (m->track_no > 0) { snprintf(trk, sizeof(trk), "%d", m->track_no); ADD_VC("TRACKNUMBER=", trk); }
@@ -176,7 +177,8 @@ static void write_flac_meta(const Writer *w) {
 /* Keep a copy of the tags for as long as the file is written, all in one block */
 static int writer_keep_meta(Writer *w, const WriterMeta *meta) {
     w->meta = *meta;
-    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album, &w->meta.year, &w->meta.genre, &w->meta.lyrics };
+    const char **text[] = { &w->meta.title, &w->meta.artist, &w->meta.album,
+                           &w->meta.album_artist, &w->meta.year, &w->meta.genre, &w->meta.lyrics };
     const size_t count = sizeof(text) / sizeof(text[0]);
     if (!meta->art) w->meta.art_len = 0;
     size_t size = 1 + w->meta.art_len;

@@ -290,7 +290,7 @@ static int convert_file_ex(const char *in_path, const char *out_path, int format
                   : (t.tags.artist[0] ? t.tags.artist : t.artist),
         .album = (override_meta && override_meta->album && override_meta->album[0]) ? override_meta->album
                  : t.tags.album,
-        .year = t.tags.year, .genre = t.tags.genre,
+        .album_artist = t.tags.album_artist, .year = t.tags.year, .genre = t.tags.genre,
         .track_no = (override_meta && override_meta->track_no > 0) ? override_meta->track_no : t.tags.track_no,
         .has_replay_gain = t.tags.has_replay_gain, .replay_gain = t.tags.replay_gain,
         .has_replay_peak = t.tags.has_replay_peak, .replay_peak = t.tags.replay_peak,
