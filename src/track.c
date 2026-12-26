@@ -52,7 +52,7 @@ int wav_open(Track *t) {
                 if (!memcmp(b + p, "ITRK", 4)) {
                     char num[16];
                     text_utf8(b + p + 8, sl, num, sizeof(num));
-                    t->tags.track_no = atoi(num);
+                    tag_number(num, &t->tags.track_no, &t->tags.track_total);
                 }
                 p += 8 + sl + (sl & 1);
             }
@@ -411,7 +411,17 @@ static size_t base64_decode(const uint8_t *in, size_t len, uint8_t *out) {
     return n;
 }
 
+/* If comment c is key ("NAME=") with a number, or a number and a total ("3/12"), take them */
+static void comment_number(const uint8_t *c, size_t len, const char *key, int *no, int *total) {
+    size_t kl = strlen(key);
+    if (len <= kl || strncasecmp((const char *)c, key, kl)) return;
+    char num[16];
+    text_utf8(c + kl, len - kl, num, sizeof(num));
+    tag_number(num, no, total);
+}
+
 void flac_comments(Track *t, const uint8_t *d, size_t len) {
+    int unused = 0;
     if (len < 8) return;
     size_t p = (size_t)4 + (size_t)le32(d);
     if (p + 4 > len) return;
@@ -429,11 +439,9 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         if (cl > 6 && !strncasecmp(c, "ALBUM=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.album, sizeof(t->tags.album));
         if (cl > 5 && (!strncasecmp(c, "DATE=", 5) || !strncasecmp(c, "YEAR=", 5)) && !t->tags.year[0])
             text_utf8(d + p + 5, cl - 5, t->tags.year, sizeof(t->tags.year));
-        if (cl > 12 && !strncasecmp(c, "TRACKNUMBER=", 12)) {
-            char num[16];
-            text_utf8(d + p + 12, cl - 12, num, sizeof(num));
-            t->tags.track_no = atoi(num);
-        }
+        comment_number(d + p, cl, "TRACKNUMBER=", &t->tags.track_no, &t->tags.track_total);
+        comment_number(d + p, cl, "TRACKTOTAL=", &t->tags.track_total, &unused);
+        comment_number(d + p, cl, "TOTALTRACKS=", &t->tags.track_total, &unused);
         if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
                         !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
             char num[32], *endp = NULL;

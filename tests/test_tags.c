@@ -70,8 +70,8 @@ int main(void) {
     CHECK(end == t.n, "v2.3: tag ends at %zu, not %zu", end, t.n);
     CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "v2.3 ASCII: '%s' / '%s'", title, artist);
     CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk"), "v2.3 UTF-8: '%s' / '%s'", x.title, x.artist);
-    CHECK(!strcmp(x.album, "Album") && x.track_no == 3 && !strcmp(x.year, "2024"),
-          "v2.3: album '%s', track %d, year '%s'", x.album, x.track_no, x.year);
+    CHECK(!strcmp(x.album, "Album") && x.track_no == 3 && x.track_total == 12 && !strcmp(x.year, "2024"),
+          "v2.3: album '%s', track %d of %d, year '%s'", x.album, x.track_no, x.track_total, x.year);
     CHECK(x.has_replay_gain && fabsf(x.replay_gain + 6.5f) < 0.01f, "v2.3: ReplayGain %d %.2f", x.has_replay_gain, x.replay_gain);
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
@@ -303,6 +303,17 @@ int main(void) {
     CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
     utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
     CHECK(!strcmp(out, "\xE2\x99\xAA\xE2\x99\xAA"), "utf8_copy does not split a character: %zu bytes", strlen(out));
+
+    /* "3/12" and what else is found in its place */
+    static const struct { const char *s; int no, total; } NUM[] = {
+        { "3", 3, 0 }, { "03/12", 3, 12 }, { " 3 / 12", 3, 12 }, { "/12", 0, 12 }, { "3/", 3, 0 }, { "", 0, 0 },
+        { "A1", 0, 0 }, { "-3/-1", 0, 0 }, { "99999999999", 0, 0 }, { "3/0", 3, 0 }
+    };
+    for (size_t i = 0; i < sizeof(NUM) / sizeof(NUM[0]); i++) {
+        int no = 0, total = 0;
+        tag_number(NUM[i].s, &no, &total);
+        CHECK(no == NUM[i].no && total == NUM[i].total, "tag_number '%s': %d of %d", NUM[i].s, no, total);
+    }
 
     /* Malformed UTF-8 must not eat subsequent ASCII, and utf8_ok rejects overlong/surrogates/>U+10FFFF */
     text_utf8((const uint8_t *)"\xC3" "abc", 4, out, sizeof(out));

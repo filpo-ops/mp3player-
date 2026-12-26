@@ -112,6 +112,20 @@ void utf8_line(const uint8_t *p, size_t len, char *out, size_t out_max) {
     }
 }
 
+/* The number s starts with, if it can be a track's or disc's; else 0 */
+static int count_from(const char *s) {
+    long v = strtol(s, NULL, 10);
+    return (v > 0 && v <= 99999) ? (int)v : 0;
+}
+
+void tag_number(const char *s, int *no, int *total) {
+    int n = count_from(s);
+    const char *slash = strchr(s, '/');
+    int of = slash ? count_from(slash + 1) : 0;
+    if (n) *no = n;
+    if (of) *total = of;
+}
+
 /* Whether the NUL-terminated text s is UTF-8 */
 int utf8_ok(const char *s) {
     for (const uint8_t *p = (const uint8_t *)s; *p; ) {
@@ -418,7 +432,7 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             if (!memcmp(fid, ver == 2 ? "TRK" : "TRCK", id_len)) {
                 char num[16];
                 id3_text(body, blen, num, sizeof(num));
-                x->track_no = atoi(num);
+                tag_number(num, &x->track_no, &x->track_total);
             }
             if ((ver == 2 && !memcmp(fid, "TYE", 3)) ||
                 (ver >= 3 && (!memcmp(fid, "TYER", 4) || !memcmp(fid, "TDRC", 4)))) {

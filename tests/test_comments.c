@@ -1,0 +1,36 @@
+/* Vorbis comments, as FLAC, Ogg Vorbis and Opus files have them, built and then read */
+#include "test.h"
+#include "track.h"
+
+/* Read comments ("KEY=value", up to a NULL) into a fresh track */
+static void comments(Track *t, const char *const *list) {
+    static uint8_t b[4096];
+    size_t n = 4, count = 0;
+    put_le32(b, 0);              /* no vendor string */
+    n += 4;
+    for (; list[count]; count++) {
+        size_t len = strlen(list[count]);
+        put_le32(b + n, (uint32_t)len);
+        memcpy(b + n + 4, list[count], len);
+        n += 4 + len;
+    }
+    put_le32(b + 4, (uint32_t)count);
+    memset(t, 0, sizeof(*t));
+    flac_comments(t, b, n);
+}
+
+int main(void) {
+    static Track t;
+
+    /* The track total: after a slash, or in a comment of its own under either name */
+    comments(&t, (const char *const[]){ "TRACKNUMBER=3/12", NULL });
+    CHECK(t.tags.track_no == 3 && t.tags.track_total == 12, "3/12: %d of %d", t.tags.track_no, t.tags.track_total);
+    comments(&t, (const char *const[]){ "tracktotal=9", "tracknumber=04", NULL });
+    CHECK(t.tags.track_no == 4 && t.tags.track_total == 9, "TRACKTOTAL: %d of %d", t.tags.track_no, t.tags.track_total);
+    comments(&t, (const char *const[]){ "TRACKNUMBER=5", "TOTALTRACKS=10", NULL });
+    CHECK(t.tags.track_no == 5 && t.tags.track_total == 10, "TOTALTRACKS: %d of %d", t.tags.track_no, t.tags.track_total);
+    comments(&t, (const char *const[]){ "TRACKNUMBER=", "TRACKTOTAL=none", NULL });
+    CHECK(t.tags.track_no == 0 && t.tags.track_total == 0, "no numbers: %d of %d", t.tags.track_no, t.tags.track_total);
+
+    return test_done("comments");
+}
