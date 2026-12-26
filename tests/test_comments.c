@@ -41,5 +41,12 @@ int main(void) {
     comments(&t, (const char *const[]){ "discnumber=2", "totaldiscs=4", NULL });
     CHECK(t.tags.disc_no == 2 && t.tags.disc_total == 4, "TOTALDISCS: disc %d of %d", t.tags.disc_no, t.tags.disc_total);
 
+    /* The album's artist beside the track's, under both names in use */
+    comments(&t, (const char *const[]){ "ALBUMARTIST=Bj\xC3\xB6rk", "ARTIST=Guest", NULL });
+    CHECK(!strcmp(t.tags.album_artist, "Bj\xC3\xB6rk") && !strcmp(t.tags.artist, "Guest"),
+          "ALBUMARTIST: '%s', artist '%s'", t.tags.album_artist, t.tags.artist);
+    comments(&t, (const char *const[]){ "album artist=Various", NULL });
+    CHECK(!strcmp(t.tags.album_artist, "Various"), "ALBUM ARTIST: '%s'", t.tags.album_artist);
+
     return test_done("comments");
 }

@@ -437,6 +437,8 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.title, sizeof(t->tags.title));
         if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) utf8_copy(d + p + 7, cl - 7, t->tags.artist, sizeof(t->tags.artist));
         if (cl > 6 && !strncasecmp(c, "ALBUM=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.album, sizeof(t->tags.album));
+        size_t aa = (cl > 12 && !strncasecmp(c, "ALBUMARTIST=", 12)) ? 12 : (cl > 13 && !strncasecmp(c, "ALBUM ARTIST=", 13)) ? 13 : 0;
+        if (aa) utf8_copy(d + p + aa, cl - aa, t->tags.album_artist, sizeof(t->tags.album_artist));
         if (cl > 5 && (!strncasecmp(c, "DATE=", 5) || !strncasecmp(c, "YEAR=", 5)) && !t->tags.year[0])
             text_utf8(d + p + 5, cl - 5, t->tags.year, sizeof(t->tags.year));
         comment_number(d + p, cl, "TRACKNUMBER=", &t->tags.track_no, &t->tags.track_total);

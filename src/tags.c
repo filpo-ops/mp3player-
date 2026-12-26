@@ -429,6 +429,7 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
             if (!memcmp(fid, ver == 2 ? "TT2" : "TIT2", id_len)) id3_text_utf8(body, blen, x->title, sizeof(x->title));
             if (!memcmp(fid, ver == 2 ? "TP1" : "TPE1", id_len)) id3_text_utf8(body, blen, x->artist, sizeof(x->artist));
             if (!memcmp(fid, ver == 2 ? "TAL" : "TALB", id_len)) id3_text_utf8(body, blen, x->album, sizeof(x->album));
+            if (!memcmp(fid, ver == 2 ? "TP2" : "TPE2", id_len)) id3_text_utf8(body, blen, x->album_artist, sizeof(x->album_artist));
             if (!memcmp(fid, ver == 2 ? "TRK" : "TRCK", id_len)) {
                 char num[16];
                 id3_text(body, blen, num, sizeof(num));

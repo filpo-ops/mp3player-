@@ -7,7 +7,7 @@
 /* Tags as written, in UTF-8, for the window and the desktop, and
  * where the embedded cover picture is */
 typedef struct {
-    char title[256], artist[256], album[256];
+    char title[256], artist[256], album[256], album_artist[256];
     char year[16];
     int track_no, track_total, disc_no, disc_total;   /* 0: not known */
     float replay_gain, replay_peak;
