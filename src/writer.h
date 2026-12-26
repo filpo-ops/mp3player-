@@ -19,15 +19,8 @@ typedef struct {
     FlacEnc *flac;
     Mp3Enc *mp3;
     Resampler *rs;
-    char artist[256], song[256], album[256];
-    int track_no;
-    int has_replay_gain, has_replay_peak;
-    float replay_gain, replay_peak;
-    int has_album_gain, has_album_peak;
-    float album_gain, album_peak;
-    char *lyrics;
-    uint8_t *art;
-    size_t art_len;
+    WriterMeta meta;             /* the tags; what it points to is in meta_mem */
+    uint8_t *meta_mem;
 } Writer;
 
 int writer_open(Writer *w, const char *path, int format, int channels, int rate, int bits, int kbps, const char *artist, const char *song);
