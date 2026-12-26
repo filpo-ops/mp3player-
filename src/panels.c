@@ -668,6 +668,14 @@ static void info_row(int x, int y, int w, const char *label, const char *val, ui
     g_clip = saved;
 }
 
+/* "4", "4/10" or "?/10"; "" when neither is known */
+static void info_number(char *out, size_t max, int no, int total) {
+    out[0] = '\0';
+    if (no > 0 && total > 0) snprintf(out, max, "%d/%d", no, total);
+    else if (no > 0)         snprintf(out, max, "%d", no);
+    else if (total > 0)      snprintf(out, max, "?/%d", total);
+}
+
 /* Compact read-only metadata inspector overlay showing tags, audio properties,
  * ReplayGain, cover art dimensions, and full file path */
 void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
@@ -678,24 +686,28 @@ void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
     gui_icon(&ICON_CLOSE, R_INFO_CLOSE.x + 7 + push, R_INFO_CLOSE.y + 3 + push, C_ICE, 2);
     gui_screen(ox + 22, oy + 156, 676, 148);
 
+    /* Rows of 13 pixels: eight in each column */
+    const int y0 = oy + 163, step = 13;
     const int lx = ox + 32, lw = 320, rx = ox + 368, rw = 320;
     gui_rect(ox + 358, oy + 162, 2, 118, C_PANEL_LO);
 
-    /* Left column: tags, ReplayGain, cover art */
+    /* Left column: tags, ReplayGain */
     const char *title = trk->tags.title[0] ? trk->tags.title : trk->title;
     const char *artist = trk->tags.artist[0] ? trk->tags.artist : trk->artist;
-    info_row(lx, oy + 164, lw, "TITLE", title, C_WHITE);
-    info_row(lx, oy + 178, lw, "ARTIST", artist, C_CYAN);
-    info_row(lx, oy + 192, lw, "ALBUM", trk->tags.album, C_YELLOW);
+    info_row(lx, y0, lw, "TITLE", title, C_WHITE);
+    info_row(lx, y0 + step, lw, "ARTIST", artist, C_CYAN);
+    info_row(lx, y0 + 2 * step, lw, "ALBUM", trk->tags.album, C_YELLOW);
 
-    char ty[64] = "";
-    if (trk->tags.track_no > 0 && trk->tags.year[0])
-        snprintf(ty, sizeof(ty), "#%d   YEAR %s", trk->tags.track_no, trk->tags.year);
-    else if (trk->tags.track_no > 0)
-        snprintf(ty, sizeof(ty), "#%d", trk->tags.track_no);
-    else if (trk->tags.year[0])
-        snprintf(ty, sizeof(ty), "YEAR %s", trk->tags.year);
-    info_row(lx, oy + 206, lw, "TRACK/YR", ty, C_ICE);
+    info_row(lx, y0 + 3 * step, lw, "ALB ARTIST", trk->tags.album_artist, C_CYAN);
+    info_row(lx, y0 + 4 * step, lw, "GENRE", trk->tags.genre, C_PINK);
+
+    char nums[96] = "", part[32];
+    info_number(part, sizeof(part), trk->tags.track_no, trk->tags.track_total);
+    if (part[0]) snprintf(nums, sizeof(nums), "#%s   ", part);
+    info_number(part, sizeof(part), trk->tags.disc_no, trk->tags.disc_total);
+    if (part[0]) snprintf(nums + strlen(nums), sizeof(nums) - strlen(nums), "DISC %s   ", part);
+    if (trk->tags.year[0]) snprintf(nums + strlen(nums), sizeof(nums) - strlen(nums), "YEAR %s", trk->tags.year);
+    info_row(lx, y0 + 5 * step, lw, "TRACK/YR", nums, C_ICE);
 
     char rg_t[64] = "", rg_a[64] = "";
     if (trk->has_replay_gain) {
@@ -710,8 +722,43 @@ void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
         else
             snprintf(rg_a, sizeof(rg_a), "%+.2f dB", trk->tags.album_gain);
     }
-    info_row(lx, oy + 220, lw, "RG TRACK", rg_t, C_LIME);
-    info_row(lx, oy + 234, lw, "RG ALBUM", rg_a, C_LIME);
+    info_row(lx, y0 + 6 * step, lw, "RG TRACK", rg_t, C_LIME);
+    info_row(lx, y0 + 7 * step, lw, "RG ALBUM", rg_a, C_LIME);
+
+    /* Right column: codec, audio format, file size, lyrics, cover art */
+    info_row(rx, y0, rw, "CODEC", trk->kind, C_WHITE);
+    char depth[32];
+    if (trk->format == FMT_MP3 || trk->format == FMT_OGG || trk->format == FMT_OPUS) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
+    else if (trk->is_float) snprintf(depth, sizeof(depth), "32-BIT FLOAT");
+    else snprintf(depth, sizeof(depth), "%d-BIT PCM", trk->bits ? trk->bits : 16);
+    info_row(rx, y0 + step, rw, "FORMAT", depth, C_CYAN);
+
+    int rate = trk->sample_rate > 0 ? trk->sample_rate : (hdr->sample_rate ? hdr->sample_rate : 44100);
+    int ch = trk->channels > 0 ? trk->channels : hdr->channels;
+    char sr[48];
+    snprintf(sr, sizeof(sr), "%d HZ  %s", rate, ch == 1 ? "MONO" : "STEREO");
+    info_row(rx, y0 + 2 * step, rw, "SAMPLE", sr, C_ICE);
+
+    char br[48];
+    int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
+    snprintf(br, sizeof(br), "%d KBPS", kbps);
+    info_row(rx, y0 + 3 * step, rw, "BITRATE", br, C_YELLOW);
+
+    char dur[64], tstr[16], sz[24];
+    int tot_sec = (rate > 0 && trk->total_samples > 0) ? (int)(trk->total_samples / rate) : 0;
+    fmt_time(tstr, sizeof(tstr), tot_sec);
+    fmt_size(sz, sizeof(sz), (double)trk->size);
+    snprintf(dur, sizeof(dur), "%s   (%s)", tstr, sz);
+    info_row(rx, y0 + 4 * step, rw, "LENGTH", dur, C_ICE);
+
+    char lyr[48];
+    if (g_lyrics.n > 0) snprintf(lyr, sizeof(lyr), "%s (%d LINES)", g_lyrics.synced ? "SYNCED" : "PLAIN", g_lyrics.n);
+    else                snprintf(lyr, sizeof(lyr), "NONE");
+    info_row(rx, y0 + 5 * step, rw, "LYRICS", lyr, g_lyrics.n > 0 ? C_LIME : C_MUTED);
+
+    char frames[48];
+    snprintf(frames, sizeof(frames), "%d BLOCKS  (%ld SAMPLES)", trk->total_frames, trk->total_samples);
+    info_row(rx, y0 + 6 * step, rw, "FRAMES", frames, C_DIM);
 
     char art_str[64] = "NONE";
     if (g_albumart.ok && g_albumart.orig_w > 0 && g_albumart.orig_h > 0) {
@@ -720,42 +767,7 @@ void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
     } else if (g_albumart.ok) {
         snprintf(art_str, sizeof(art_str), "PRESENT");
     }
-    info_row(lx, oy + 248, lw, "COVER", art_str, g_albumart.ok ? C_PINK : C_MUTED);
-
-    /* Right column: codec, audio format, file size, lyrics */
-    info_row(rx, oy + 164, rw, "CODEC", trk->kind, C_WHITE);
-    char depth[32];
-    if (trk->format == FMT_MP3 || trk->format == FMT_OGG || trk->format == FMT_OPUS) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
-    else if (trk->is_float) snprintf(depth, sizeof(depth), "32-BIT FLOAT");
-    else snprintf(depth, sizeof(depth), "%d-BIT PCM", trk->bits ? trk->bits : 16);
-    info_row(rx, oy + 178, rw, "FORMAT", depth, C_CYAN);
-
-    int rate = trk->sample_rate > 0 ? trk->sample_rate : (hdr->sample_rate ? hdr->sample_rate : 44100);
-    int ch = trk->channels > 0 ? trk->channels : hdr->channels;
-    char sr[48];
-    snprintf(sr, sizeof(sr), "%d HZ  %s", rate, ch == 1 ? "MONO" : "STEREO");
-    info_row(rx, oy + 192, rw, "SAMPLE", sr, C_ICE);
-
-    char br[48];
-    int kbps = trk->path[0] ? trk->kbps : hdr->bitrate / 1000;
-    snprintf(br, sizeof(br), "%d KBPS", kbps);
-    info_row(rx, oy + 206, rw, "BITRATE", br, C_YELLOW);
-
-    char dur[64], tstr[16], sz[24];
-    int tot_sec = (rate > 0 && trk->total_samples > 0) ? (int)(trk->total_samples / rate) : 0;
-    fmt_time(tstr, sizeof(tstr), tot_sec);
-    fmt_size(sz, sizeof(sz), (double)trk->size);
-    snprintf(dur, sizeof(dur), "%s   (%s)", tstr, sz);
-    info_row(rx, oy + 220, rw, "LENGTH", dur, C_ICE);
-
-    char lyr[48];
-    if (g_lyrics.n > 0) snprintf(lyr, sizeof(lyr), "%s (%d LINES)", g_lyrics.synced ? "SYNCED" : "PLAIN", g_lyrics.n);
-    else                snprintf(lyr, sizeof(lyr), "NONE");
-    info_row(rx, oy + 234, rw, "LYRICS", lyr, g_lyrics.n > 0 ? C_LIME : C_MUTED);
-
-    char frames[48];
-    snprintf(frames, sizeof(frames), "%d BLOCKS  (%ld SAMPLES)", trk->total_frames, trk->total_samples);
-    info_row(rx, oy + 248, rw, "FRAMES", frames, C_DIM);
+    info_row(rx, y0 + 7 * step, rw, "COVER", art_str, g_albumart.ok ? C_PINK : C_MUTED);
 
     /* Bottom bar: full path */
     gui_rect(ox + 28, oy + 266, 664, 2, C_PANEL_LO);
