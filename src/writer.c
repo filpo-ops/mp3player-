@@ -106,7 +106,7 @@ static void write_flac_meta(const Writer *w) {
     const WriterMeta *m = &w->meta;
     static const char VENDOR[] = "mp3_player";
     const char *keys[16], *vals[16];
-    char trk[16], tg[32], tp[32], ag[32], ap[32];
+    char trk[16], trks[16], disc[16], discs[16], tg[32], tp[32], ag[32], ap[32];
     int count = 0;
 #define ADD_VC(k, v) do { const char *val_ = (v); if (val_ && val_[0]) { keys[count] = (k); vals[count] = val_; count++; } } while (0)
     ADD_VC("TITLE=", m->title);
@@ -116,6 +116,9 @@ static void write_flac_meta(const Writer *w) {
     ADD_VC("DATE=", m->year);
     ADD_VC("GENRE=", m->genre);
     if (m->track_no > 0) { snprintf(trk, sizeof(trk), "%d", m->track_no); ADD_VC("TRACKNUMBER=", trk); }
+    if (m->track_total > 0) { snprintf(trks, sizeof(trks), "%d", m->track_total); ADD_VC("TRACKTOTAL=", trks); }
+    if (m->disc_no > 0)    { snprintf(disc, sizeof(disc), "%d", m->disc_no);       ADD_VC("DISCNUMBER=", disc); }
+    if (m->disc_total > 0) { snprintf(discs, sizeof(discs), "%d", m->disc_total);  ADD_VC("DISCTOTAL=", discs); }
     if (m->has_replay_gain) { snprintf(tg, sizeof(tg), "%+.2f dB", m->replay_gain); ADD_VC("REPLAYGAIN_TRACK_GAIN=", tg); }
     if (m->has_replay_peak) { snprintf(tp, sizeof(tp), "%.6f", m->replay_peak);     ADD_VC("REPLAYGAIN_TRACK_PEAK=", tp); }
     if (m->has_album_gain)  { snprintf(ag, sizeof(ag), "%+.2f dB", m->album_gain);  ADD_VC("REPLAYGAIN_ALBUM_GAIN=", ag); }

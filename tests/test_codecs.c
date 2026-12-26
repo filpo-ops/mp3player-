@@ -222,7 +222,7 @@ static void convert_metadata(void) {
         .artist = "Bj\xC3\xB6rk",
         .album = "Homog\xC3\xA9nic",
         .album_artist = "Bj\xC3\xB6rk & Friends", .year = "1997-09-22", .genre = "Trip-Hop; \xC3\x89lectronique",
-        .track_no = 4,
+        .track_no = 4, .track_total = 10, .disc_no = 1, .disc_total = 2,
         .has_replay_gain = 1, .replay_gain = -5.25f,
         .has_replay_peak = 1, .replay_peak = 0.912345f,
         .has_album_gain = 1,  .album_gain = -4.50f,
@@ -255,7 +255,8 @@ static void convert_metadata(void) {
         CHECK(!strcmp(t.tags.album_artist, meta.album_artist), "%s album artist '%s'", paths[k], t.tags.album_artist);
         CHECK(!strcmp(t.tags.year, meta.year), "%s year '%s'", paths[k], t.tags.year);
         CHECK(!strcmp(t.tags.genre, meta.genre), "%s genre '%s'", paths[k], t.tags.genre);
-        CHECK(t.tags.track_no == 4, "%s track_no %d", paths[k], t.tags.track_no);
+        CHECK(t.tags.track_no == 4 && t.tags.track_total == 10, "%s track %d of %d", paths[k], t.tags.track_no, t.tags.track_total);
+        CHECK(t.tags.disc_no == 1 && t.tags.disc_total == 2, "%s disc %d of %d", paths[k], t.tags.disc_no, t.tags.disc_total);
         CHECK(t.tags.has_replay_gain && fabsf(t.tags.replay_gain + 5.25f) < 0.02f &&
               t.tags.has_replay_peak && fabsf(t.tags.replay_peak - 0.912345f) < 0.001f,
               "%s track RG: %d %.2f / %d %.4f", paths[k], t.tags.has_replay_gain, t.tags.replay_gain, t.tags.has_replay_peak, t.tags.replay_peak);

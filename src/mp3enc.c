@@ -1098,6 +1098,14 @@ static void id3_add_text(uint8_t **buf, size_t *len, size_t *cap, const char id[
     *len += 11 + slen;
 }
 
+/* "3" or "3/12"; a total alone as "0/12", since the number has to be there */
+static void id3_add_number(uint8_t **buf, size_t *len, size_t *cap, const char id[4], int no, int total) {
+    char num[32] = "";
+    if (total > 0)   snprintf(num, sizeof(num), "%d/%d", no > 0 ? no : 0, total);
+    else if (no > 0) snprintf(num, sizeof(num), "%d", no);
+    id3_add_text(buf, len, cap, id, num);
+}
+
 static void id3_add_txxx(uint8_t **buf, size_t *len, size_t *cap, const char *desc, const char *val) {
     size_t dl = strlen(desc), vl = strlen(val), blen = 1 + dl + 1 + vl;
     if (!id3_grow(buf, cap, *len + 10 + blen)) return;
@@ -1111,7 +1119,7 @@ static void id3_add_txxx(uint8_t **buf, size_t *len, size_t *cap, const char *de
     *len += 10 + blen;
 }
 
-/* ID3v2.4 tag in UTF-8: title, artist, album and its artist, year, genre, track number, ReplayGain, lyrics, cover art */
+/* ID3v2.4 tag in UTF-8: title, artist, album and its artist, year, genre, track and disc number, ReplayGain, lyrics, cover art */
 static void write_id3_meta(FILE *f, const WriterMeta *m) {
     if (!m) return;
     uint8_t *tag = NULL;
@@ -1125,11 +1133,8 @@ static void write_id3_meta(FILE *f, const WriterMeta *m) {
     id3_add_text(&tag, &n, &cap, "TPE2", m->album_artist);
     id3_add_text(&tag, &n, &cap, "TDRC", m->year);
     id3_add_text(&tag, &n, &cap, "TCON", m->genre);
-    if (m->track_no > 0) {
-        char num[16];
-        snprintf(num, sizeof(num), "%d", m->track_no);
-        id3_add_text(&tag, &n, &cap, "TRCK", num);
-    }
+    id3_add_number(&tag, &n, &cap, "TRCK", m->track_no, m->track_total);
+    id3_add_number(&tag, &n, &cap, "TPOS", m->disc_no, m->disc_total);
     char num[32];
     if (m->has_replay_gain) { snprintf(num, sizeof(num), "%+.2f dB", m->replay_gain); id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_TRACK_GAIN", num); }
     if (m->has_replay_peak) { snprintf(num, sizeof(num), "%.6f", m->replay_peak);     id3_add_txxx(&tag, &n, &cap, "REPLAYGAIN_TRACK_PEAK", num); }
