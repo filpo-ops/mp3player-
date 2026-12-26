@@ -14,6 +14,7 @@ typedef struct {
     FILE *f;
     long samples;                /* per channel written so far */
     long data_start;
+    uint32_t id3_bytes;          /* WAV / AIFF: the chunk with the ID3 tag, after the sound */
     int overflow;
     uint32_t dither;
     FlacEnc *flac;

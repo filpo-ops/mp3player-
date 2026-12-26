@@ -1,5 +1,6 @@
 /* Writing audio files: one interface over the WAV, AIFF, FLAC and MP3 writers, and the resampler MP3 output needs */
 #include "writer.h"
+#include "id3.h"
 #include "track.h"
 
 /* Feed n interleaved samples (any count); emits batched frames through the MP3 encoder */
@@ -53,7 +54,7 @@ static void pcm_header(Writer *w) {
         uint8_t info[1600];          /* six texts at most */
         size_t il = riff_info(info, &w->meta);
         memcpy(h, "RIFF", 4);
-        put_le32(h + 4, (uint32_t)(4 + 24 + il + 8 + bytes + (bytes & 1)));
+        put_le32(h + 4, (uint32_t)(4 + 24 + il + 8 + bytes + (bytes & 1) + w->id3_bytes));
         memcpy(h + 8, "WAVEfmt ", 8);
         put_le32(h + 16, 16);
         put_le16(h + 20, 1);
@@ -97,9 +98,27 @@ static void pcm_header(Writer *w) {
         put_be32(h + n + 4, 8 + bytes);
         memset(h + n + 8, 0, 8); /* offset, block size */
         n += 16;
-        put_be32(h + 4, (uint32_t)(n - 8 + bytes + (bytes & 1)));
+        put_be32(h + 4, (uint32_t)(n - 8 + bytes + (bytes & 1) + w->id3_bytes));
     }
     fwrite(h, 1, n, w->f);
+}
+
+/* The tags in full, as an ID3 tag in a chunk at the end: the fields in the header
+ * have no place for most of them. Left out when the file would pass 4 GB. */
+static void pcm_id3(Writer *w, uint64_t bytes) {
+    size_t len;
+    uint8_t *tag = id3_build(&w->meta, &len);
+    if (tag && bytes + len + 4096 <= 0xFFFFFFFFu) {
+        uint8_t head[8];
+        memcpy(head, w->format == FMT_WAV ? "id3 " : "ID3 ", 4);
+        if (w->format == FMT_WAV) put_le32(head + 4, (uint32_t)len);
+        else                      put_be32(head + 4, (uint32_t)len);
+        fwrite(head, 1, sizeof(head), w->f);
+        fwrite(tag, 1, len, w->f);
+        if (len & 1) fputc(0, w->f);
+        w->id3_bytes = (uint32_t)(sizeof(head) + len + (len & 1));
+    }
+    free(tag);
 }
 
 static void write_flac_meta(const Writer *w) {
@@ -317,6 +336,7 @@ int writer_close(Writer *w) {
     if (w->format == FMT_WAV || w->format == FMT_AIFF) {
         uint64_t bytes = (uint64_t)w->samples * (uint64_t)w->channels * (uint64_t)(w->bits / 8);
         if (bytes & 1) fputc(0, w->f);
+        pcm_id3(w, bytes);
         if (fseek(w->f, 0, SEEK_SET) == 0) pcm_header(w);
         else seek_ok = 0;
     } else if (w->format == FMT_FLAC) {
