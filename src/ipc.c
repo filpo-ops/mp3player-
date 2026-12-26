@@ -4,7 +4,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define IPC_MAX_MSG 65536
+#define IPC_MAX_MSG (16u << 20)   /* far more paths than a command line holds */
+#define IPC_READ_SEC 1.0   /* a client has this long to send its whole message */
 
 static int g_ipc_fd = -1;
 static char g_ipc_path[108] = "";
@@ -19,10 +20,14 @@ static int ipc_sock_path(char *out, size_t max) {
     return n > 0 && (size_t)n < max;
 }
 
+/* How long a client waits for a player that is there but busy. Giving up means a
+ * second player opens, so not at the first slow disk. */
+#define IPC_CLIENT_SEC 5
+
 static int ipc_connect_sock(const char *path) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 500000 };
+    struct timeval tv = { .tv_sec = IPC_CLIENT_SEC, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     struct sockaddr_un addr;
@@ -114,28 +119,44 @@ int ipc_fd(void) {
     return g_ipc_fd;
 }
 
+/* What a client sends until it closes its side, ended by a NUL, or NULL if it does not
+ * all come: half a list is not acted on. The time limit is on the whole message, so
+ * one that sends a byte now and then cannot hold us up. */
+static char *read_message(int cfd) {
+    size_t len = 0, cap = 65536;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return NULL;
+    double deadline = now_seconds() + IPC_READ_SEC;
+    for (;;) {
+        if (len + 1 == cap) {   /* one byte is kept for the NUL */
+            char *grown = (cap < IPC_MAX_MSG) ? (char *)realloc(buf, cap * 2) : NULL;
+            if (!grown) break;
+            buf = grown;
+            cap *= 2;
+        }
+        ssize_t r = read(cfd, buf + len, cap - 1 - len);
+        if (r > 0) { len += (size_t)r; continue; }
+        if (r == 0) { buf[len] = '\0'; return buf; }
+        if (errno == EINTR) continue;
+        double left = deadline - now_seconds();
+        if ((errno != EAGAIN && errno != EWOULDBLOCK) || left <= 0) break;
+        struct pollfd pfd = { cfd, POLLIN, 0 };
+        poll(&pfd, 1, (int)(left * 1000.0) + 1);
+    }
+    free(buf);
+    return NULL;
+}
+
 char *ipc_poll(int *enqueue, int *raise) {
     if (enqueue) *enqueue = 0;
     if (raise) *raise = 0;
     if (g_ipc_fd < 0) return NULL;
 
-    int cfd = accept4(g_ipc_fd, NULL, NULL, SOCK_CLOEXEC);
+    int cfd = accept4(g_ipc_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (cfd < 0) return NULL;
 
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    char *buf = (char *)malloc(IPC_MAX_MSG + 1);
+    char *buf = read_message(cfd);
     if (!buf) { close(cfd); return NULL; }
-    size_t len = 0;
-    while (len < IPC_MAX_MSG) {
-        ssize_t r = read(cfd, buf + len, IPC_MAX_MSG - len);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        len += (size_t)r;
-    }
-    buf[len] = '\0';
     (void)write_all(cfd, "OK\n", 3);
     close(cfd);
 

@@ -82,6 +82,10 @@ static void engine_wake_ui(void) {
     if (g_eng.wake_fd[1] >= 0 && write(g_eng.wake_fd[1], &c, 1) < 0) { /* the pipe is already full of wake-ups */ }
 }
 
+/* A sound output that stopped working (its program died, the sound server went
+ * away) is tried again this often while the music carries on by the clock */
+#define SINK_RETRY_SEC 1.0
+
 void *engine_main(void *arg) {
     (void)arg;
     static int32_t vol_pcm[1152 * 2], stretched[4096 * 2], xbuf[8192 * 2];
@@ -98,6 +102,7 @@ void *engine_main(void *arg) {
     pthread_sigmask(SIG_BLOCK, &all, NULL); /* the other signals belong to the window thread */
     double deadline = now_seconds();
     int sink_retry = 0;
+    double sink_retry_at = 0.0;      /* a broken sink is not reopened before this */
 
     pthread_mutex_lock(&g_lock);
     unsigned expect_serial = g_eng.serial;
@@ -211,17 +216,25 @@ void *engine_main(void *arg) {
         int track_ch = (t->channels >= 1 && t->channels <= 2) ? t->channels : 2;
         int want_rate = (out_rs_active && g_eng.ao.sample_rate > 0) ? g_eng.ao.sample_rate : track_rate;
         int want_ch = 2;
-        if (g_eng.ao.sample_rate != want_rate || g_eng.ao.channels != want_ch ||
-            (g_eng.ao.broken && (sink_serial != g_eng.serial || sink_retry))) {
+        int reopen = g_eng.ao.sample_rate != want_rate || g_eng.ao.channels != want_ch ||
+                     (g_eng.ao.broken && (sink_serial != g_eng.serial || sink_retry));
+        /* One that broke in the middle of a track comes back at the rate it had, so
+         * a resampler or a crossfade under way carries on undisturbed */
+        int revive = !reopen && g_eng.ao.broken && now_seconds() >= sink_retry_at;
+        if (reopen || revive) {
             sink_serial = g_eng.serial;
             sink_retry = 0;
-            out_rs_active = 0;
-            want_rate = track_rate;
+            if (reopen) {
+                out_rs_active = 0;
+                want_rate = track_rate;
+            }
             pthread_mutex_unlock(&g_lock);
             audio_close(&g_eng.ao); /* lets what is already buffered play out */
             audio_init(&g_eng.ao, want_rate, want_ch);
+            sink_retry_at = now_seconds() + SINK_RETRY_SEC;
             pthread_mutex_lock(&g_lock);
-            eq_reset();
+            if (reopen) eq_reset();
+            else        g_eng.seek_fade = 256;   /* in with a ramp, not a click */
             continue;
         }
         int out_rate = g_eng.ao.sample_rate > 0 ? g_eng.ao.sample_rate : track_rate;

@@ -615,9 +615,6 @@ int main(int argc, char *argv[]) {
 
         gui_poll(&gui);
         bus_poll();
-        int ipc_enqueue = 0, ipc_raise = 0;
-        char *ipc_paths = (fds[5].revents & POLLIN) ? ipc_poll(&ipc_enqueue, &ipc_raise) : NULL;
-        if (ipc_raise) g_mpris_raise = 1;
         if (g_input_seen) {
             need_draw = 1;
             if (last_frame + 0.016 < next_frame) next_frame = last_frame + 0.016; /* answer soon */
@@ -626,7 +623,10 @@ int main(int argc, char *argv[]) {
         pthread_mutex_unlock(&g_lock);
         gui_sync(&gui);
         char *dropped = x11_dnd_fetch(&gui);
+        int ipc_enqueue = 0, ipc_raise = 0;
+        char *ipc_paths = (fds[5].revents & POLLIN) ? ipc_poll(&ipc_enqueue, &ipc_raise) : NULL;
         pthread_mutex_lock(&g_lock);
+        if (ipc_raise) g_mpris_raise = 1;
 
         if (g_mpris_raise && gui.mode == 1) {
             uint32_t data[5] = { 2 /* a pager-like source */, 0, 0, 0, 0 };
