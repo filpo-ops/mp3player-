@@ -37,7 +37,10 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
   entire CUE albums from the command line. The output never overwrites existing
   files and the original is never changed. MP3s start with an Info/Xing frame
   giving the encoder delay and padding, so they play back at exactly their length
-  and join without gaps.
+  and join without gaps. Every format keeps all the tags the player reads: title,
+  artist, album and its artist, year, genre, track and disc number with their
+  totals, ReplayGain, lyrics and cover. In WAV and AIFF they are in an ID3 tag at
+  the end of the file, besides the fields these formats have of their own.
 - **Sound:** 24-bit from the decoders to the speakers, so high-resolution files
   play bit for bit and turning the volume down loses nothing; volume on a cubic
   curve, ReplayGain, a 10-band equalizer with four presets and three of your own,
@@ -124,7 +127,7 @@ The volume, modes, equalizer, last track and playlist are saved in
 | O | Open the file browser |
 | L | Playlist (Alt+Up/Down or drag to reorder, F to sort, U or middle-click for Play Next, Delete removes) |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
-| I | Metadata inspector overlay (tags, year, codec/depth, ReplayGain, cover size, full path) |
+| I | Metadata inspector overlay (tags, year, genre, disc, codec/depth, ReplayGain, cover size, full path) |
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens, 1-4 are the presets, 5-7 your own; S then 5-7 saves one) |
 | C | Converter |
 | A | Big cover view |
@@ -163,6 +166,8 @@ and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
 
 - MP3 means Layer III: Layer I and II files are not supported. The converter
   reads Ogg Vorbis and Ogg Opus but does not write them.
+- Tags other than those listed under Converter (composer, comments and the like)
+  are not carried over. Several genres become one, joined with "; ".
 - The bitmap pixel fonts cover ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
   common symbols, Japanese, Chinese and Korean; other scripts (e.g. Arabic, Thai,
   emoji) render as a placeholder box. Characters that Chinese and Japanese write

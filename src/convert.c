@@ -127,6 +127,7 @@ int convert_prepare_cue(const char *cue_path, const char *out_dir, int format,
         snprintf(it->artist, sizeof(it->artist), "%s", entries[i].performer);
         snprintf(it->album, sizeof(it->album), "%s", entries[i].album);
         it->track_no = entries[i].number;
+        it->track_total = entries[n - 1].number;
 
         char safe_title[180], stem[220];
         convert_sanitize_filename(entries[i].title, safe_title, sizeof(safe_title));
@@ -208,6 +209,7 @@ int convert_prepare_batch(const char *const *in_paths, int n_in, const char *out
                 snprintf(it->artist, sizeof(it->artist), "%s", entries[k].performer);
                 snprintf(it->album, sizeof(it->album), "%s", entries[k].album);
                 it->track_no = entries[k].number;
+                it->track_total = entries[nc - 1].number;
 
                 char safe_title[180], stem[220];
                 convert_sanitize_filename(entries[k].title, safe_title, sizeof(safe_title));
@@ -290,7 +292,11 @@ static int convert_file_ex(const char *in_path, const char *out_path, int format
                   : (t.tags.artist[0] ? t.tags.artist : t.artist),
         .album = (override_meta && override_meta->album && override_meta->album[0]) ? override_meta->album
                  : t.tags.album,
+        .album_artist = t.tags.album_artist, .year = t.tags.year, .genre = t.tags.genre,
         .track_no = (override_meta && override_meta->track_no > 0) ? override_meta->track_no : t.tags.track_no,
+        /* the source's total is for its own number, not for one out of a CUE sheet */
+        .track_total = (override_meta && override_meta->track_no > 0) ? override_meta->track_total : t.tags.track_total,
+        .disc_no = t.tags.disc_no, .disc_total = t.tags.disc_total,
         .has_replay_gain = t.tags.has_replay_gain, .replay_gain = t.tags.replay_gain,
         .has_replay_peak = t.tags.has_replay_peak, .replay_peak = t.tags.replay_peak,
         .has_album_gain = t.tags.has_album_gain,   .album_gain = t.tags.album_gain,
@@ -405,6 +411,7 @@ static void *batch_thread(void *arg) {
         om.artist = it->artist;
         om.album = it->album;
         om.track_no = it->track_no;
+        om.track_total = it->track_total;
         int use_meta = (it->has_range || it->title[0] || it->artist[0] || it->album[0] || it->track_no > 0);
 
         WorkerItemCtx wc = { p, idx, 0 };
@@ -613,6 +620,7 @@ void conv_start(Converter *cv, const Track *t) {
                 snprintf(items[count].artist, sizeof(items[count].artist), "%s", t->tags.artist[0] ? t->tags.artist : t->artist);
                 snprintf(items[count].album, sizeof(items[count].album), "%s", t->tags.album);
                 items[count].track_no = t->tags.track_no;
+                items[count].track_total = t->tags.track_total;
             }
             count++;
         }

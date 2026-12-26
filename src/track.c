@@ -17,11 +17,25 @@ static int pcm_params_ok(long rate, long channels) {
     return rate >= 1000 && rate <= 768000 && channels >= 1 && channels <= 64;
 }
 
+/* An ID3 tag in a chunk of a WAV or AIFF file, which holds what their own fields
+ * cannot. Read after those, it wins. */
+static void chunk_id3(Track *t, const uint8_t *tag, size_t len) {
+    char year[sizeof(t->tags.year)];   /* the one text the reader takes only when there is none yet */
+    memcpy(year, t->tags.year, sizeof(year));
+    t->tags.year[0] = '\0';
+    parse_id3v2(tag, len, t->artist, sizeof(t->artist), t->song, sizeof(t->song), &t->tags);
+    if (!t->tags.year[0]) memcpy(t->tags.year, year, sizeof(year));
+    if (!t->probe_only) {
+        free(t->lyrics);
+        t->lyrics = id3_lyrics(&t->tags, t->sample_rate);
+    }
+}
+
 int wav_open(Track *t) {
     const uint8_t *b = t->buf;
     if (t->size < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return 0;
     int tag = 0;
-    size_t pos = 12, data_len = 0;
+    size_t pos = 12, data_len = 0, id3 = 0, id3_len = 0;
     while (pos + 8 <= t->size) {
         const uint8_t *c = b + pos;
         size_t body = pos + 8, len = le32(c + 4);
@@ -35,6 +49,9 @@ int wav_open(Track *t) {
         } else if (!memcmp(c, "data", 4)) {
             t->data_off = body;
             data_len = len;
+        } else if (!memcmp(c, "id3 ", 4) || !memcmp(c, "ID3 ", 4)) {
+            id3 = body;
+            id3_len = len;
         } else if (!memcmp(c, "LIST", 4) && len >= 4 && !memcmp(c + 8, "INFO", 4)) {
             for (size_t p = body + 4; p + 8 <= body + len; ) {
                 size_t sl = le32(b + p + 4);
@@ -49,16 +66,18 @@ int wav_open(Track *t) {
                 }
                 if (!memcmp(b + p, "IPRD", 4)) utf8_copy(b + p + 8, sl, t->tags.album, sizeof(t->tags.album));
                 if (!memcmp(b + p, "ICRD", 4) && !t->tags.year[0]) text_utf8(b + p + 8, sl, t->tags.year, sizeof(t->tags.year));
-                if (!memcmp(b + p, "ITRK", 4)) {
+                if (!memcmp(b + p, "IGNR", 4)) utf8_copy(b + p + 8, sl, t->tags.genre, sizeof(t->tags.genre));
+                if (!memcmp(b + p, "ITRK", 4) || !memcmp(b + p, "IPRT", 4)) {   /* ffmpeg writes IPRT */
                     char num[16];
                     text_utf8(b + p + 8, sl, num, sizeof(num));
-                    t->tags.track_no = atoi(num);
+                    tag_number(num, &t->tags.track_no, &t->tags.track_total);
                 }
                 p += 8 + sl + (sl & 1);
             }
         }
         pos = body + len + (len & 1);
     }
+    if (id3) chunk_id3(t, b + id3, id3_len);
     int pcm_ok = (tag == 1 && (t->bits == 8 || t->bits == 16 || t->bits == 24 || t->bits == 32)) ||
                  (tag == 3 && (t->bits == 32 || t->bits == 64));
     if (!t->data_off || !pcm_ok || !pcm_params_ok(t->sample_rate, t->file_channels)) return 0;
@@ -84,7 +103,7 @@ int aiff_open(Track *t) {
     int aifc = !memcmp(b + 8, "AIFC", 4), have_comm = 0;
     char comp[4] = { 'N', 'O', 'N', 'E' };
     long frames = 0;
-    size_t pos = 12, data_len = 0;
+    size_t pos = 12, data_len = 0, id3 = 0, id3_len = 0;
     while (pos + 8 <= t->size) {
         const uint8_t *c = b + pos;
         size_t body = pos + 8, len = be32(c + 4);
@@ -101,6 +120,9 @@ int aiff_open(Track *t) {
             size_t skip = (size_t)8 + (size_t)be32(c + 8);
             t->data_off = body + (skip < len ? skip : len);
             data_len = len - (t->data_off - body);
+        } else if (!memcmp(c, "ID3 ", 4) || !memcmp(c, "id3 ", 4)) {
+            id3 = body;
+            id3_len = len;
         } else if (!memcmp(c, "NAME", 4)) {
             text_utf8(c + 8, len, t->song, sizeof(t->song));
             utf8_copy(c + 8, len, t->tags.title, sizeof(t->tags.title));
@@ -110,6 +132,7 @@ int aiff_open(Track *t) {
         }
         pos = body + len + (len & 1);
     }
+    if (id3) chunk_id3(t, b + id3, id3_len);
     if (!have_comm || !t->data_off || !pcm_params_ok(t->sample_rate, t->file_channels)) return 0;
     if (!memcmp(comp, "NONE", 4) || !memcmp(comp, "twos", 4)) t->big_endian = 1;
     else if (!memcmp(comp, "fl32", 4) || !memcmp(comp, "FL32", 4)) { t->big_endian = 1; t->is_float = 1; t->bits = 32; }
@@ -411,7 +434,17 @@ static size_t base64_decode(const uint8_t *in, size_t len, uint8_t *out) {
     return n;
 }
 
+/* If comment c is key ("NAME=") with a number, or a number and a total ("3/12"), take them */
+static void comment_number(const uint8_t *c, size_t len, const char *key, int *no, int *total) {
+    size_t kl = strlen(key);
+    if (len <= kl || strncasecmp((const char *)c, key, kl)) return;
+    char num[16];
+    text_utf8(c + kl, len - kl, num, sizeof(num));
+    tag_number(num, no, total);
+}
+
 void flac_comments(Track *t, const uint8_t *d, size_t len) {
+    int unused = 0, genres = 0;
     if (len < 8) return;
     size_t p = (size_t)4 + (size_t)le32(d);
     if (p + 4 > len) return;
@@ -427,13 +460,22 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         if (cl > 6 && !strncasecmp(c, "TITLE=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.title, sizeof(t->tags.title));
         if (cl > 7 && !strncasecmp(c, "ARTIST=", 7)) utf8_copy(d + p + 7, cl - 7, t->tags.artist, sizeof(t->tags.artist));
         if (cl > 6 && !strncasecmp(c, "ALBUM=", 6))  utf8_copy(d + p + 6, cl - 6, t->tags.album, sizeof(t->tags.album));
+        size_t aa = (cl > 12 && !strncasecmp(c, "ALBUMARTIST=", 12)) ? 12 : (cl > 13 && !strncasecmp(c, "ALBUM ARTIST=", 13)) ? 13 : 0;
+        if (aa) utf8_copy(d + p + aa, cl - aa, t->tags.album_artist, sizeof(t->tags.album_artist));
         if (cl > 5 && (!strncasecmp(c, "DATE=", 5) || !strncasecmp(c, "YEAR=", 5)) && !t->tags.year[0])
             text_utf8(d + p + 5, cl - 5, t->tags.year, sizeof(t->tags.year));
-        if (cl > 12 && !strncasecmp(c, "TRACKNUMBER=", 12)) {
-            char num[16];
-            text_utf8(d + p + 12, cl - 12, num, sizeof(num));
-            t->tags.track_no = atoi(num);
+        if (cl > 6 && !strncasecmp(c, "GENRE=", 6)) {
+            char genre[sizeof(t->tags.genre)];
+            utf8_copy(d + p + 6, cl - 6, genre, sizeof(genre));
+            if (genres++ == 0) t->tags.genre[0] = '\0';   /* not added to another tag's */
+            genre_add(t->tags.genre, sizeof(t->tags.genre), genre);
         }
+        comment_number(d + p, cl, "TRACKNUMBER=", &t->tags.track_no, &t->tags.track_total);
+        comment_number(d + p, cl, "TRACKTOTAL=", &t->tags.track_total, &unused);
+        comment_number(d + p, cl, "TOTALTRACKS=", &t->tags.track_total, &unused);
+        comment_number(d + p, cl, "DISCNUMBER=", &t->tags.disc_no, &t->tags.disc_total);
+        comment_number(d + p, cl, "DISCTOTAL=", &t->tags.disc_total, &unused);
+        comment_number(d + p, cl, "TOTALDISCS=", &t->tags.disc_total, &unused);
         if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
                         !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
             char num[32], *endp = NULL;

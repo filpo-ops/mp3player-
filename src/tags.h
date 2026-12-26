@@ -7,9 +7,10 @@
 /* Tags as written, in UTF-8, for the window and the desktop, and
  * where the embedded cover picture is */
 typedef struct {
-    char title[256], artist[256], album[256];
+    char title[256], artist[256], album[256], album_artist[256];
     char year[16];
-    int track_no;
+    char genre[128];             /* several are joined with "; " */
+    int track_no, track_total, disc_no, disc_total;   /* 0: not known */
     float replay_gain, replay_peak;
     int has_replay_gain, has_replay_peak;
     float album_gain, album_peak;
@@ -28,8 +29,8 @@ void tags_free(ExtraTags *x);
 
 /* Metadata passed into audio encoders (UTF-8; empty/NULL fields are omitted) */
 typedef struct {
-    const char *title, *artist, *album;
-    int track_no;
+    const char *title, *artist, *album, *album_artist, *year, *genre;
+    int track_no, track_total, disc_no, disc_total;   /* 0: left out */
     int has_replay_gain, has_replay_peak;
     float replay_gain, replay_peak;
     int has_album_gain, has_album_peak;
@@ -44,6 +45,10 @@ void text_utf8(const uint8_t *p, size_t len, char *out, size_t out_max);
 void utf8_copy(const uint8_t *p, size_t len, char *out, size_t out_max);
 /* The same as one line of text: line breaks and other control characters become spaces */
 void utf8_line(const uint8_t *p, size_t len, char *out, size_t out_max);
+/* "3" or "3/12" (up to 15 bytes of it): the number, and the total when there is one */
+void tag_number(const char *s, int *no, int *total);
+/* Add a genre to those in out, unless it is there already or does not fit */
+void genre_add(char *out, size_t out_max, const char *genre);
 int utf8_ok(const char *s);
 int latin1_utf8(const char *in, char *out, size_t max);
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max, char *title, size_t title_max, ExtraTags *x);

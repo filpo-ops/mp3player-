@@ -70,11 +70,59 @@ int main(void) {
     CHECK(end == t.n, "v2.3: tag ends at %zu, not %zu", end, t.n);
     CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "v2.3 ASCII: '%s' / '%s'", title, artist);
     CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk"), "v2.3 UTF-8: '%s' / '%s'", x.title, x.artist);
-    CHECK(!strcmp(x.album, "Album") && x.track_no == 3 && !strcmp(x.year, "2024"),
-          "v2.3: album '%s', track %d, year '%s'", x.album, x.track_no, x.year);
+    CHECK(!strcmp(x.album, "Album") && x.track_no == 3 && x.track_total == 12 && !strcmp(x.year, "2024"),
+          "v2.3: album '%s', track %d of %d, year '%s'", x.album, x.track_no, x.track_total, x.year);
     CHECK(x.has_replay_gain && fabsf(x.replay_gain + 6.5f) < 0.01f, "v2.3: ReplayGain %d %.2f", x.has_replay_gain, x.replay_gain);
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
+
+    /* The disc and the album's artist, in v2.2 to v2.4 */
+    for (int ver = 2; ver <= 4; ver++) {
+        f.n = 0;
+        text(&f, ver, ver == 2 ? "TPA" : "TPOS", 0, "2/3", 3);
+        text(&f, ver, ver == 2 ? "TRK" : "TRCK", 0, "07", 2);
+        text(&f, ver, ver == 2 ? "TP1" : "TPE1", 0, "Guest", 5);
+        text(&f, ver, ver == 2 ? "TP2" : "TPE2", 0, "Bj\xF6rk", 5);
+        finish(&t, ver, 0, &f);
+        parse(&t, artist, title, &x, &end);
+        CHECK(!strcmp(x.album_artist, "Bj\xC3\xB6rk") && !strcmp(x.artist, "Guest"),
+              "v2.%d: album artist '%s', artist '%s'", ver, x.album_artist, x.artist);
+        CHECK(x.disc_no == 2 && x.disc_total == 3 && x.track_no == 7 && x.track_total == 0,
+              "v2.%d: disc %d of %d, track %d of %d", ver, x.disc_no, x.disc_total, x.track_no, x.track_total);
+    }
+
+    /* Genres: ID3's numbers in every form, text, and several at once */
+    static const struct { int ver; const char *s; size_t n; const char *want; } GENRE[] = {
+        { 3, "(17)", 4, "Rock" }, { 3, "(17)Rock", 8, "Rock" }, { 3, "(4)Eurodisco", 12, "Disco; Eurodisco" },
+        { 3, "(51)(39)", 8, "Techno-Industrial; Noise" }, { 3, "(RX)(CR)", 8, "Remix; Cover" }, { 3, "((Odd) name", 11, "(Odd) name" },
+        { 3, "(live) Rock", 11, "(live) Rock" }, { 3, "(255)", 5, "" }, { 3, "(999)Rock", 9, "Rock" }, { 3, "(17", 3, "(17" },
+        { 2, "(191)", 5, "Psybient" }, { 4, "17", 2, "Rock" }, { 4, "17\0Jazz\0" "8\0RX", 12, "Rock; Jazz; Remix" },
+        { 4, "Drum & Bass", 11, "Drum & Bass" }, { 4, "1999", 4, "1999" }, { 4, "Rock\0", 5, "Rock" }, { 4, " Rock \0rock", 11, "Rock" },
+        { 4, "\0", 1, "" }
+    };
+    for (size_t i = 0; i < sizeof(GENRE) / sizeof(GENRE[0]); i++) {
+        f.n = 0;
+        text(&f, GENRE[i].ver, GENRE[i].ver == 2 ? "TCO" : "TCON", GENRE[i].ver == 4 ? 3 : 0, GENRE[i].s, GENRE[i].n);
+        finish(&t, GENRE[i].ver, 0, &f);
+        parse(&t, artist, title, &x, &end);
+        CHECK(!strcmp(x.genre, GENRE[i].want), "v2.%d genre '%s': '%s'", GENRE[i].ver, GENRE[i].s, x.genre);
+    }
+    /* UTF-16 of either byte order, with the mark in every string or in the first alone */
+    static const uint8_t le_each[] = { 0xFF, 0xFE, '1', 0, '7', 0, 0, 0, 0xFF, 0xFE, 0xE9, 0 };
+    static const uint8_t be_once[] = { 0xFE, 0xFF, 0, '1', 0, '7', 0, 0, 0, 0xE9 };
+    for (int be = 0; be < 2; be++) {
+        f.n = 0;
+        text(&f, 4, "TCON", 1, be ? be_once : le_each, be ? sizeof(be_once) : sizeof(le_each));
+        finish(&t, 4, 0, &f);
+        parse(&t, artist, title, &x, &end);
+        CHECK(!strcmp(x.genre, "Rock; \xC3\xA9"), "UTF-16%s genre: '%s'", be ? "BE" : "LE", x.genre);
+    }
+    /* What does not fit is left out whole */
+    char few[12] = "";
+    genre_add(few, sizeof(few), "Rock");
+    genre_add(few, sizeof(few), "Classical");
+    genre_add(few, sizeof(few), "Dub");
+    CHECK(!strcmp(few, "Rock; Dub"), "genre_add in 12 bytes: '%s'", few);
 
     /* TXXX ReplayGain in UTF-16 (with BOMs), and an unterminated frame right at EOF */
     f.n = 0;
@@ -257,6 +305,14 @@ int main(void) {
     CHECK(!strcmp(title, "Cafe") && !strcmp(artist, "Bjork"), "ID3v1 ASCII: '%s' / '%s'", title, artist);
     CHECK(!strcmp(x.title, "Caf\xC3\xA9") && !strcmp(x.artist, "Bj\xC3\xB6rk") && !strcmp(x.album, "Debut") && x.track_no == 7,
           "ID3v1 UTF-8: '%s' / '%s' / '%s' #%d", x.title, x.artist, x.album, x.track_no);
+    CHECK(!strcmp(x.genre, "Classical"), "ID3v1 genre %d: '%s'", v1[127], x.genre);
+    v1[127] = 17;
+    parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
+    CHECK(!strcmp(x.genre, "Classical"), "ID3v1 does not overwrite the genre: '%s'", x.genre);
+    v1[127] = 255;
+    x.genre[0] = '\0';
+    parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
+    CHECK(!x.genre[0], "ID3v1 genre 255 is none: '%s'", x.genre);
     snprintf(title, sizeof(title), "Keep V2");
     snprintf(x.title, sizeof(x.title), "Keep V2");
     parse_id3v1(v1, sizeof(v1), artist, sizeof(artist), title, sizeof(title), &x);
@@ -303,6 +359,17 @@ int main(void) {
     CHECK(!strcmp(out, "ok??"), "utf8_copy keeps only valid UTF-8: '%s'", out);
     utf8_copy((const uint8_t *)"\xE2\x99\xAA\xE2\x99\xAA\xE2\x99\xAA", 9, out, 8);
     CHECK(!strcmp(out, "\xE2\x99\xAA\xE2\x99\xAA"), "utf8_copy does not split a character: %zu bytes", strlen(out));
+
+    /* "3/12" and what else is found in its place */
+    static const struct { const char *s; int no, total; } NUM[] = {
+        { "3", 3, 0 }, { "03/12", 3, 12 }, { " 3 / 12", 3, 12 }, { "/12", 0, 12 }, { "3/", 3, 0 }, { "", 0, 0 },
+        { "A1", 0, 0 }, { "-3/-1", 0, 0 }, { "99999999999", 0, 0 }, { "3/0", 3, 0 }
+    };
+    for (size_t i = 0; i < sizeof(NUM) / sizeof(NUM[0]); i++) {
+        int no = 0, total = 0;
+        tag_number(NUM[i].s, &no, &total);
+        CHECK(no == NUM[i].no && total == NUM[i].total, "tag_number '%s': %d of %d", NUM[i].s, no, total);
+    }
 
     /* Malformed UTF-8 must not eat subsequent ASCII, and utf8_ok rejects overlong/surrogates/>U+10FFFF */
     text_utf8((const uint8_t *)"\xC3" "abc", 4, out, sizeof(out));

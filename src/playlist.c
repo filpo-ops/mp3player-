@@ -621,6 +621,7 @@ int pl_load(int i, Track *t, Track *playing) {
         if (cue.performer[0]) snprintf(loaded.tags.artist, sizeof(loaded.tags.artist), "%s", cue.performer);
         if (cue.album[0]) snprintf(loaded.tags.album, sizeof(loaded.tags.album), "%s", cue.album);
         loaded.tags.track_no = cue.number;
+        loaded.tags.track_total = 0;   /* the file's, if any, is not the sheet's */
         if (cue.performer[0]) snprintf(loaded.title, sizeof(loaded.title), "%s - %s", cue.performer, cue.title);
         else                  snprintf(loaded.title, sizeof(loaded.title), "%s", cue.title);
     }

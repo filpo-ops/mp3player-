@@ -177,6 +177,20 @@ int main(void) {
     for (int i = 0; i < GUI_W * GUI_H; i++) if (g_fb[i]) info_px++;
     CHECK(info_px > 40000, "metadata inspector rendered %d pixels", info_px);
 
+    /* Each tag in it shows: giving it a value changes the picture */
+    static uint32_t before[GUI_W * GUI_H];
+    for (int k = 0; k < 5; k++) {
+        memcpy(before, g_fb, sizeof(before));
+        if (k == 0) snprintf(trk.tags.album_artist, sizeof(trk.tags.album_artist), "Bj\xC3\xB6rk & Friends");
+        if (k == 1) snprintf(trk.tags.genre, sizeof(trk.tags.genre), "Trip-Hop; Electronic");
+        if (k == 2) trk.tags.track_total = 10;
+        if (k == 3) trk.tags.disc_no = 1;
+        if (k == 4) trk.tags.disc_total = 2;
+        memset(g_fb, 0, sizeof(g_fb));
+        gui_info_panel(&trk, &hdr);
+        CHECK(memcmp(before, g_fb, sizeof(before)), "metadata inspector shows tag %d", k);
+    }
+
     free(dec);
 
     return test_done("gui");
