@@ -280,6 +280,35 @@ static void convert_metadata(void) {
     free(in);
 }
 
+/* Ogg Vorbis and Opus files, which can only be read, converted to each format: what
+ * their comments say comes along */
+static void convert_ogg_metadata(void) {
+    static const char *const SRC[2] = { "tests/data/tones_vorbis.ogg", "tests/data/tones_opus.opus" };
+    for (int s = 0; s < 2; s++) {
+        Track t;
+        memset(&t, 0, sizeof(t));
+        CHECK(load_track(SRC[s], &t), "load %s", SRC[s]);
+        const ExtraTags *x = &t.tags;
+        CHECK(x->title[0] && x->artist[0] && x->art_len > 0 && (s == 0 || (x->year[0] && x->album[0])), "%s has tags", SRC[s]);
+        WriterMeta want = {
+            .title = x->title, .artist = x->artist, .album = x->album, .album_artist = x->album_artist, .year = x->year,
+            .genre = x->genre, .track_no = x->track_no, .track_total = x->track_total, .disc_no = x->disc_no,
+            .disc_total = x->disc_total, .has_replay_gain = x->has_replay_gain, .replay_gain = x->replay_gain,
+            .has_replay_peak = x->has_replay_peak, .replay_peak = x->replay_peak, .has_album_gain = x->has_album_gain,
+            .album_gain = x->album_gain, .has_album_peak = x->has_album_peak, .album_peak = x->album_peak,
+            .lyrics = t.lyrics, .art = x->art, .art_len = x->art_len
+        };
+        for (int to = 0; to < 4; to++) {
+            char dst[640], what[96], err[96] = "";
+            snprintf(what, sizeof(what), "ogg_%d.%s", s, EXT[to]);
+            snprintf(dst, sizeof(dst), "%s", test_tmp(what));
+            CHECK(convert_file(SRC[s], dst, to, 128, -1, err, sizeof(err)), "%s: %s", what, err);
+            same_tags(what, dst, &want);
+        }
+        track_free(&t);
+    }
+}
+
 /* VBR encoding: silence drops to 32 kbps, noisy sections ramp up, Xing header is
  * written, and V2 uses a higher average bitrate than V6 on the same signal */
 static void mp3_vbr(void) {
@@ -483,6 +512,7 @@ int main(void) {
     mp3_low_bitrate();
     conversions();
     convert_metadata();
+    convert_ogg_metadata();
     mmap_page_boundary();
     return test_done("codecs");
 }
