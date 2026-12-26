@@ -32,5 +32,14 @@ int main(void) {
     comments(&t, (const char *const[]){ "TRACKNUMBER=", "TRACKTOTAL=none", NULL });
     CHECK(t.tags.track_no == 0 && t.tags.track_total == 0, "no numbers: %d of %d", t.tags.track_no, t.tags.track_total);
 
+    /* The disc, in the same forms */
+    comments(&t, (const char *const[]){ "DISCNUMBER=2/3", "TRACKNUMBER=1", NULL });
+    CHECK(t.tags.disc_no == 2 && t.tags.disc_total == 3 && t.tags.track_no == 1 && t.tags.track_total == 0,
+          "2/3: disc %d of %d", t.tags.disc_no, t.tags.disc_total);
+    comments(&t, (const char *const[]){ "DISCNUMBER=1", "DISCTOTAL=2", NULL });
+    CHECK(t.tags.disc_no == 1 && t.tags.disc_total == 2, "DISCTOTAL: disc %d of %d", t.tags.disc_no, t.tags.disc_total);
+    comments(&t, (const char *const[]){ "discnumber=2", "totaldiscs=4", NULL });
+    CHECK(t.tags.disc_no == 2 && t.tags.disc_total == 4, "TOTALDISCS: disc %d of %d", t.tags.disc_no, t.tags.disc_total);
+
     return test_done("comments");
 }

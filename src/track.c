@@ -442,6 +442,9 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         comment_number(d + p, cl, "TRACKNUMBER=", &t->tags.track_no, &t->tags.track_total);
         comment_number(d + p, cl, "TRACKTOTAL=", &t->tags.track_total, &unused);
         comment_number(d + p, cl, "TOTALTRACKS=", &t->tags.track_total, &unused);
+        comment_number(d + p, cl, "DISCNUMBER=", &t->tags.disc_no, &t->tags.disc_total);
+        comment_number(d + p, cl, "DISCTOTAL=", &t->tags.disc_total, &unused);
+        comment_number(d + p, cl, "TOTALDISCS=", &t->tags.disc_total, &unused);
         if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
                         !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
             char num[32], *endp = NULL;

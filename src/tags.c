@@ -434,6 +434,11 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                 id3_text(body, blen, num, sizeof(num));
                 tag_number(num, &x->track_no, &x->track_total);
             }
+            if (!memcmp(fid, ver == 2 ? "TPA" : "TPOS", id_len)) {
+                char num[16];
+                id3_text(body, blen, num, sizeof(num));
+                tag_number(num, &x->disc_no, &x->disc_total);
+            }
             if ((ver == 2 && !memcmp(fid, "TYE", 3)) ||
                 (ver >= 3 && (!memcmp(fid, "TYER", 4) || !memcmp(fid, "TDRC", 4)))) {
                 char yr[16];

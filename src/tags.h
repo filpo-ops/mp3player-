@@ -9,7 +9,7 @@
 typedef struct {
     char title[256], artist[256], album[256];
     char year[16];
-    int track_no, track_total;   /* 0: not known */
+    int track_no, track_total, disc_no, disc_total;   /* 0: not known */
     float replay_gain, replay_peak;
     int has_replay_gain, has_replay_peak;
     float album_gain, album_peak;

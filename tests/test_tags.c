@@ -76,6 +76,17 @@ int main(void) {
     CHECK(x.art && x.art_len == 4 && x.art[0] == 0xFF && x.art[1] == 0xD8 && x.art_front,
           "v2.3: picture %p, %zu bytes, front %d", (const void *)x.art, x.art_len, x.art_front);
 
+    /* The disc, in v2.2 to v2.4 */
+    for (int ver = 2; ver <= 4; ver++) {
+        f.n = 0;
+        text(&f, ver, ver == 2 ? "TPA" : "TPOS", 0, "2/3", 3);
+        text(&f, ver, ver == 2 ? "TRK" : "TRCK", 0, "07", 2);
+        finish(&t, ver, 0, &f);
+        parse(&t, artist, title, &x, &end);
+        CHECK(x.disc_no == 2 && x.disc_total == 3 && x.track_no == 7 && x.track_total == 0,
+              "v2.%d: disc %d of %d, track %d of %d", ver, x.disc_no, x.disc_total, x.track_no, x.track_total);
+    }
+
     /* TXXX ReplayGain in UTF-16 (with BOMs), and an unterminated frame right at EOF */
     f.n = 0;
     static const uint8_t rg16[] = {
