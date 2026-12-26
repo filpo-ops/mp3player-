@@ -49,7 +49,8 @@ int wav_open(Track *t) {
                 }
                 if (!memcmp(b + p, "IPRD", 4)) utf8_copy(b + p + 8, sl, t->tags.album, sizeof(t->tags.album));
                 if (!memcmp(b + p, "ICRD", 4) && !t->tags.year[0]) text_utf8(b + p + 8, sl, t->tags.year, sizeof(t->tags.year));
-                if (!memcmp(b + p, "ITRK", 4)) {
+                if (!memcmp(b + p, "IGNR", 4)) utf8_copy(b + p + 8, sl, t->tags.genre, sizeof(t->tags.genre));
+                if (!memcmp(b + p, "ITRK", 4) || !memcmp(b + p, "IPRT", 4)) {   /* ffmpeg writes IPRT */
                     char num[16];
                     text_utf8(b + p + 8, sl, num, sizeof(num));
                     tag_number(num, &t->tags.track_no, &t->tags.track_total);
@@ -421,7 +422,7 @@ static void comment_number(const uint8_t *c, size_t len, const char *key, int *n
 }
 
 void flac_comments(Track *t, const uint8_t *d, size_t len) {
-    int unused = 0;
+    int unused = 0, genres = 0;
     if (len < 8) return;
     size_t p = (size_t)4 + (size_t)le32(d);
     if (p + 4 > len) return;
@@ -441,6 +442,12 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         if (aa) utf8_copy(d + p + aa, cl - aa, t->tags.album_artist, sizeof(t->tags.album_artist));
         if (cl > 5 && (!strncasecmp(c, "DATE=", 5) || !strncasecmp(c, "YEAR=", 5)) && !t->tags.year[0])
             text_utf8(d + p + 5, cl - 5, t->tags.year, sizeof(t->tags.year));
+        if (cl > 6 && !strncasecmp(c, "GENRE=", 6)) {
+            char genre[sizeof(t->tags.genre)];
+            utf8_copy(d + p + 6, cl - 6, genre, sizeof(genre));
+            if (genres++ == 0) t->tags.genre[0] = '\0';   /* not added to another tag's */
+            genre_add(t->tags.genre, sizeof(t->tags.genre), genre);
+        }
         comment_number(d + p, cl, "TRACKNUMBER=", &t->tags.track_no, &t->tags.track_total);
         comment_number(d + p, cl, "TRACKTOTAL=", &t->tags.track_total, &unused);
         comment_number(d + p, cl, "TOTALTRACKS=", &t->tags.track_total, &unused);

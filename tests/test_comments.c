@@ -48,5 +48,11 @@ int main(void) {
     comments(&t, (const char *const[]){ "album artist=Various", NULL });
     CHECK(!strcmp(t.tags.album_artist, "Various"), "ALBUM ARTIST: '%s'", t.tags.album_artist);
 
+    /* Genres: one comment each, joined; numbers mean nothing here */
+    comments(&t, (const char *const[]){ "GENRE=Trip-Hop", "genre=Electronic", "GENRE=trip-hop", NULL });
+    CHECK(!strcmp(t.tags.genre, "Trip-Hop; Electronic"), "GENRE: '%s'", t.tags.genre);
+    comments(&t, (const char *const[]){ "GENRE=17", NULL });
+    CHECK(!strcmp(t.tags.genre, "17"), "GENRE=17: '%s'", t.tags.genre);
+
     return test_done("comments");
 }
