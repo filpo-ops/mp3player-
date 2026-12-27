@@ -12,13 +12,12 @@ int g_win_pos_valid;
 int g_win_x, g_win_y;
 int g_saved_bar_mode;
 
-/* The state file: $XDG_CONFIG_HOME (or ~/.config) /mp3_player/<name>, its folders
- * made first when create is set; 0 without a home */
-static int config_file(const char *name, char *out, size_t out_max, int create) {
-    const char *xdg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+/* A file of the player's in the folder $env names, or else in ~/<fallback> */
+static int user_file(const char *env, const char *fallback, const char *name, char *out, size_t out_max, int create) {
+    const char *xdg = getenv(env), *home = getenv("HOME");
     char dir[1024];
     if (xdg && xdg[0] == '/') snprintf(dir, sizeof(dir), "%s", xdg);
-    else if (home && home[0]) snprintf(dir, sizeof(dir), "%s/.config", home);
+    else if (home && home[0]) snprintf(dir, sizeof(dir), "%s/%s", home, fallback);
     else return 0;
     if (create) mkdir(dir, 0755);
     size_t len = strlen(dir);
@@ -28,11 +27,19 @@ static int config_file(const char *name, char *out, size_t out_max, int create) 
     return 1;
 }
 
+int config_file(const char *name, char *out, size_t out_max, int create) {
+    return user_file("XDG_CONFIG_HOME", ".config", name, out, out_max, create);
+}
+
+int cache_file(const char *name, char *out, size_t out_max, int create) {
+    return user_file("XDG_CACHE_HOME", ".cache", name, out, out_max, create);
+}
+
 static int state_file(char *out, size_t out_max, int create) {
     return config_file("state", out, out_max, create);
 }
 
-static FILE *atomic_open(const char *path, char *tmp, size_t tmp_max) {
+FILE *atomic_open(const char *path, char *tmp, size_t tmp_max) {
     int n = snprintf(tmp, tmp_max, "%s.tmp.%ld", path, (long)getpid());
     if (n < 0 || (size_t)n >= tmp_max) return NULL;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
@@ -42,9 +49,11 @@ static FILE *atomic_open(const char *path, char *tmp, size_t tmp_max) {
     return f;
 }
 
-static void atomic_finish(FILE *f, const char *tmp, const char *path) {
+int atomic_finish(FILE *f, const char *tmp, const char *path) {
     int bad = ferror(f) || fflush(f) != 0 || fsync(fileno(f)) != 0;
-    if (fclose(f) != 0 || bad || rename(tmp, path) != 0) unlink(tmp);
+    if (fclose(f) == 0 && !bad && rename(tmp, path) == 0) return 1;
+    unlink(tmp);
+    return 0;
 }
 
 /* The equalizer's bands, as key=5,3,0,... */

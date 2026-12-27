@@ -30,7 +30,7 @@ typedef struct {
     uint8_t bad;       /* it would not load: playback steps over it */
 } PlItem;
 
-enum { PL_SORT_ARTIST = 0, PL_SORT_TITLE, PL_SORT_DURATION, PL_SORT_FILENAME, PL_SORT_COUNT };
+enum { PL_SORT_ARTIST = 0, PL_SORT_ALBUM, PL_SORT_TITLE, PL_SORT_DURATION, PL_SORT_FILENAME, PL_SORT_COUNT };
 
 /* The list: its items, the playing one, the shuffled order, and the Play Next queue */
 typedef struct {
@@ -65,7 +65,8 @@ extern int g_pl_open;
 
 void pl_clear(void);
 int pl_append(const char *path);
-int name_cmp(const char *a0, const char *b0);
+int name_order(const char *a, const char *b);
+int name_cmp(const char *a, const char *b);
 int url_to_path(const char *url, size_t url_len, char *out, size_t max);
 void pl_absolute(const char *path, char *out, size_t out_max);
 int pl_is_list(const char *path);
@@ -73,6 +74,12 @@ void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_append_cue(const char *path, const PlCue *cue);
+/* What a folder and those in it hold, as adding it would list it, without touching the list.
+ * Not while another thread looks at the list. */
+int pl_scan(const char *dir, PlItem **out);
+void pl_scan_free(PlItem *it, int n);
+/* Is path in the folder dir, or, deep, in one of those in it? */
+int pl_in_folder(const char *path, const char *dir, int deep);
 /* Remember a folder of the list (deep: with those in it); leave a file in one out of it */
 void pl_folder(const char *path, int deep);
 void pl_leave_out(const char *path);

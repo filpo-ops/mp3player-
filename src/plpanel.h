@@ -12,6 +12,7 @@
 extern const GuiRect R_PL_PANEL;
 extern const GuiRect R_PL_LIST;
 extern const GuiRect R_PL_BAR;
+extern const GuiRect R_PL_LIBRARY;
 extern const GuiRect R_PL_SORT;
 extern const GuiRect R_PL_SAVE;
 extern const GuiRect R_PL_ADD;

@@ -14,9 +14,9 @@
  *                bitwriter.c id3.c flacenc.c mp3enc.c writer.c (encoders), convert.c
  *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
  *                audio_out.c
- *   the list     playlist.c, state.c (kept between runs)
+ *   the list     playlist.c, state.c (kept between runs), library.c (all music and its tags) over probe.c
  *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
- *                cover.c, plpanel.c, browser.c, panels.c, screen.c (the frames),
+ *                cover.c, plpanel.c, libpanel.c, browser.c, panels.c, screen.c (the frames),
  *                input.c (what clicks and keys do), x11.c (the protocol)
  *   the desktop  mpris.c (D-Bus), picker.c (file dialogs)
  */
@@ -31,6 +31,8 @@
 #include "gui.h"
 #include "input.h"
 #include "ipc.h"
+#include "libpanel.h"
+#include "library.h"
 #include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
@@ -420,6 +422,10 @@ static void art_track_changed(void) {
 
 static int g_sleep_step;   /* the sleep timer: 0 off, 1 to 6 its minutes, 7 the end of the track */
 
+/* While there are files whose tags are to be read: how long to read, and how long at most
+ * to wait before going on */
+#define PROBE_MS 5
+
 int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
@@ -474,6 +480,7 @@ int main(int argc, char *argv[]) {
     double resume_at;
     int resume_item;
     state_load(resume, sizeof(resume), &resume_at, &resume_item);
+    lib_load();
     int resumed = 0;
     struct stat arg_st;
     if (n_files == 1 && !opt_enqueue && stat(file_args[0], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
@@ -506,6 +513,8 @@ int main(int argc, char *argv[]) {
         }
     } else if (resume[0]) {
         pl_load_saved();
+        for (int k = 0; g_lib.first_run && k < g_pl_folders.n; k++)   /* from before there was a library */
+            if (g_pl_folders.dir[k].deep) lib_folder_add(g_pl_folders.dir[k].path);
         int i = (resume_item >= 0 && resume_item < g_pl.n && !strcmp(g_pl.it[resume_item].path, resume)) ? resume_item : pl_find(resume);
         if (i >= 0) g_pl.cur = i;
         else pl_set_folder(resume);
@@ -568,6 +577,7 @@ int main(int argc, char *argv[]) {
         double now = now_seconds();
         int has_unprobed = 0;
         for (int i = 0; i < g_pl.n; i++) if (!g_pl.it[i].probed) { has_unprobed = 1; break; }
+        has_unprobed |= g_lib.sync_due || lib_pending();
         int active_ui = !g_eng.paused || need_draw || g_pressed_frames > 0 || g_dnd_over ||
                         g_conv.running || g_pl_filtering || g_eng.sleep_at > 0 || has_unprobed ||
                         (now < g_osd_until);
@@ -584,6 +594,7 @@ int main(int argc, char *argv[]) {
                 if (osd_ms > timeout) timeout = osd_ms;
             }
         }
+        if (has_unprobed && timeout > PROBE_MS) timeout = PROBE_MS;
         int watch_ms = watch_timeout();
         if (watch_ms >= 0 && (timeout < 0 || watch_ms < timeout)) timeout = watch_ms;
         struct pollfd fds[7] = {
@@ -674,7 +685,7 @@ int main(int argc, char *argv[]) {
             }
             else if (act == 8) {
                 g_conv.open = !g_conv.open;
-                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = g_libp.open = 0;
             }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
@@ -701,7 +712,7 @@ int main(int argc, char *argv[]) {
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
                 if (g_pl_open) {
-                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = g_libp.open = 0;
                     pl_update_filter();
                     pl_select_current();
                     pl_show_current();
@@ -711,7 +722,7 @@ int main(int argc, char *argv[]) {
                 pl_update_filter();
             } else if (act == ACT_PL_SORT) {
                 static const char *const SORT_OSD[PL_SORT_COUNT] = {
-                    "SORT: ARTIST", "SORT: TITLE", "SORT: DURATION", "SORT: FILENAME"
+                    "SORT: ARTIST", "SORT: ALBUM", "SORT: TITLE", "SORT: DURATION", "SORT: FILENAME"
                 };
                 static int next_sort = 0;
                 int mode = next_sort % PL_SORT_COUNT;
@@ -959,6 +970,19 @@ int main(int argc, char *argv[]) {
             g_open_uri_path[0] = '\0';
         }
 
+        /* The library's folders are looked through once the panel is on the screen saying so,
+         * as that can take a moment on a slow disk */
+        static int sync_said;
+        if (g_lib.sync_due && !sync_said) {
+            sync_said = need_draw = 1;
+        } else if (g_lib.sync_due) {
+            sync_said = 0;
+            pthread_mutex_unlock(&g_lock);
+            lib_sync();
+            pthread_mutex_lock(&g_lock);
+            need_draw = 1;
+        }
+
         /* New files in the list's folders. Without the lock, as it reads the disk; a renamed
          * file's track goes on under its new name. */
         if ((fds[6].revents & POLLIN) || watch_timeout() == 0) {
@@ -971,7 +995,7 @@ int main(int argc, char *argv[]) {
                 snprintf(note, sizeof(note), "%d NEW TRACK%s", fresh, fresh == 1 ? "" : "S");
                 osd_show(note);
             }
-            if ((unsigned)g_pl.rev != rev) need_draw = 1;
+            if ((unsigned)g_pl.rev != rev) need_draw = g_lib.sync_due = 1;   /* the library has it too */
             if (g_eng.serial == seen_serial && !first_pass) snprintf(prev_track_path, sizeof(prev_track_path), "%s", trk->path);
         }
 
@@ -1062,10 +1086,21 @@ int main(int argc, char *argv[]) {
             pl_show_current();
             art_track_changed();
             lyrics_track_changed();
+            pthread_mutex_unlock(&g_lock);
+            lib_save();
+            pthread_mutex_lock(&g_lock);
             if (g_eng.serial != seen_serial) continue;
         }
         if (trk->path[0] && trk->sample_rate > 0 && !strcmp(prev_track_path, trk->path))
             prev_track_pos = g_eng.cur_frame * 1152.0 / trk->sample_rate;
+
+        if (trk->path[0] && trk->sample_rate > 0) {
+            static unsigned heard_serial = UINT_MAX;
+            int fresh = heard_serial != g_eng.serial;
+            heard_serial = g_eng.serial;
+            if (lib_heard(g_eng.cur_frame * 1152.0 / trk->sample_rate, (double)trk->total_samples / trk->sample_rate, fresh))
+                lib_played(lib_of_track(trk), (long long)time(NULL));
+        }
 
         /* Read the next track ahead of time, so the two join without a gap */
         int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
@@ -1089,15 +1124,24 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* One more list item's tags and length each time around */
+        /* The tags and lengths of more list items, for a few milliseconds each time around */
         if (probe_at >= g_pl.n) probe_at = 0;
-        for (int tries = 0; tries < 64 && probe_at < g_pl.n; tries++, probe_at++) {
+        uint64_t names = g_pl.rev;
+        double enough = now_seconds() + PROBE_MS / 1000.0;
+        for (; probe_at < g_pl.n; probe_at++) {
             if (g_pl.it[probe_at].probed) continue;
             pthread_mutex_unlock(&g_lock);
             pl_probe(&g_pl.it[probe_at]);
             pthread_mutex_lock(&g_lock);
-            break;
+            if (now_seconds() >= enough) break;
         }
+        /* ... and when that is done, of the library */
+        while (now_seconds() < enough && lib_pending()) {
+            pthread_mutex_unlock(&g_lock);
+            lib_read_next();
+            pthread_mutex_lock(&g_lock);
+        }
+        if (g_pl_open && g_pl.rev != names && now_seconds() >= next_frame) need_draw = 1;
 
         mpris_sync();
         pthread_cond_signal(&g_cond);
@@ -1135,6 +1179,7 @@ int main(int argc, char *argv[]) {
     if (trk->path[0] && duration >= RESUME_MIN_DURATION)
         state_resume_put(trk->path, position, duration);
     state_save(trk, position);
+    lib_save();
     picker_cancel(&picker);
     conv_cancel(&g_conv);
     watch_close();

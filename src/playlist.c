@@ -2,13 +2,10 @@
 #include "playlist.h"
 #include "convert.h"
 #include "engine.h"
-#include "filemap.h"
-#include "mp3dec.h"
+#include "library.h"
 #include "sound.h"
 #include "tags.h"
 #include "track.h"
-#include "vorbis.h"
-#include "opus.h"
 
 Playlist g_pl = { .cur = -1 };
 PlFolders g_pl_folders;
@@ -60,6 +57,23 @@ static void label_from_path(PlItem *it) {
     utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
 }
 
+/* Name an item by its tags; without a title it keeps the name it has */
+static void label_from_tags(PlItem *it, const char *artist, const char *title) {
+    char combined[520], label[sizeof(it->label)];
+    if (!title[0]) return;
+    snprintf(combined, sizeof(combined), "%s%s%s", artist, artist[0] ? " - " : "", title);
+    utf8_copy((const uint8_t *)combined, strlen(combined), label, sizeof(label));
+    if (!strcmp(label, it->label)) return;
+    strcpy(it->label, label);
+    g_pl.rev++;
+}
+
+/* An item's name and length as the library has them */
+static void item_from_lib(PlItem *it, const LibTrack *t) {
+    if (t->secs >= 0) it->secs = t->secs;
+    if (!it->cue) label_from_tags(it, t->artist, t->title);   /* (a sheet names its tracks itself) */
+}
+
 int pl_append(const char *path) {
     if (g_pl.n == g_pl.cap) {
         int cap = g_pl.cap ? g_pl.cap * 2 : 128;
@@ -76,16 +90,17 @@ int pl_append(const char *path) {
     if (!it->path) return 0;
     it->secs = -1;
     label_from_path(it);
+    int known = lib_find(path, NULL);   /* from an earlier run: right away, if not for certain */
+    if (known >= 0 && g_lib.t[known].known) item_from_lib(it, &g_lib.t[known]);
     g_pl.n++;
     g_pl.order_n = 0;
     g_pl.rev++;
     return 1;
 }
 
-/* File name order with runs of digits compared as numbers, so "2 b" comes before
- * "10 a"; names equal that way (case, leading zeros) fall back to byte order */
-int name_cmp(const char *a0, const char *b0) {
-    const char *a = a0, *b = b0;
+/* Name order with runs of digits compared as numbers, so "2 b" comes before "10 a".
+ * 0 for names that differ only in the case of their letters or in leading zeros */
+int name_order(const char *a, const char *b) {
     while (*a && *b) {
         if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
             while (*a == '0') a++;
@@ -104,8 +119,13 @@ int name_cmp(const char *a0, const char *b0) {
         a++;
         b++;
     }
-    if (*a || *b) return (unsigned char)*a - (unsigned char)*b;
-    return strcmp(a0, b0);
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+/* The same, with names equal that way in byte order */
+int name_cmp(const char *a, const char *b) {
+    int c = name_order(a, b);
+    return c ? c : strcmp(a, b);
 }
 
 static int name_qsort(const void *a, const void *b) {
@@ -222,8 +242,9 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     int before = g_pl.n, added = pl_add_path(path, 0, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
         PlItem *it = &g_pl.it[before];
-        if (label[0]) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
-        if (secs >= 0) it->secs = secs;
+        int i = lib_find(it->path, it->cue), named = i >= 0 && g_lib.t[i].title[0];   /* they are read already */
+        if (label[0] && !named) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+        if (secs >= 0 && it->secs < 0) it->secs = secs;
     }
     return added;
 }
@@ -398,6 +419,8 @@ int pl_append_cue(const char *path, const PlCue *src) {
     utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
     it->secs = (cue->end >= 0) ? (cue->end - cue->start) / 75 : -1;
     it->probed = (cue->end >= 0);   /* only the last track's length needs the file's */
+    int known = lib_find(path, cue);
+    if (known >= 0 && it->secs < 0) it->secs = g_lib.t[known].secs;
     return 1;
 }
 
@@ -702,8 +725,7 @@ int pl_save_m3u(const char *path) {
  * THE LIST'S FOLDERS, and what is new in them
  * ============================================================================ */
 
-/* Is path in the folder dir, or, deep, in one of those in it? */
-static int in_folder(const char *path, const char *dir, int deep) {
+int pl_in_folder(const char *path, const char *dir, int deep) {
     size_t n = strlen(dir);
     if (n == 1) n = 0;   /* the root's slash is the one before the name */
     return !strncmp(path, dir, n) && path[n] == '/' && (deep || !strchr(path + n + 1, '/'));
@@ -739,7 +761,7 @@ int pl_left_out(const char *path) {
 void pl_leave_out(const char *path) {
     PlFolders *f = &g_pl_folders;
     int inside = 0;
-    for (int i = 0; i < f->n && !inside; i++) inside = in_folder(path, f->dir[i].path, f->dir[i].deep);
+    for (int i = 0; i < f->n && !inside; i++) inside = pl_in_folder(path, f->dir[i].path, f->dir[i].deep);
     if (!inside || pl_left_out(path)) return;
     if (f->out_n == f->out_cap) {
         int cap = f->out_cap ? f->out_cap * 2 : 16;
@@ -899,8 +921,29 @@ int pl_add_path(const char *path0, int deep, int count_only, int level) {
     strcpy(path, path0);
     path_tidy(path);
     /* a folder given as such, not by a list */
-    if (!count_only && level == 0 && path[0] == '/' && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) pl_folder(path, deep);
+    if (!count_only && level == 0 && path[0] == '/' && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        pl_folder(path, deep);
+        if (deep) lib_folder_add(path);
+    }
     return pl_add_path_rec(path, deep, count_only, level, anc, 0);
+}
+
+int pl_scan(const char *dir, PlItem **out) {
+    Playlist list = g_pl;   /* adding goes to g_pl: another one, for the moment */
+    DirId anc[32];
+    memset(&g_pl, 0, sizeof(g_pl));
+    g_pl.cur = -1;
+    pl_add_path_rec(dir, 1, 0, 1, anc, 0);
+    *out = g_pl.it;
+    int n = g_pl.n;
+    free(g_pl.order);
+    g_pl = list;
+    return n;
+}
+
+void pl_scan_free(PlItem *it, int n) {
+    for (int i = 0; i < n; i++) item_free(&it[i]);
+    free(it);
 }
 
 int pl_add_new(const char *dir, int deep) {
@@ -1135,6 +1178,7 @@ void pl_queue_clear(void) {
 typedef struct {
     PlItem it;
     int orig_idx;
+    int track;   /* in the library, -1 when it is not known there */
 } PlSortRow;
 
 static int g_sort_key_mode;
@@ -1164,7 +1208,10 @@ static const char *path_base(const char *path) {
 static int pl_sort_cmp(const void *va, const void *vb) {
     const PlSortRow *a = (const PlSortRow *)va, *b = (const PlSortRow *)vb;
     int c = 0;
-    if (g_sort_key_mode == PL_SORT_DURATION) {
+    if (g_sort_key_mode == PL_SORT_ALBUM) {
+        if (a->track < 0 || b->track < 0) c = (a->track < 0) - (b->track < 0);
+        else c = lib_order(a->track, b->track);
+    } else if (g_sort_key_mode == PL_SORT_DURATION) {
         int sa = (a->it.secs >= 0) ? a->it.secs : INT_MAX;
         int sb = (b->it.secs >= 0) ? b->it.secs : INT_MAX;
         if (sa != sb) return (sa < sb) ? -1 : 1;
@@ -1189,7 +1236,8 @@ static int pl_sort_cmp(const void *va, const void *vb) {
     return c ? c : (a->orig_idx - b->orig_idx);
 }
 
-/* Sort the playlist by artist, title, duration, or filename while preserving cur, shuffle, and queue */
+/* Sort the playlist by artist, album (by artist, year, disc and track number), title, duration,
+ * or filename while preserving cur, shuffle, and queue */
 void pl_sort(int mode) {
     if (mode < 0 || mode >= PL_SORT_COUNT) mode = PL_SORT_FILENAME;
     g_pl.sort_mode = mode;
@@ -1197,7 +1245,15 @@ void pl_sort(int mode) {
     PlSortRow *rows = (PlSortRow *)malloc(sizeof(PlSortRow) * (size_t)g_pl.n);
     int *inv = (int *)malloc(sizeof(int) * (size_t)g_pl.n);
     if (!rows || !inv) { free(rows); free(inv); return; }
-    for (int i = 0; i < g_pl.n; i++) { rows[i].it = g_pl.it[i]; rows[i].orig_idx = i; }
+    if (mode == PL_SORT_ALBUM) {
+        for (int i = 0; i < g_pl.n; i++) if (g_pl.it[i].cue) lib_read(g_pl.it[i].path, g_pl.it[i].cue);   /* (all from the sheet) */
+        lib_index();
+    }
+    for (int i = 0; i < g_pl.n; i++) {
+        rows[i].it = g_pl.it[i];
+        rows[i].orig_idx = i;
+        rows[i].track = mode == PL_SORT_ALBUM ? lib_find(g_pl.it[i].path, g_pl.it[i].cue) : -1;
+    }
     g_sort_key_mode = mode;
     qsort(rows, (size_t)g_pl.n, sizeof(PlSortRow), pl_sort_cmp);
     for (int i = 0; i < g_pl.n; i++) {
@@ -1242,98 +1298,13 @@ void pl_show_current(void) {
     }
 }
 
-/* Fill in an item's tags and length without reading the whole file: mapping it
- * brings in only the pages that are touched */
+/* Fill in an item's tags and length, reading its file if that is new or has changed */
 void pl_probe(PlItem *it) {
     it->probed = 1;
-    int fd = open(it->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat st;
-    uint8_t *map = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16)
-        ? filemap_open(fd, (size_t)st.st_size) : NULL;
-    close(fd);
-    if (!map) return;
-    static Track t;
-    memset(&t, 0, sizeof(t));
-    t.probe_only = 1;
-    t.buf = map;
-    t.size = (size_t)st.st_size;
-    const uint8_t *b = t.buf;
-    size_t size = t.size;
-    long seconds = -1;
-    if (wav_open(&t) || aiff_open(&t)) {
-        seconds = t.total_samples / t.sample_rate;
-    } else {
-        size_t pos = 0;
-        if (!memcmp(b, "ID3", 3)) {
-            pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
-        }
-        if (pos == 0 && !memcmp(b, "OggS", 4)) {
-            int rate = 0;
-            long total = 0;
-            uint8_t *comments = NULL;
-            size_t comments_len = 0;
-            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len) ||
-                opus_probe(b, size, &rate, &total, &comments, &comments_len)) {
-                seconds = total / rate;
-                if (comments) flac_comments(&t, comments, comments_len);
-                free(comments);
-            }
-        } else if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
-            pos += 4;
-            for (int last = 0; !last && pos + 4 <= size; ) {
-                const uint8_t *m = b + pos;
-                size_t len = be24(m + 1);
-                last = m[0] >> 7;
-                if (len > size - pos - 4) break;
-                if ((m[0] & 0x7F) == 0 && len >= 34) {
-                    const uint8_t *d = m + 4;
-                    long rate = (long)(be24(d + 10) >> 4);
-                    double samples = (double)(d[13] & 15) * 4294967296.0 + (double)be32(d + 14);
-                    if (rate > 0 && samples > 0) seconds = (long)(samples / (double)rate);
-                } else if ((m[0] & 0x7F) == 4) {
-                    flac_comments(&t, m + 4, len);
-                }
-                pos += 4 + len;
-            }
-        } else if (format_from_path(it->path) == FMT_MP3) {
-            parse_id3v1(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
-            /* The first frame: a Xing tag gives the exact length, its bitrate a good guess */
-            size_t lim = (size - pos > 262144) ? pos + 262144 : size;
-            Mp3FrameHeader h;
-            for (; pos + 4 <= lim; pos++) {
-                if (!parse_frame_header(b + pos, &h)) continue;
-                size_t off = pos + 4 + (h.crc_protected ? 2 : 0) + (size_t)h.side_info_size;
-                if (off + 12 <= size && (!memcmp(b + off, "Xing", 4) || !memcmp(b + off, "Info", 4)) && (be32(b + off + 4) & 1))
-                    seconds = (long)((double)be32(b + off + 8) * (h.lsf ? 576.0 : 1152.0) / h.sample_rate);
-                else
-                    seconds = (long)((double)(size - pos) * 8.0 / h.bitrate);
-                break;
-            }
-        }
-    }
-    if (it->cue) {
-        /* the sheet names the track; the file gives only where the last one ends */
-        if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
-    } else {
-        if (seconds >= 0) it->secs = (int)seconds;
-        const char *title_u = t.tags.title[0] ? t.tags.title : t.song;
-        const char *artist_u = t.tags.artist[0] ? t.tags.artist : t.artist;
-        if (title_u[0] && artist_u[0]) {
-            char combined[520];
-            snprintf(combined, sizeof(combined), "%s - %s", artist_u, title_u);
-            utf8_copy((const uint8_t *)combined, strlen(combined), it->label, sizeof(it->label));
-            g_pl.rev++;
-        } else if (title_u[0]) {
-            utf8_copy((const uint8_t *)title_u, strlen(title_u), it->label, sizeof(it->label));
-            g_pl.rev++;
-        }
-    }
-    tags_free(&t.tags);
-    free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
-    free(t.lyrics);
-    filemap_close(map);
+    int i = lib_read(it->path, it->cue);
+    if (i >= 0) item_from_lib(it, &g_lib.t[i]);
 }
+
 /* Replace the playing track with list item idx. The file is read with the lock
  * let go, so the music plays on meanwhile. An unreadable file is marked; with dir set
  * the walk goes on past it in that direction, otherwise this gives up. The lock is

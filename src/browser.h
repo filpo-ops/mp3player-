@@ -17,7 +17,7 @@ typedef struct {
 /* The browser: the folder shown and its rows */
 typedef struct {
     int open;
-    int purpose; /* 0 = OPEN & PLAY, 1 = ADD TO PLAYLIST */
+    int purpose; /* 0 = OPEN & PLAY, 1 = ADD TO PLAYLIST, 2 = CHOOSE A FOLDER FOR THE LIBRARY */
     char dir[1024];
     FBEntry *entries;
     int n, cap;
