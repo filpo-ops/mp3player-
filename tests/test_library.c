@@ -108,6 +108,93 @@ static void test_cache(void) {
     CHECK(g_lib.n == 1 && !strcmp(g_lib.t[0].path, in("b.mp3")), "the others are dropped: %d", g_lib.n);
 }
 
+static int here(void) {
+    int n = 0;
+    for (int i = 0; i < g_lib.n; i++) n += g_lib.t[i].here && g_lib.t[i].known;
+    return n;
+}
+
+static int read_all(void) {
+    int n = 0;
+    while (lib_read_next()) n++;
+    return n;
+}
+
+static void test_folders(void) {
+    pl_clear();
+    lib_clear();
+    mkdir(in("lib"), 0700);
+    mkdir(in("lib/one"), 0700);
+    mkdir(in("lib/two"), 0700);
+    mkdir(in("other"), 0700);
+    song(in("lib/one/1.mp3"), (Song){ .title = "1", .secs = 60 });
+    song(in("lib/one/2.mp3"), (Song){ .title = "2" });
+    song(in("lib/two/3.mp3"), (Song){ .title = "3" });
+    song(in("other/4.mp3"), (Song){ .title = "4" });
+
+    CHECK(lib_folder_add(in("lib/one")) && g_lib.sync_due && !lib_folder_add(in("lib/one/")) && g_lib.dir_n == 1, "a folder joins once");
+    CHECK(lib_folder_add(in("lib/")) && g_lib.dir_n == 1 && !strcmp(g_lib.dir[0], in("lib")), "one around it takes its place");
+    CHECK(!lib_folder_add(in("lib/two")) && lib_folder_add(in("other")) && lib_folder_add(in("lib2")) && g_lib.dir_n == 3, "one in it adds nothing");
+    lib_folder_remove(2);
+    int before = g_pl.n;
+    lib_sync();
+    CHECK(!g_lib.sync_due && g_pl.n == before && here() == 0 && lib_pending(), "found, and to be read");
+    CHECK(read_all() == 4 && here() == 4 && !lib_pending(), "read: %d", here());
+    lib_sync();
+    CHECK(read_all() == 0, "a second look reads nothing");
+
+    /* New, changed and deleted files */
+    song(in("lib/two/5.mp3"), (Song){ .title = "5" });
+    song(in("lib/one/1.mp3"), (Song){ .title = "One" });
+    unlink(in("lib/one/2.mp3"));
+    lib_sync();
+    CHECK(read_all() == 2 && here() == 4 && !strcmp(g_lib.t[lib_find(in("lib/one/1.mp3"), NULL)].title, "One"), "one new, one changed");
+    CHECK(g_lib.t[lib_find(in("lib/one/2.mp3"), NULL)].gone, "one gone");
+
+    /* The next run has it all, without looking at the files */
+    lib_save();
+    lib_load();
+    CHECK(g_lib.dir_n == 2 && here() == 4 && !lib_pending() && !g_lib.sync_due && !g_lib.first_run, "kept: %d in %d folders", here(), g_lib.dir_n);
+
+    /* A folder that is away hides its tracks, and has them again, unread, when it is back */
+    rename(in("other"), in("away"));
+    lib_sync();
+    CHECK(here() == 3, "away: %d", here());
+    lib_save();
+    lib_load();
+    rename(in("away"), in("other"));
+    lib_sync();
+    CHECK(here() == 4 && !lib_pending(), "back: %d", here());
+
+    /* A sheet's tracks in place of its file; a sheet written anew */
+    song(in("lib/two/al.mp3"), (Song){ .title = "whole", .secs = 100 });
+    for (int k = 0; k < 2; k++) {
+        FILE *f = fopen(in("lib/two/al.cue"), "w");
+        fprintf(f, "PERFORMER \"P\"\nTITLE \"Al\"\nFILE \"al.mp3\" MP3\nTRACK 01 AUDIO\nTITLE \"First\"\nINDEX 01 00:00:00\n"
+                   "TRACK 02 AUDIO\nTITLE \"%s\"\nINDEX 01 01:00:00\n", k ? "Last" : "Secnod");
+        fclose(f);
+        lib_sync();
+        CHECK(read_all() == (k ? 1 : 2) && here() == 6 && lib_find(in("lib/two/al.mp3"), NULL) < 0, "a sheet, take %d: %d", k, here());
+    }
+    PlCue cue = { .start = 4500 };
+    const LibTrack *t = &g_lib.t[lib_find(in("lib/two/al.mp3"), &cue)];
+    CHECK(!strcmp(t->title, "Last") && !strcmp(t->artist, "P") && !strcmp(t->album, "Al") && t->track_no == 2 && t->secs == 40, "its last track: %s, %d s", t->title, t->secs);
+
+    /* A folder dropped from the library goes with its tracks; one added deep to the list joins */
+    lib_folder_remove(0);
+    CHECK(here() == 1 && g_lib.dir_n == 1, "without the folder: %d", here());
+    pl_add_path(in("lib/one"), 0, 0, 0);
+    CHECK(g_lib.dir_n == 1, "the folder of a file opened does not join");
+    pl_add_path(in("lib/one"), 1, 0, 0);
+    CHECK(g_lib.dir_n == 2 && g_lib.sync_due, "one added with all in it does");
+    lib_folder_remove(1);
+    lib_folder_remove(0);
+    lib_folder_remove(0);
+    lib_save();
+    lib_load();
+    CHECK(!g_lib.dir_n && !g_lib.first_run && here() == 0, "an emptied library stays so");
+}
+
 /* A file of tags that is damaged, or from another version, gives what can be had of it */
 static void test_damage(void) {
     static const char *const LINES[] = {
@@ -141,6 +228,7 @@ int main(void) {
     setenv("XDG_CONFIG_HOME", test_tmp("config"), 1);
     test_cache();
     test_damage();
+    test_folders();
     pl_clear();
     lib_clear();
     return test_done("library");

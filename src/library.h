@@ -1,4 +1,5 @@
-/* What is known of the music on this computer: every track's tags, kept on disk between runs */
+/* What is known of the music on this computer: every track's tags, kept on disk between
+ * runs, and the library, which is all the music in the folders given to it */
 #ifndef LIBRARY_H
 #define LIBRARY_H
 
@@ -14,6 +15,7 @@ typedef struct {
     int year, track_no, disc_no, secs;
     long long size, mtime;       /* the file as it was when the tags were read; mtime in ns */
     long long added;             /* when it was first seen, in seconds since 1970 */
+    uint8_t here;                /* it is in one of the library's folders */
     uint8_t known;               /* the tags have been read, now or in an earlier run */
     uint8_t gone;                /* the file is not there */
     uint8_t bad;                 /* it is, but cannot be read */
@@ -24,8 +26,13 @@ typedef struct {
     LibTrack *t;                 /* they keep their places while the player runs */
     int n, cap;
     int *hash, hash_n;           /* by path and start: the first track, or -1 */
-    uint64_t rev;                /* bumped whenever a track changes */
-    int tags_unsaved;
+    uint64_t rev;                /* bumped whenever a track or a folder changes */
+    char **dir;                  /* the library's folders, with all that are in them */
+    int dir_n, dir_cap;
+    int read_at;                 /* the tracks before this one need no reading */
+    int sync_due;                /* the folders are to be looked through */
+    int first_run;               /* there was no library yet */
+    int tags_unsaved, own_unsaved;
 } Library;
 
 extern Library g_lib;
@@ -36,8 +43,21 @@ int lib_find(const char *path, const PlCue *cue);
  * has changed. -1 when it is not there or cannot be read. */
 int lib_read(const char *path, const PlCue *cue);
 
+/* The library's folders. One that is in another of them adds nothing (0). What is in them
+ * shows after the next lib_sync(). */
+int lib_folder_add(const char *path);
+void lib_folder_remove(int k);
+/* Bring the library up to date with its folders: new files, changed ones, those gone. The
+ * tracks of a folder that is empty or away for now are only hidden. It reads folders, so
+ * the playback lock must not be held; the tags are left to lib_read_next(). */
+void lib_sync(void);
+/* Are there tracks of the library left to read? Read one; 0 when there was none. */
+int lib_pending(void);
+int lib_read_next(void);
+
 /* The tags are kept in $XDG_CACHE_HOME/mp3_player/tags, so that a list has its names at
- * once and its files need not be read again. Saving does nothing when nothing changed. */
+ * once and its files need not be read again, and the folders in
+ * $XDG_CONFIG_HOME/mp3_player/library. Saving does nothing when nothing changed. */
 void lib_load(void);
 void lib_save(void);
 void lib_clear(void);

@@ -74,6 +74,12 @@ void pl_common_dir(char *out, size_t max);
 int pl_save_m3u(const char *path);
 int pl_add_path(const char *path, int deep, int count_only, int level);
 int pl_append_cue(const char *path, const PlCue *cue);
+/* What a folder and those in it hold, as adding it would list it, without touching the list.
+ * Not while another thread looks at the list. */
+int pl_scan(const char *dir, PlItem **out);
+void pl_scan_free(PlItem *it, int n);
+/* Is path in the folder dir, or, deep, in one of those in it? */
+int pl_in_folder(const char *path, const char *dir, int deep);
 /* Remember a folder of the list (deep: with those in it); leave a file in one out of it */
 void pl_folder(const char *path, int deep);
 void pl_leave_out(const char *path);

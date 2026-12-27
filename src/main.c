@@ -512,6 +512,8 @@ int main(int argc, char *argv[]) {
         }
     } else if (resume[0]) {
         pl_load_saved();
+        for (int k = 0; g_lib.first_run && k < g_pl_folders.n; k++)   /* from before there was a library */
+            if (g_pl_folders.dir[k].deep) lib_folder_add(g_pl_folders.dir[k].path);
         int i = (resume_item >= 0 && resume_item < g_pl.n && !strcmp(g_pl.it[resume_item].path, resume)) ? resume_item : pl_find(resume);
         if (i >= 0) g_pl.cur = i;
         else pl_set_folder(resume);
@@ -574,6 +576,7 @@ int main(int argc, char *argv[]) {
         double now = now_seconds();
         int has_unprobed = 0;
         for (int i = 0; i < g_pl.n; i++) if (!g_pl.it[i].probed) { has_unprobed = 1; break; }
+        has_unprobed |= lib_pending();
         int active_ui = !g_eng.paused || need_draw || g_pressed_frames > 0 || g_dnd_over ||
                         g_conv.running || g_pl_filtering || g_eng.sleep_at > 0 || has_unprobed ||
                         (now < g_osd_until);
@@ -966,6 +969,13 @@ int main(int argc, char *argv[]) {
             g_open_uri_path[0] = '\0';
         }
 
+        if (g_lib.sync_due) {
+            pthread_mutex_unlock(&g_lock);
+            lib_sync();
+            pthread_mutex_lock(&g_lock);
+            need_draw = 1;
+        }
+
         /* New files in the list's folders. Without the lock, as it reads the disk; a renamed
          * file's track goes on under its new name. */
         if ((fds[6].revents & POLLIN) || watch_timeout() == 0) {
@@ -1109,6 +1119,12 @@ int main(int argc, char *argv[]) {
             pl_probe(&g_pl.it[probe_at]);
             pthread_mutex_lock(&g_lock);
             if (now_seconds() >= enough) break;
+        }
+        /* ... and when that is done, of the library */
+        while (now_seconds() < enough && lib_pending()) {
+            pthread_mutex_unlock(&g_lock);
+            lib_read_next();
+            pthread_mutex_lock(&g_lock);
         }
         if (g_pl_open && g_pl.rev != names && now_seconds() >= next_frame) need_draw = 1;
 

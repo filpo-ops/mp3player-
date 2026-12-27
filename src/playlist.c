@@ -725,8 +725,7 @@ int pl_save_m3u(const char *path) {
  * THE LIST'S FOLDERS, and what is new in them
  * ============================================================================ */
 
-/* Is path in the folder dir, or, deep, in one of those in it? */
-static int in_folder(const char *path, const char *dir, int deep) {
+int pl_in_folder(const char *path, const char *dir, int deep) {
     size_t n = strlen(dir);
     if (n == 1) n = 0;   /* the root's slash is the one before the name */
     return !strncmp(path, dir, n) && path[n] == '/' && (deep || !strchr(path + n + 1, '/'));
@@ -762,7 +761,7 @@ int pl_left_out(const char *path) {
 void pl_leave_out(const char *path) {
     PlFolders *f = &g_pl_folders;
     int inside = 0;
-    for (int i = 0; i < f->n && !inside; i++) inside = in_folder(path, f->dir[i].path, f->dir[i].deep);
+    for (int i = 0; i < f->n && !inside; i++) inside = pl_in_folder(path, f->dir[i].path, f->dir[i].deep);
     if (!inside || pl_left_out(path)) return;
     if (f->out_n == f->out_cap) {
         int cap = f->out_cap ? f->out_cap * 2 : 16;
@@ -922,8 +921,29 @@ int pl_add_path(const char *path0, int deep, int count_only, int level) {
     strcpy(path, path0);
     path_tidy(path);
     /* a folder given as such, not by a list */
-    if (!count_only && level == 0 && path[0] == '/' && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) pl_folder(path, deep);
+    if (!count_only && level == 0 && path[0] == '/' && stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+        pl_folder(path, deep);
+        if (deep) lib_folder_add(path);
+    }
     return pl_add_path_rec(path, deep, count_only, level, anc, 0);
+}
+
+int pl_scan(const char *dir, PlItem **out) {
+    Playlist list = g_pl;   /* adding goes to g_pl: another one, for the moment */
+    DirId anc[32];
+    memset(&g_pl, 0, sizeof(g_pl));
+    g_pl.cur = -1;
+    pl_add_path_rec(dir, 1, 0, 1, anc, 0);
+    *out = g_pl.it;
+    int n = g_pl.n;
+    free(g_pl.order);
+    g_pl = list;
+    return n;
+}
+
+void pl_scan_free(PlItem *it, int n) {
+    for (int i = 0; i < n; i++) item_free(&it[i]);
+    free(it);
 }
 
 int pl_add_new(const char *dir, int deep) {

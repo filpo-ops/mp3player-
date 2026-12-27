@@ -1,4 +1,4 @@
-/* What is known of the music on this computer: every track's tags, kept on disk between runs */
+/* What is known of the music on this computer: every track's tags, and the library's folders */
 #include "library.h"
 #include "probe.h"
 #include "state.h"
@@ -106,24 +106,36 @@ static int year_of(const char *date) {
     return k == 4 ? y : 0;
 }
 
-int lib_read(const char *path, const PlCue *cue) {
+/* Look at a track's file: is it there, and as it was when its tags were read? If not they
+ * are to be read again */
+static void look(LibTrack *t) {
     struct stat st;
-    int i = entry(path, cue ? cue->start : -1);
-    if (i < 0) return -1;
-    LibTrack *t = &g_lib.t[i];
-    t->gone = stat(path, &st) != 0 || !S_ISREG(st.st_mode);
-    if (t->gone) return -1;
+    t->gone = stat(t->path, &st) != 0 || !S_ISREG(st.st_mode);
+    if (t->gone) return;
     long long size = (long long)st.st_size, mtime = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
-    if (t->known && t->size == size && t->mtime == mtime && (!cue || same_as_cue(t, cue))) return i;
+    if (t->size != size || t->mtime != mtime) t->known = 0;
+    t->size = size;
+    t->mtime = mtime;
+}
 
+/* A sheet's track is to be as the sheet has it now */
+static void look_at_cue(LibTrack *t, const PlCue *cue) {
+    if (same_as_cue(t, cue)) return;
+    set_from_cue(t, cue);
+    t->known = 0;
+}
+
+/* Read a track's tags unless they are known; 0 when its file is not to be had */
+static int read_tags(LibTrack *t) {
     TagInfo info;
-    int need = !cue || cue->end < 0;   /* the file itself */
-    t->bad = need && !probe_file(path, &info);
-    if (t->bad) return -1;
-    if (cue) {
-        set_from_cue(t, cue);
-        if (need) t->secs = info.secs >= cue->start / 75 ? info.secs - cue->start / 75 : -1;
-    } else {
+    look(t);
+    if (t->gone || t->known) return !t->gone;
+    int whole = t->start < 0;
+    t->bad = (whole || t->end < 0) && !probe_file(t->path, &info);   /* a sheet's track has most from the sheet */
+    if (t->bad) return 0;
+    if (!whole && t->end < 0) {
+        t->secs = info.secs >= t->start / 75 ? info.secs - t->start / 75 : -1;
+    } else if (whole) {
         set_text(&t->title, info.title);
         set_text(&t->artist, info.artist);
         set_text(&t->album, info.album);
@@ -133,12 +145,109 @@ int lib_read(const char *path, const PlCue *cue) {
         t->disc_no = info.disc_no;
         t->secs = info.secs;
     }
-    t->size = size;
-    t->mtime = mtime;
     t->known = 1;
     g_lib.rev++;
     g_lib.tags_unsaved = 1;
-    return i;
+    return 1;
+}
+
+int lib_read(const char *path, const PlCue *cue) {
+    int i = entry(path, cue ? cue->start : -1);
+    if (i < 0) return -1;
+    if (cue) look_at_cue(&g_lib.t[i], cue);
+    return read_tags(&g_lib.t[i]) ? i : -1;
+}
+
+/* ============================================================================
+ * THE LIBRARY'S FOLDERS
+ * ============================================================================ */
+
+static int in_library(const char *path) {
+    for (int k = 0; k < g_lib.dir_n; k++) if (pl_in_folder(path, g_lib.dir[k], 1)) return 1;
+    return 0;
+}
+
+int lib_folder_add(const char *path0) {
+    char path[1024];
+    pl_absolute(path0, path, sizeof(path));
+    if (path[0] != '/' || strpbrk(path, "\r\n")) return 0;
+    for (int k = 0; k < g_lib.dir_n; k++)
+        if (!strcmp(g_lib.dir[k], path) || pl_in_folder(path, g_lib.dir[k], 1)) return 0;
+    char *copy = strdup(path);
+    if (!copy) return 0;
+    if (g_lib.dir_n == g_lib.dir_cap) {
+        int cap = g_lib.dir_cap ? g_lib.dir_cap * 2 : 8;
+        char **grown = (char **)realloc(g_lib.dir, sizeof(char *) * (size_t)cap);
+        if (!grown) { free(copy); return 0; }
+        g_lib.dir = grown;
+        g_lib.dir_cap = cap;
+    }
+    int n = 0;   /* it takes the place of those in it */
+    for (int k = 0; k < g_lib.dir_n; k++) {
+        if (pl_in_folder(g_lib.dir[k], path, 1)) free(g_lib.dir[k]);
+        else g_lib.dir[n++] = g_lib.dir[k];
+    }
+    g_lib.dir[n] = copy;
+    g_lib.dir_n = n + 1;
+    g_lib.rev++;
+    g_lib.own_unsaved = g_lib.sync_due = 1;
+    return 1;
+}
+
+void lib_folder_remove(int k) {
+    if (k < 0 || k >= g_lib.dir_n) return;
+    free(g_lib.dir[k]);
+    memmove(&g_lib.dir[k], &g_lib.dir[k + 1], sizeof(char *) * (size_t)(g_lib.dir_n - k - 1));
+    g_lib.dir_n--;
+    for (int i = 0; i < g_lib.n; i++)
+        if (g_lib.t[i].here && !in_library(g_lib.t[i].path)) g_lib.t[i].here = 0;
+    g_lib.rev++;
+    g_lib.own_unsaved = g_lib.tags_unsaved = 1;
+}
+
+void lib_sync(void) {
+    g_lib.sync_due = 0;
+    for (int d = 0; d < g_lib.dir_n; d++) {
+        PlItem *it = NULL;
+        int n = pl_scan(g_lib.dir[d], &it);
+        uint8_t *seen = (uint8_t *)calloc((size_t)(g_lib.n + n) + 1, 1);
+        for (int k = 0; seen && k < n; k++) {
+            int i = entry(it[k].path, it[k].cue ? it[k].cue->start : -1);
+            if (i < 0) continue;
+            LibTrack *t = &g_lib.t[i];
+            seen[i] = 1;
+            if (it[k].cue) look_at_cue(t, it[k].cue);
+            look(t);
+            if (!t->here) g_lib.rev++;
+            t->here = !t->gone;
+            t->bad = 0;
+        }
+        for (int i = 0; seen && i < g_lib.n; i++) {
+            LibTrack *t = &g_lib.t[i];
+            if (!t->here || seen[i] || !pl_in_folder(t->path, g_lib.dir[d], 1)) continue;
+            t->here = 0;
+            t->gone = n > 0;
+            g_lib.rev++;
+            g_lib.tags_unsaved = 1;
+        }
+        free(seen);
+        pl_scan_free(it, n);
+    }
+    g_lib.read_at = 0;
+}
+
+/* Is a track's reading up to the library? (The list reads its own.) */
+static int to_read(const LibTrack *t) { return t->here && !t->known && !t->bad && !t->gone; }
+
+int lib_pending(void) {
+    while (g_lib.read_at < g_lib.n && !to_read(&g_lib.t[g_lib.read_at])) g_lib.read_at++;
+    return g_lib.read_at < g_lib.n;
+}
+
+int lib_read_next(void) {
+    if (!lib_pending()) return 0;
+    read_tags(&g_lib.t[g_lib.read_at++]);
+    return 1;
 }
 
 /* ============================================================================
@@ -199,22 +308,40 @@ void lib_load(void) {
     char path[1100], *line = NULL;
     size_t cap = 0;
     lib_clear();
-    if (!cache_file("tags", path, sizeof(path), 0)) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    if (getline(&line, &cap, f) > 0 && !strcmp(line, TAGS_HEAD "\n"))
+    FILE *f = config_file("library", path, sizeof(path), 0) ? fopen(path, "r") : NULL;
+    g_lib.first_run = !f;
+    while (f && getline(&line, &cap, f) > 0) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!strncmp(line, "folder\t/", 8)) lib_folder_add(line + 7);
+    }
+    if (f) fclose(f);
+    f = cache_file("tags", path, sizeof(path), 0) ? fopen(path, "r") : NULL;
+    if (f && getline(&line, &cap, f) > 0 && !strcmp(line, TAGS_HEAD "\n"))
         while (getline(&line, &cap, f) > 0) load_track_line(line);
+    if (f) fclose(f);
     free(line);
-    fclose(f);
+    for (int i = 0; i < g_lib.n; i++) g_lib.t[i].here = (uint8_t)in_library(g_lib.t[i].path);
+    g_lib.own_unsaved = g_lib.sync_due = 0;
     g_lib.rev++;
 }
 
-/* The tags of what is in the list */
+/* The library's own file: its folders */
+static void save_own(void) {
+    char path[1100], tmp[1132];
+    FILE *f = config_file("library", path, sizeof(path), 1) ? atomic_open(path, tmp, sizeof(tmp)) : NULL;
+    if (!f) return;
+    fprintf(f, "# MP3 player library, rewritten when it changes\n");
+    for (int k = 0; k < g_lib.dir_n; k++) fprintf(f, "folder\t%s\n", g_lib.dir[k]);
+    if (atomic_finish(f, tmp, path)) g_lib.own_unsaved = 0;
+}
+
+/* The tags of what is in the list, and of the library, also of a folder of it that is away */
 static void save_tags(void) {
     char path[1100], tmp[1132];
     uint8_t *keep = (uint8_t *)calloc((size_t)g_lib.n + 1, 1);
     FILE *f = keep && cache_file("tags", path, sizeof(path), 1) ? atomic_open(path, tmp, sizeof(tmp)) : NULL;
     if (!f) { free(keep); return; }
+    for (int i = 0; i < g_lib.n; i++) keep[i] = (uint8_t)in_library(g_lib.t[i].path);
     for (int k = 0; k < g_pl.n; k++) {
         int i = lib_find(g_pl.it[k].path, g_pl.it[k].cue);
         if (i >= 0) keep[i] = 1;
@@ -233,6 +360,7 @@ static void save_tags(void) {
 
 void lib_save(void) {
     if (g_lib.tags_unsaved) save_tags();
+    if (g_lib.own_unsaved) save_own();
 }
 
 void lib_clear(void) {
@@ -241,6 +369,8 @@ void lib_clear(void) {
         char *text[6] = { t->path, t->sheet, t->title, t->artist, t->album, t->album_artist };
         for (int k = 0; k < 6; k++) if (text[k] != EMPTY) free(text[k]);
     }
+    for (int k = 0; k < g_lib.dir_n; k++) free(g_lib.dir[k]);
+    free(g_lib.dir);
     free(g_lib.t);
     free(g_lib.hash);
     uint64_t rev = g_lib.rev + 1;
