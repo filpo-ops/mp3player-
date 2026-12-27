@@ -60,11 +60,16 @@ static int fb_entry_cmp(const void *a, const void *b) {
 static int g_fb_err;
 
 void fbrowse_scan(const char *dir) {
+    /* realpath() writes up to PATH_MAX. A real path too long to hold would name some other
+     * folder: that one keeps the name it was given. */
+    char resolved[PATH_MAX], at[sizeof(g_fbrowse.dir)];
+    snprintf(at, sizeof(at), "%s", dir);
+    size_t len = realpath(dir, resolved) ? strlen(resolved) : sizeof(at);
+    if (len < sizeof(at)) memcpy(at, resolved, len + 1);
+    /* Only now: dir can be a row's path, or the browser's own */
     fbrowse_free();
     g_fb_err = 0;
-    char resolved[1024];
-    if (realpath(dir, resolved)) snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", resolved);
-    else snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", dir);
+    snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", at);
 
     if (strcmp(g_fbrowse.dir, "/") != 0) {
         char parent[1024];
