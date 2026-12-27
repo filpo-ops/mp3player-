@@ -1,4 +1,4 @@
-/* What is known of the music on this computer: every track's tags, and the library's folders */
+/* What is known of the music on this computer: every track's tags, the library's folders, favourites and plays */
 #include "library.h"
 #include "probe.h"
 #include "state.h"
@@ -205,7 +205,31 @@ void lib_folder_remove(int k) {
     g_lib.own_unsaved = g_lib.tags_unsaved = 1;
 }
 
+static int is_mine(const LibTrack *t) { return t->liked || t->plays > 0; }
+
+/* Files that were moved or renamed: a new one, from the first on, with the size and time of
+ * one that is gone gets its plays */
+static void follow_moved(int first) {
+    for (int i = 0; i < g_lib.n; i++) {
+        LibTrack *was = &g_lib.t[i];
+        if (!was->gone || !is_mine(was)) continue;
+        for (int k = first; k < g_lib.n; k++) {
+            LibTrack *t = &g_lib.t[k];
+            if (t->gone || is_mine(t) || t->size != was->size || t->mtime != was->mtime || t->start != was->start) continue;
+            t->liked = was->liked;
+            t->plays = was->plays;
+            t->played = was->played;
+            t->added = was->added;
+            was->liked = 0;
+            was->plays = 0;
+            g_lib.own_unsaved = 1;
+            break;
+        }
+    }
+}
+
 void lib_sync(void) {
+    int before = g_lib.n;
     g_lib.sync_due = 0;
     for (int d = 0; d < g_lib.dir_n; d++) {
         PlItem *it = NULL;
@@ -233,11 +257,17 @@ void lib_sync(void) {
         free(seen);
         pl_scan_free(it, n);
     }
+    follow_moved(before);
     g_lib.read_at = 0;
 }
 
-/* Is a track's reading up to the library? (The list reads its own.) */
-static int to_read(const LibTrack *t) { return t->here && !t->known && !t->bad && !t->gone; }
+int lib_shows(const LibTrack *t) { return t->known && !t->gone && (t->here || is_mine(t)); }
+
+/* Is a track's reading up to the library? The list reads its own; and one of a sheet has no
+ * name before the sheet is found again. */
+static int to_read(const LibTrack *t) {
+    return (t->here || is_mine(t)) && !t->known && !t->bad && !t->gone && (t->start < 0 || t->sheet[0]);
+}
 
 int lib_pending(void) {
     while (g_lib.read_at < g_lib.n && !to_read(&g_lib.t[g_lib.read_at])) g_lib.read_at++;
@@ -248,6 +278,57 @@ int lib_read_next(void) {
     if (!lib_pending()) return 0;
     read_tags(&g_lib.t[g_lib.read_at++]);
     return 1;
+}
+
+/* ============================================================================
+ * FAVOURITES AND PLAYS
+ * ============================================================================ */
+
+int lib_of_item(int i) {
+    if (i < 0 || i >= g_pl.n) return -1;
+    const PlItem *it = &g_pl.it[i];
+    int k = entry(it->path, it->cue ? it->cue->start : -1);
+    if (k >= 0 && it->cue) look_at_cue(&g_lib.t[k], it->cue);
+    if (k >= 0 && !g_lib.t[k].known && k < g_lib.read_at) g_lib.read_at = k;
+    return k;
+}
+
+int lib_of_track(const Track *trk) {
+    if (pl_item_is(g_pl.cur, trk)) return lib_of_item(g_pl.cur);
+    for (int i = 0; i < g_pl.n; i++) if (pl_item_is(i, trk)) return lib_of_item(i);
+    return trk->path[0] && !trk->range[1] ? entry(trk->path, -1) : -1;   /* it was taken out of the list */
+}
+
+int lib_like(int i) {
+    if (i < 0 || i >= g_lib.n) return 0;
+    g_lib.t[i].liked = !g_lib.t[i].liked;
+    g_lib.rev++;
+    g_lib.own_unsaved = 1;
+    return g_lib.t[i].liked;
+}
+
+int lib_heard(double pos, double dur, int fresh) {
+    static double heard, last;
+    static int counted;
+    double step = pos - last;
+    last = pos;
+    if (fresh || (counted && step < 0 && pos < 2.0)) {
+        heard = 0;
+        counted = 0;
+        return 0;
+    }
+    if (step > 0 && step < 3.0) heard += step;   /* more is a skip */
+    if (counted || dur <= 0 || heard < fmin(dur / 2, 240.0)) return 0;
+    counted = 1;
+    return 1;
+}
+
+void lib_played(int i, long long when) {
+    if (i < 0 || i >= g_lib.n) return;
+    if (g_lib.t[i].plays < INT_MAX) g_lib.t[i].plays++;
+    g_lib.t[i].played = when;
+    g_lib.rev++;
+    g_lib.own_unsaved = 1;
 }
 
 /* ============================================================================
@@ -304,6 +385,19 @@ static void load_track_line(char *line) {
     t->known = 1;
 }
 
+/* liked, plays, when last, where in the file a sheet's track starts, path */
+static void load_own_line(char *line) {
+    char *f[5];
+    long long v[4];
+    if (!split(line, f, 5) || f[4][0] != '/' || !number(f[0], 0, 1, &v[0]) || !number(f[1], 0, INT_MAX, &v[1]) ||
+        !number(f[2], 0, LLONG_MAX, &v[2]) || !number(f[3], -1, INT_MAX, &v[3])) return;
+    int i = entry(f[4], (int)v[3]);
+    if (i < 0) return;
+    g_lib.t[i].liked = (uint8_t)v[0];
+    g_lib.t[i].plays = (int)v[1];
+    g_lib.t[i].played = v[2];
+}
+
 void lib_load(void) {
     char path[1100], *line = NULL;
     size_t cap = 0;
@@ -313,6 +407,7 @@ void lib_load(void) {
     while (f && getline(&line, &cap, f) > 0) {
         line[strcspn(line, "\r\n")] = '\0';
         if (!strncmp(line, "folder\t/", 8)) lib_folder_add(line + 7);
+        else if (!strncmp(line, "track\t", 6)) load_own_line(line + 6);
     }
     if (f) fclose(f);
     f = cache_file("tags", path, sizeof(path), 0) ? fopen(path, "r") : NULL;
@@ -325,13 +420,17 @@ void lib_load(void) {
     g_lib.rev++;
 }
 
-/* The library's own file: its folders */
+/* The library's own file: its folders, and the favourites and plays, also of files that are gone */
 static void save_own(void) {
     char path[1100], tmp[1132];
     FILE *f = config_file("library", path, sizeof(path), 1) ? atomic_open(path, tmp, sizeof(tmp)) : NULL;
     if (!f) return;
     fprintf(f, "# MP3 player library, rewritten when it changes\n");
     for (int k = 0; k < g_lib.dir_n; k++) fprintf(f, "folder\t%s\n", g_lib.dir[k]);
+    for (int i = 0; i < g_lib.n; i++) {
+        const LibTrack *t = &g_lib.t[i];
+        if (is_mine(t) && !strpbrk(t->path, "\t\r\n")) fprintf(f, "track\t%d\t%d\t%lld\t%d\t%s\n", t->liked, t->plays, t->played, t->start, t->path);
+    }
     if (atomic_finish(f, tmp, path)) g_lib.own_unsaved = 0;
 }
 
@@ -341,7 +440,7 @@ static void save_tags(void) {
     uint8_t *keep = (uint8_t *)calloc((size_t)g_lib.n + 1, 1);
     FILE *f = keep && cache_file("tags", path, sizeof(path), 1) ? atomic_open(path, tmp, sizeof(tmp)) : NULL;
     if (!f) { free(keep); return; }
-    for (int i = 0; i < g_lib.n; i++) keep[i] = (uint8_t)in_library(g_lib.t[i].path);
+    for (int i = 0; i < g_lib.n; i++) keep[i] = is_mine(&g_lib.t[i]) || in_library(g_lib.t[i].path);
     for (int k = 0; k < g_pl.n; k++) {
         int i = lib_find(g_pl.it[k].path, g_pl.it[k].cue);
         if (i >= 0) keep[i] = 1;

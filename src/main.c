@@ -1087,6 +1087,14 @@ int main(int argc, char *argv[]) {
         if (trk->path[0] && trk->sample_rate > 0 && !strcmp(prev_track_path, trk->path))
             prev_track_pos = g_eng.cur_frame * 1152.0 / trk->sample_rate;
 
+        if (trk->path[0] && trk->sample_rate > 0) {
+            static unsigned heard_serial = UINT_MAX;
+            int fresh = heard_serial != g_eng.serial;
+            heard_serial = g_eng.serial;
+            if (lib_heard(g_eng.cur_frame * 1152.0 / trk->sample_rate, (double)trk->total_samples / trk->sample_rate, fresh))
+                lib_played(lib_of_track(trk), (long long)time(NULL));
+        }
+
         /* Read the next track ahead of time, so the two join without a gap */
         int upcoming = (trk->path[0] && !g_eng.paused && !g_eng.ended && g_repeat != REPEAT_ONE) ? pl_walk(1, 1, 0) : -1;
         if (g_eng.next_ready && !g_eng.fading && (upcoming < 0 || !pl_item_is(upcoming, &g_eng.next))) {

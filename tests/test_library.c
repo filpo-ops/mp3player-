@@ -195,6 +195,81 @@ static void test_folders(void) {
     CHECK(!g_lib.dir_n && !g_lib.first_run && here() == 0, "an emptied library stays so");
 }
 
+/* Play from a second to another as the main loop sees it; how often that counted */
+static int hear(double from, double to, double dur) {
+    int n = 0;
+    for (double at = from; at <= to; at += 0.25) n += lib_heard(at, dur, 0);
+    return n;
+}
+
+static void test_plays(void) {
+    lib_heard(0, 100, 1);
+    CHECK(hear(0, 49, 100) == 0 && hear(49, 51, 100) == 1 && hear(51, 100, 100) == 0, "half of a track counts, once");
+    CHECK(hear(0, 49, 100) == 0 && hear(49, 100, 100) == 1, "and once more when it starts over");
+    lib_heard(0, 100, 1);
+    CHECK(hear(0, 10, 100) == 0 && hear(80, 100, 100) == 0, "a skip is not heard");
+    lib_heard(0, 3600, 1);
+    CHECK(hear(0, 239, 3600) == 0 && hear(239, 241, 3600) == 1, "four minutes of a long one do");
+    lib_heard(0, 100, 1);
+    hear(0, 40, 100);
+    lib_heard(0, 100, 1);
+    CHECK(hear(0, 40, 100) == 0, "another track starts from nothing");
+
+    /* Favourites and plays stay through runs, and with a file that moves; and are shown for
+     * files that are in no folder of the library */
+    pl_clear();
+    lib_clear();
+    mkdir(in("fav"), 0700);
+    song(in("fav/a.mp3"), (Song){ .title = "A", .secs = 30 });
+    song(in("fav/b.mp3"), (Song){ .title = "B", .secs = 31 });
+    song(in("lone.mp3"), (Song){ .title = "Lone", .secs = 32 });
+    lib_folder_add(in("fav"));
+    lib_sync();
+    read_all();
+    pl_append(in("lone.mp3"));
+    int a = lib_find(in("fav/a.mp3"), NULL), lone = lib_of_item(0);
+    long long added = g_lib.t[a].added -= 1000;
+    g_lib.tags_unsaved = 1;
+    CHECK(lib_of_item(1) < 0 && lib_of_item(-1) < 0 && lone >= 0 && !lib_shows(&g_lib.t[lone]), "a file in the list only");
+    CHECK(lib_like(a) == 1 && lib_like(lone) == 1 && lib_pending(), "two favourites, one to be read");
+    lib_played(a, 1700000000);
+    lib_played(a, 1700000100);
+    lib_played(lone, 1700000200);
+    CHECK(read_all() == 1 && lib_shows(&g_lib.t[lone]), "it shows");
+    lib_save();
+    pl_clear();
+    rename(in("fav/a.mp3"), in("fav/moved.mp3"));
+    lib_load();
+    lone = lib_find(in("lone.mp3"), NULL);
+    CHECK(lone >= 0 && lib_shows(&g_lib.t[lone]) && g_lib.t[lone].plays == 1, "it shows in the next run too");
+    lib_sync();
+    read_all();
+    int m = lib_find(in("fav/moved.mp3"), NULL);
+    CHECK(m >= 0 && g_lib.t[m].liked && g_lib.t[m].plays == 2 && g_lib.t[m].played == 1700000100 && g_lib.t[m].added == added,
+          "a file that moved keeps its plays: %d", m >= 0 ? g_lib.t[m].plays : -1);
+    CHECK(lib_like(m) == 0 && lib_like(-1) == 0 && lib_like(g_lib.n) == 0, "no favourite any more");
+
+    /* They outlast the tags, which can be thrown away, and the files */
+    unlink(in("fav/b.mp3"));
+    lib_save();
+    unlink(test_tmp("cache/mp3_player/tags"));
+    FILE *f = fopen(test_tmp("config/mp3_player/library"), "a");
+    fputs("track\t1\t5\t9\t-1\t/gone.mp3\ntrack\t2\t5\t9\t-1\t/bad.mp3\ntrack\t1\t5\t9\t-1\nfolder\trelative\nnonsense\n", f);
+    fclose(f);
+    lib_load();
+    m = lib_find(in("fav/moved.mp3"), NULL);
+    CHECK(g_lib.n == 3 && m >= 0 && g_lib.t[m].plays == 2 && g_lib.dir_n == 1, "without the tags: %d", g_lib.n);
+    lib_sync();
+    read_all();
+    int gone = lib_find("/gone.mp3", NULL);
+    CHECK(gone >= 0 && !lib_shows(&g_lib.t[gone]) && !lib_pending() && here() == 1, "a favourite that is gone does not show");
+    g_lib.own_unsaved = 1;
+    lib_save();
+    lib_load();
+    gone = lib_find("/gone.mp3", NULL);
+    CHECK(gone >= 0 && g_lib.t[gone].plays == 5 && g_lib.t[gone].liked, "but is not forgotten");
+}
+
 /* A file of tags that is damaged, or from another version, gives what can be had of it */
 static void test_damage(void) {
     static const char *const LINES[] = {
@@ -229,6 +304,7 @@ int main(void) {
     test_cache();
     test_damage();
     test_folders();
+    test_plays();
     pl_clear();
     lib_clear();
     return test_done("library");

@@ -15,6 +15,9 @@ typedef struct {
     int year, track_no, disc_no, secs;
     long long size, mtime;       /* the file as it was when the tags were read; mtime in ns */
     long long added;             /* when it was first seen, in seconds since 1970 */
+    int plays;                   /* how often it was heard */
+    long long played;            /* and when last, in seconds since 1970 */
+    uint8_t liked;               /* a favourite */
     uint8_t here;                /* it is in one of the library's folders */
     uint8_t known;               /* the tags have been read, now or in an earlier run */
     uint8_t gone;                /* the file is not there */
@@ -55,8 +58,22 @@ void lib_sync(void);
 int lib_pending(void);
 int lib_read_next(void);
 
+/* The track of list item i, one that is still to be read if need be; -1 for no item */
+int lib_of_item(int i);
+int lib_of_track(const Track *trk);
+/* Does the library show it? What is in its folders, and favourites and tracks that were
+ * played wherever they are, once their tags are read */
+int lib_shows(const LibTrack *t);
+/* Make a track a favourite, or one no more; returns which */
+int lib_like(int i);
+/* The playing track, dur seconds long, is at pos. 1 at the moment it has been heard for
+ * half its length or four minutes, whatever was skipped: then it counts as played. Again
+ * when it starts over. fresh: it is another track than at the last call. */
+int lib_heard(double pos, double dur, int fresh);
+void lib_played(int i, long long when);
+
 /* The tags are kept in $XDG_CACHE_HOME/mp3_player/tags, so that a list has its names at
- * once and its files need not be read again, and the folders in
+ * once and its files need not be read again, and the folders, favourites and plays in
  * $XDG_CONFIG_HOME/mp3_player/library. Saving does nothing when nothing changed. */
 void lib_load(void);
 void lib_save(void);
