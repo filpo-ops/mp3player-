@@ -2,13 +2,10 @@
 #include "playlist.h"
 #include "convert.h"
 #include "engine.h"
-#include "filemap.h"
-#include "mp3dec.h"
+#include "probe.h"
 #include "sound.h"
 #include "tags.h"
 #include "track.h"
-#include "vorbis.h"
-#include "opus.h"
 
 Playlist g_pl = { .cur = -1 };
 PlFolders g_pl_folders;
@@ -1242,98 +1239,31 @@ void pl_show_current(void) {
     }
 }
 
-/* Fill in an item's tags and length without reading the whole file: mapping it
- * brings in only the pages that are touched */
+/* Name an item by its tags; without a title it keeps the name it has */
+static void label_from_tags(PlItem *it, const char *artist, const char *title) {
+    char combined[520], label[sizeof(it->label)];
+    if (!title[0]) return;
+    snprintf(combined, sizeof(combined), "%s%s%s", artist, artist[0] ? " - " : "", title);
+    utf8_copy((const uint8_t *)combined, strlen(combined), label, sizeof(label));
+    if (!strcmp(label, it->label)) return;
+    strcpy(it->label, label);
+    g_pl.rev++;
+}
+
+/* Fill in an item's tags and length */
 void pl_probe(PlItem *it) {
+    TagInfo info;
     it->probed = 1;
-    int fd = open(it->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return;
-    struct stat st;
-    uint8_t *map = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 16)
-        ? filemap_open(fd, (size_t)st.st_size) : NULL;
-    close(fd);
-    if (!map) return;
-    static Track t;
-    memset(&t, 0, sizeof(t));
-    t.probe_only = 1;
-    t.buf = map;
-    t.size = (size_t)st.st_size;
-    const uint8_t *b = t.buf;
-    size_t size = t.size;
-    long seconds = -1;
-    if (wav_open(&t) || aiff_open(&t)) {
-        seconds = t.total_samples / t.sample_rate;
-    } else {
-        size_t pos = 0;
-        if (!memcmp(b, "ID3", 3)) {
-            pos = parse_id3v2(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
-        }
-        if (pos == 0 && !memcmp(b, "OggS", 4)) {
-            int rate = 0;
-            long total = 0;
-            uint8_t *comments = NULL;
-            size_t comments_len = 0;
-            if (vorbis_probe(b, size, &rate, &total, &comments, &comments_len) ||
-                opus_probe(b, size, &rate, &total, &comments, &comments_len)) {
-                seconds = total / rate;
-                if (comments) flac_comments(&t, comments, comments_len);
-                free(comments);
-            }
-        } else if (pos + 8 <= size && !memcmp(b + pos, "fLaC", 4)) {
-            pos += 4;
-            for (int last = 0; !last && pos + 4 <= size; ) {
-                const uint8_t *m = b + pos;
-                size_t len = be24(m + 1);
-                last = m[0] >> 7;
-                if (len > size - pos - 4) break;
-                if ((m[0] & 0x7F) == 0 && len >= 34) {
-                    const uint8_t *d = m + 4;
-                    long rate = (long)(be24(d + 10) >> 4);
-                    double samples = (double)(d[13] & 15) * 4294967296.0 + (double)be32(d + 14);
-                    if (rate > 0 && samples > 0) seconds = (long)(samples / (double)rate);
-                } else if ((m[0] & 0x7F) == 4) {
-                    flac_comments(&t, m + 4, len);
-                }
-                pos += 4 + len;
-            }
-        } else if (format_from_path(it->path) == FMT_MP3) {
-            parse_id3v1(b, size, t.artist, sizeof(t.artist), t.song, sizeof(t.song), &t.tags);
-            /* The first frame: a Xing tag gives the exact length, its bitrate a good guess */
-            size_t lim = (size - pos > 262144) ? pos + 262144 : size;
-            Mp3FrameHeader h;
-            for (; pos + 4 <= lim; pos++) {
-                if (!parse_frame_header(b + pos, &h)) continue;
-                size_t off = pos + 4 + (h.crc_protected ? 2 : 0) + (size_t)h.side_info_size;
-                if (off + 12 <= size && (!memcmp(b + off, "Xing", 4) || !memcmp(b + off, "Info", 4)) && (be32(b + off + 4) & 1))
-                    seconds = (long)((double)be32(b + off + 8) * (h.lsf ? 576.0 : 1152.0) / h.sample_rate);
-                else
-                    seconds = (long)((double)(size - pos) * 8.0 / h.bitrate);
-                break;
-            }
-        }
-    }
+    if (!probe_file(it->path, &info)) return;
     if (it->cue) {
         /* the sheet names the track; the file gives only where the last one ends */
-        if (seconds >= 0 && it->cue->end < 0) it->secs = (int)(seconds - it->cue->start / 75);
+        if (info.secs >= 0 && it->cue->end < 0) it->secs = info.secs - it->cue->start / 75;
     } else {
-        if (seconds >= 0) it->secs = (int)seconds;
-        const char *title_u = t.tags.title[0] ? t.tags.title : t.song;
-        const char *artist_u = t.tags.artist[0] ? t.tags.artist : t.artist;
-        if (title_u[0] && artist_u[0]) {
-            char combined[520];
-            snprintf(combined, sizeof(combined), "%s - %s", artist_u, title_u);
-            utf8_copy((const uint8_t *)combined, strlen(combined), it->label, sizeof(it->label));
-            g_pl.rev++;
-        } else if (title_u[0]) {
-            utf8_copy((const uint8_t *)title_u, strlen(title_u), it->label, sizeof(it->label));
-            g_pl.rev++;
-        }
+        if (info.secs >= 0) it->secs = info.secs;
+        label_from_tags(it, info.artist, info.title);
     }
-    tags_free(&t.tags);
-    free(t.art_buf);   /* a cover or lyrics out of a comment: not wanted here */
-    free(t.lyrics);
-    filemap_close(map);
 }
+
 /* Replace the playing track with list item idx. The file is read with the lock
  * let go, so the music plays on meanwhile. An unreadable file is marked; with dir set
  * the walk goes on past it in that direction, otherwise this gives up. The lock is
