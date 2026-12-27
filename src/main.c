@@ -421,6 +421,10 @@ static void art_track_changed(void) {
 
 static int g_sleep_step;   /* the sleep timer: 0 off, 1 to 6 its minutes, 7 the end of the track */
 
+/* While there are files whose tags are to be read: how long to read, and how long at most
+ * to wait before going on */
+#define PROBE_MS 5
+
 int main(int argc, char *argv[]) {
     init_dsp_tables();
     signal(SIGPIPE, SIG_IGN);
@@ -586,6 +590,7 @@ int main(int argc, char *argv[]) {
                 if (osd_ms > timeout) timeout = osd_ms;
             }
         }
+        if (has_unprobed && timeout > PROBE_MS) timeout = PROBE_MS;
         int watch_ms = watch_timeout();
         if (watch_ms >= 0 && (timeout < 0 || watch_ms < timeout)) timeout = watch_ms;
         struct pollfd fds[7] = {
@@ -1094,15 +1099,18 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        /* One more list item's tags and length each time around */
+        /* The tags and lengths of more list items, for a few milliseconds each time around */
         if (probe_at >= g_pl.n) probe_at = 0;
-        for (int tries = 0; tries < 64 && probe_at < g_pl.n; tries++, probe_at++) {
+        uint64_t names = g_pl.rev;
+        double enough = now_seconds() + PROBE_MS / 1000.0;
+        for (; probe_at < g_pl.n; probe_at++) {
             if (g_pl.it[probe_at].probed) continue;
             pthread_mutex_unlock(&g_lock);
             pl_probe(&g_pl.it[probe_at]);
             pthread_mutex_lock(&g_lock);
-            break;
+            if (now_seconds() >= enough) break;
         }
+        if (g_pl_open && g_pl.rev != names && now_seconds() >= next_frame) need_draw = 1;
 
         mpris_sync();
         pthread_cond_signal(&g_cond);
