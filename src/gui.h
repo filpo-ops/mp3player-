@@ -189,6 +189,7 @@ extern const Icon ICON_EQ;
 extern const Icon ICON_MIN;
 extern const Icon ICON_CLOSE;
 extern const Icon ICON_HELP;
+extern const Icon ICON_HEART;
 
 /* 4x4 ordered-dither thresholds */
 extern const uint8_t BAYER4[4][4];

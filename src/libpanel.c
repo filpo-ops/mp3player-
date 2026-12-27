@@ -353,6 +353,11 @@ int libp_key(uint32_t key) {
     case 0xFF09: libp_set_view(g_libp.view + 1); return 1;                 /* Tab */
     case 0xFE20: libp_set_view(g_libp.view - 1); return 1;                 /* Shift+Tab */
     case 'u': case 'U': libp_play_next(g_libp.sel); return 1;
+    case 'h': case 'H':                                                    /* Favourite */
+        if (g_libp.sel < g_libp.n && g_libp.row[g_libp.sel].kind == ROW_TRACK)
+            osd_show(lib_like(g_libp.track[g_libp.row[g_libp.sel].at]) ? "FAVOURITE" : "NO FAVOURITE ANY MORE");
+        else osd_show("PICK A TRACK FOR THAT");
+        return 1;
     case 0xFFFF: drop_folder(g_libp.sel); return 1;                        /* Delete */
     case '+': if (row_kind() != ROW_FOLDER) return 0; choose_folder(); return 1;
     case 0xFF1B:                                                           /* Esc: out of the search first */
@@ -464,10 +469,10 @@ void gui_library(int playing) {
     gui_screen(ox + 22, oy + 156, 676, 148);
     for (int v = 0; v < LIB_VIEWS; v++) {
         GuiRect r = { R_LB_VIEWS.x, R_LB_VIEWS.y + v * PL_ROW_H, R_LB_VIEWS.w, PL_ROW_H };
-        int here = gui_hover(&r);
-        if (v == g_libp.view) gui_rect(r.x, r.y, r.w, r.h, C_BLUE_LO);
-        else if (here)        gui_rect(r.x, r.y, r.w, r.h, C_PANEL_HOV);
-        gui_text(r.x + 4, r.y + 3, VIEW[v], v == g_libp.view ? C_YELLOW : here ? C_WHITE : C_CYAN, 1);
+        int here = gui_hover(&r), on = v == g_libp.view && !g_libp.filter[0];   /* what is found is from all */
+        if (on)        gui_rect(r.x, r.y, r.w, r.h, C_BLUE_LO);
+        else if (here) gui_rect(r.x, r.y, r.w, r.h, C_PANEL_HOV);
+        gui_text(r.x + 4, r.y + 3, VIEW[v], on ? C_YELLOW : here ? C_WHITE : C_CYAN, 1);
     }
     gui_rect(R_LB_VIEWS.x + R_LB_VIEWS.w + 3, oy + 160, 2, 140, C_PANEL_LO);
 
@@ -513,6 +518,10 @@ void gui_library(int playing) {
         end -= SMALL_W(right);
         gui_small(end, y + 4, right, cur ? C_YELLOW : C_DIM);
         end -= 10;
+        if (t && t->liked) {
+            gui_icon(&ICON_HEART, end - 5, y + 4, C_PINK, 1);
+            end -= 13;
+        }
         if (t && g_libp.level == 2) {
             if (t->track_no) {
                 snprintf(num, sizeof(num), "%d", t->track_no);

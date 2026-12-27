@@ -541,7 +541,7 @@ void gui_help(void) {
           { "X", "CROSSFADE" } },
         { { NULL, "PANELS & VIEW" },
           { "O L", "BROWSER / PLAYLIST" },
-          { "J", "LIBRARY" },
+          { "J H", "LIBRARY / FAVOURITE" },
           { "/ I", "SEARCH / TRACK INFO" },
           { "E C", "EQUALIZER / CONVERTER" },
           { "A Y", "BIG COVER / LYRICS" },

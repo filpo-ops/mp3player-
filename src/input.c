@@ -8,6 +8,7 @@
 #include "engine.h"
 #include "gui.h"
 #include "libpanel.h"
+#include "library.h"
 #include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -17,6 +18,10 @@
 enum { ACTION_Q_CAP = 32 };
 static int g_act_q[ACTION_Q_CAP];
 static int g_act_head, g_act_tail;
+
+static void lib_like_show(int track) {
+    if (track >= 0) osd_show(lib_like(track) ? "FAVOURITE" : "NO FAVOURITE ANY MORE");
+}
 
 void input_push(int action) {
     if (!action) return;
@@ -671,6 +676,10 @@ void handle_key(uint32_t key) {
             close_all_panels();
             if (!open) libp_toggle();
         }
+        break;
+    case 'h':        /* Favourite: the list's selected row, else the playing track */
+        if (g_pl_open && !bar && g_pl_sel >= 0 && g_pl_sel < g_pl_matched_n) lib_like_show(lib_of_item(g_pl_matches[g_pl_sel]));
+        else lib_like_show(lib_of_track(&g_eng.trk));
         break;
     case 'i':        /* Metadata inspector overlay */
         if (!bar) {

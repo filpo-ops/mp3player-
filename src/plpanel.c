@@ -1,6 +1,7 @@
 /* The playlist panel: rows, scroll bar and the search that narrows them */
 #include "plpanel.h"
 #include "controls.h"
+#include "library.h"
 #include "playlist.h"
 
 const GuiRect R_PL_PANEL = PANEL_RECT(12, 132, 696, 178);
@@ -164,6 +165,12 @@ void gui_playlist(int cur_sec) {
             gui_rect(text_right - qw, y + 2, qw, 10, C_PANEL_LO);
             gui_small(text_right - qw + 3, y + 4, qbuf, C_LIME);
             text_right -= qw + 6;
+        }
+
+        int track = lib_find(it->path, it->cue);
+        if (track >= 0 && g_lib.t[track].liked) {
+            gui_icon(&ICON_HEART, text_right - 7, y + 4, C_PINK, 1);
+            text_right -= 13;
         }
 
         g_clip = (GuiRect){ row.x + 38, y, text_right - (row.x + 38), PL_ROW_H };

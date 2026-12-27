@@ -155,8 +155,13 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     const int text_x = g_albumart.ok ? ox + 98 : ox + 26, text_w = g_albumart.ok ? 364 : 436;
     gui_marquee(text_x, oy + 50, text_w, name, C_WHITE, 2, (tick % 120 < 2) ? 3 : 1, tick);
     g_clip = (GuiRect){ text_x, oy + 72, text_w, 12 };
-    gui_text(text_x, oy + 74, artist[0] ? artist : "UNKNOWN ARTIST", artist[0] ? C_CYAN : C_MUTED, 1);
+    const char *by = artist[0] ? artist : "UNKNOWN ARTIST";
+    int track = lib_of_track(trk), liked = track >= 0 && g_lib.t[track].liked;
+    if (liked) g_clip.w -= 22;   /* a heart after the artist, or at the end of the line */
+    gui_text(text_x, oy + 74, by, artist[0] ? C_CYAN : C_MUTED, 1);
+    int heart_x = text_x + TEXT_W(by, 1) + 8;
     g_clip = FULL_CLIP;
+    if (liked) gui_icon(&ICON_HEART, heart_x < text_x + text_w - 14 ? heart_x : text_x + text_w - 14, oy + 72, C_PINK, 2);
 
     char kbps[16], khz[16];
     snprintf(kbps, sizeof(kbps), "%d KBPS", trk->path[0] ? trk->kbps : hdr->bitrate / 1000);
@@ -211,7 +216,7 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
     } else if (g_conv.open) {
         gui_converter(trk, tick);
     } else if (g_libp.open) {
-        gui_library(lib_of_track(trk));
+        gui_library(track);
     } else if (g_pl_open) {
         gui_playlist(cur_sec);
     } else if (g_fbrowse.open) {

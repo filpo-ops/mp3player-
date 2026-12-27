@@ -257,6 +257,43 @@ static void test_search(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void test_favourites(void) {
+    pthread_mutex_lock(&g_lock);
+    int a = track("m/b1.mp3"), b = track("m/b2.mp3");
+    g_lib.t[a].liked = g_lib.t[b].liked = 0;
+    snprintf(g_eng.trk.path, sizeof(g_eng.trk.path), "%s", in("m/b1.mp3"));
+    g_eng.trk.range[0] = g_eng.trk.range[1] = 0;
+    pl_clear();
+    g_pl_open = g_libp.open = 0;
+    handle_key('h');
+    CHECK(g_lib.t[a].liked, "H: the playing track, also when it is in no list");
+    pl_append(in("m/b1.mp3"));
+    pl_append(in("m/b2.mp3"));
+    g_pl_open = 1;
+    pl_update_filter();
+    g_pl_sel = 1;
+    handle_key('h');
+    CHECK(g_lib.t[a].liked && g_lib.t[b].liked, "the list's selected row");
+    handle_key('h');
+    CHECK(!g_lib.t[b].liked, "and once more, no longer");
+    g_pl_open = 0;
+    g_libp.open = 1;
+    libp_set_view(LIB_ARTISTS);
+    handle_key('h');
+    CHECK(g_lib.t[a].liked && !g_lib.t[b].liked, "an artist is none");
+    libp_set_view(LIB_LIKED);
+    CHECK(g_libp.n >= 1, "among the favourites");
+    int n = g_libp.n;
+    libp_select(0);
+    handle_key('h');
+    libp_update();
+    CHECK(g_libp.n == n - 1, "a row that is none any more goes");
+    g_lib.t[track("m/a2.mp3")].liked = 1;   /* as it was */
+    g_libp.open = 0;
+    pl_clear();
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void test_choose_folder(void) {
     pthread_mutex_lock(&g_lock);
     mkdir(in("n"), 0700);
@@ -313,6 +350,7 @@ int main(void) {
     test_play();
     test_input();
     test_search();
+    test_favourites();
     test_choose_folder();
     test_growing();
     pthread_mutex_lock(&g_lock);
