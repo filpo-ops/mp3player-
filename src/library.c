@@ -78,6 +78,8 @@ static int entry(const char *path, int start) {
     t->start = start;
     t->end = t->secs = -1;
     t->added = (long long)time(NULL);
+    t->by = g_lib.n;
+    t->album_at = -1;
     if (!set_path(&t->path, path)) return -1;
     hash_in(g_lib.n);
     return g_lib.n++;
@@ -281,6 +283,124 @@ int lib_read_next(void) {
 }
 
 /* ============================================================================
+ * ALBUMS
+ * ============================================================================ */
+
+enum { VARIOUS = -1 };
+
+const char *lib_by(const LibTrack *t) {
+    if (t->by == VARIOUS) return "Various Artists";
+    const LibTrack *of = &g_lib.t[t->by];
+    return of->album_artist[0] ? of->album_artist : of->artist;
+}
+
+/* Name order, with what has no name last */
+static int order_named(const char *a, const char *b) {
+    return (!a[0] || !b[0]) ? !a[0] - !b[0] : name_order(a, b);
+}
+
+static size_t folder_len(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? (size_t)(slash - path) : 0;
+}
+
+/* By folder, then album; for one without an album artist then by artist */
+static int cmp_folder(const void *va, const void *vb) {
+    int ia = *(const int *)va, ib = *(const int *)vb;
+    const LibTrack *a = &g_lib.t[ia], *b = &g_lib.t[ib];
+    size_t la = folder_len(a->path), lb = folder_len(b->path);
+    int c = memcmp(a->path, b->path, la < lb ? la : lb);
+    if (!c) c = (la > lb) - (la < lb);
+    if (!c) c = order_named(a->album, b->album);
+    if (!c) c = order_named(a->album_artist, b->album_artist);
+    if (!c) c = order_named(a->artist, b->artist);
+    return c ? c : ia - ib;
+}
+
+static int cmp_name(const void *va, const void *vb) {
+    int ia = *(const int *)va, ib = *(const int *)vb;
+    int c = order_named(lib_by(&g_lib.t[ia]), lib_by(&g_lib.t[ib]));
+    if (!c) c = order_named(g_lib.t[ia].album, g_lib.t[ib].album);
+    return c ? c : ia - ib;
+}
+
+static int cmp_album(const void *va, const void *vb) {
+    const LibAlbum *a = (const LibAlbum *)va, *b = (const LibAlbum *)vb;
+    const LibTrack *ta = &g_lib.t[a->first], *tb = &g_lib.t[b->first];
+    int c = order_named(lib_by(ta), lib_by(tb));
+    if (!c) c = !ta->album[0] - !tb->album[0];
+    if (!c && a->year != b->year) c = (!a->year || !b->year) ? !a->year - !b->year : a->year - b->year;
+    if (!c) c = name_order(ta->album, tb->album);
+    return c ? c : a->first - b->first;
+}
+
+/* Whose album are these n tracks of a folder on? at is in cmp_folder()'s order. */
+static void name_artist(const int *at, int n) {
+    int most = 0, best = 0, with = 0;
+    for (int k = 0; k < n; k++) g_lib.t[at[k]].by = at[k];
+    if (!g_lib.t[at[0]].album[0]) return;
+    while (with < n && g_lib.t[at[with]].album_artist[0]) with++;
+    for (int k = with, run = 0; k < n; k++) {
+        run = (k > with && !name_order(g_lib.t[at[k]].artist, g_lib.t[at[k - 1]].artist)) ? run + 1 : 1;
+        if (run > most) { most = run; best = at[k]; }
+    }
+    int by = with ? at[0] : most * 2 > n ? best : VARIOUS;
+    for (int k = with; k < n; k++) g_lib.t[at[k]].by = by;
+}
+
+void lib_index(void) {
+    if (g_lib.albums_rev == g_lib.rev) return;
+    int *at = (int *)malloc(sizeof(int) * (size_t)(g_lib.n + 1)), n = 0;
+    int *place = (int *)malloc(sizeof(int) * (size_t)(g_lib.n + 1));   /* of the album that begins with a track */
+    LibAlbum *albums = (LibAlbum *)malloc(sizeof(LibAlbum) * (size_t)(g_lib.n + 1));
+    if (!at || !place || !albums) { free(at); free(place); free(albums); return; }
+    for (int i = 0; i < g_lib.n; i++) {
+        g_lib.t[i].by = i;
+        g_lib.t[i].album_at = -1;
+        if (g_lib.t[i].known && !g_lib.t[i].gone) at[n++] = i;
+    }
+    qsort(at, (size_t)n, sizeof(int), cmp_folder);
+    for (int k = 0, from = 0; k < n; k++) {
+        const LibTrack *t = &g_lib.t[at[k]], *next = k + 1 < n ? &g_lib.t[at[k + 1]] : NULL;
+        size_t dir = folder_len(t->path);
+        if (next && folder_len(next->path) == dir && !memcmp(t->path, next->path, dir) && !name_order(t->album, next->album)) continue;
+        name_artist(at + from, k + 1 - from);
+        from = k + 1;
+    }
+    qsort(at, (size_t)n, sizeof(int), cmp_name);
+    g_lib.albums_n = 0;
+    for (int k = 0; k < n; k++) {
+        const LibTrack *t = &g_lib.t[at[k]];
+        LibAlbum *al = k ? &albums[g_lib.albums_n - 1] : NULL;
+        if (!al || name_order(lib_by(t), lib_by(&g_lib.t[al->first])) || name_order(t->album, g_lib.t[al->first].album)) {
+            al = &albums[g_lib.albums_n++];
+            *al = (LibAlbum){ at[k], t->year, t->added, t->mtime };
+        }
+        if (t->year && (!al->year || t->year < al->year)) al->year = t->year;
+        if (t->added > al->added) al->added = t->added;
+        if (t->mtime > al->mtime) al->mtime = t->mtime;
+        g_lib.t[at[k]].album_at = al->first;   /* until the albums are in order */
+    }
+    qsort(albums, (size_t)g_lib.albums_n, sizeof(LibAlbum), cmp_album);
+    for (int k = 0; k < g_lib.albums_n; k++) place[albums[k].first] = k;
+    for (int k = 0; k < n; k++) g_lib.t[at[k]].album_at = place[g_lib.t[at[k]].album_at];
+    free(place);
+    free(at);
+    free(g_lib.albums);
+    g_lib.albums = albums;
+    g_lib.albums_rev = g_lib.rev;
+}
+
+int lib_order(int a, int b) {
+    const LibTrack *ta = &g_lib.t[a], *tb = &g_lib.t[b];
+    if (ta->album_at != tb->album_at) return (ta->album_at < 0 || tb->album_at < 0) ? tb->album_at - ta->album_at : ta->album_at - tb->album_at;
+    if (ta->album[0] && ta->disc_no != tb->disc_no) return ta->disc_no - tb->disc_no;
+    if (ta->album[0] && ta->track_no != tb->track_no) return ta->track_no - tb->track_no;
+    int c = name_cmp(ta->path, tb->path);
+    return c ? c : ta->start - tb->start;
+}
+
+/* ============================================================================
  * FAVOURITES AND PLAYS
  * ============================================================================ */
 
@@ -470,6 +590,7 @@ void lib_clear(void) {
     }
     for (int k = 0; k < g_lib.dir_n; k++) free(g_lib.dir[k]);
     free(g_lib.dir);
+    free(g_lib.albums);
     free(g_lib.t);
     free(g_lib.hash);
     uint64_t rev = g_lib.rev + 1;

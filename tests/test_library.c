@@ -270,6 +270,63 @@ static void test_plays(void) {
     CHECK(gone >= 0 && g_lib.t[gone].plays == 5 && g_lib.t[gone].liked, "but is not forgotten");
 }
 
+/* The shown tracks in order, as "artist/year album: titles; ..." */
+static const char *albums(void) {
+    static char out[4096];
+    int at[64], n = 0, was = -1;
+    size_t len = 0;
+    out[0] = '\0';
+    lib_index();
+    for (int i = 0; i < g_lib.n && n < 64; i++) if (lib_shows(&g_lib.t[i])) at[n++] = i;
+    for (int i = 1; i < n; i++)
+        for (int k = i; k > 0 && lib_order(at[k - 1], at[k]) > 0; k--) { int t = at[k]; at[k] = at[k - 1]; at[k - 1] = t; }
+    for (int i = 0; i < n; i++) {
+        const LibTrack *t = &g_lib.t[at[i]];
+        if (t->album_at != was) {
+            was = t->album_at;
+            len += (size_t)snprintf(out + len, sizeof(out) - len, "%s%s/%d %s:", i ? "; " : "", lib_by(t), g_lib.albums[was].year, t->album);
+        }
+        len += (size_t)snprintf(out + len, sizeof(out) - len, " %s", t->title);
+    }
+    return out;
+}
+
+static void test_albums(void) {
+    static const struct { const char *path; Song s; } SONGS[] = {
+        /* two discs in two folders, tracks from 1 on both, one with a guest */
+        { "m/x/cd1/b.mp3", { "One", "Xa", "Big", NULL, "2001", "1", "1/2", 1 } },
+        { "m/x/cd1/a.mp3", { "Two", "Xa", "big", NULL, "2001", "2", "1/2", 1 } },
+        { "m/x/cd1/c.mp3", { "Ten", "Xa feat. Yo", "Big", NULL, "2003", "10", "1/2", 1 } },
+        { "m/x/cd2/a.mp3", { "Three", "xa", "Big", NULL, "2001", "1", "2/2", 1 } },
+        /* an earlier and a nameless album of theirs */
+        { "m/x/early/1.mp3", { "Old", "Xa", "Zed", NULL, "1999-01-01", "1", NULL, 1 } },
+        { "m/x/late/1.mp3", { "When", "Xa", "Abc", NULL, NULL, "1", NULL, 1 } },
+        { "m/x/2.mp3", { "Loose 2", "Xa", NULL, NULL, NULL, NULL, NULL, 1 } },
+        { "m/x/10.mp3", { "Loose 10", "Xa", NULL, NULL, NULL, "1", NULL, 1 } },
+        /* a compilation, once with an album artist for some, once without */
+        { "m/mix/1.mp3", { "Mix 1", "Ann", "Mix", NULL, "2010", "1", NULL, 1 } },
+        { "m/mix/2.mp3", { "Mix 2", "Bob", "Mix", NULL, "2010", "2", NULL, 1 } },
+        { "m/dj/1.mp3", { "Set 1", "Ann", "Set", "Dj", "2011", "1", NULL, 1 } },
+        { "m/dj/2.mp3", { "Set 2", "Bob", "Set", NULL, "2011", "2", NULL, 1 } },
+        /* the same album name by another, in a folder of its own */
+        { "m/y/1.mp3", { "Y Big", "Yo", "Big", NULL, "2005", "1", NULL, 1 } },
+        { "m/none.mp3", { NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1 } } };
+    static const char *const DIRS[] = { "m", "m/x", "m/x/cd1", "m/x/cd2", "m/x/early", "m/x/late", "m/mix", "m/dj", "m/y" };
+    static const char WANT[] = "Dj/2011 Set: Set 1 Set 2; Various Artists/2010 Mix: Mix 1 Mix 2; Xa/1999 Zed: Old; Xa/2001 Big: One Two Ten Three; "
+                               "Xa/0 Abc: When; Xa/0 : Loose 2 Loose 10; Yo/2005 Big: Y Big; /0 : ";
+    lib_clear();
+    pl_clear();
+    lib_index();
+    CHECK(g_lib.albums_n == 0, "no albums in an empty library");
+    for (size_t k = 0; k < sizeof(DIRS) / sizeof(DIRS[0]); k++) mkdir(in(DIRS[k]), 0700);
+    for (size_t k = 0; k < sizeof(SONGS) / sizeof(SONGS[0]); k++) song(in(SONGS[k].path), SONGS[k].s);
+    lib_folder_add(in("m"));
+    lib_sync();
+    read_all();
+    CHECK(!strcmp(albums(), WANT), "albums:\n%s\nnot\n%s", albums(), WANT);
+    CHECK(g_lib.albums_n == 8, "eight albums: %d", g_lib.albums_n);
+}
+
 /* A file of tags that is damaged, or from another version, gives what can be had of it */
 static void test_damage(void) {
     static const char *const LINES[] = {
@@ -305,6 +362,7 @@ int main(void) {
     test_damage();
     test_folders();
     test_plays();
+    test_albums();
     pl_clear();
     lib_clear();
     return test_done("library");

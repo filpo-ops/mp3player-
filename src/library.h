@@ -22,8 +22,17 @@ typedef struct {
     uint8_t known;               /* the tags have been read, now or in an earlier run */
     uint8_t gone;                /* the file is not there */
     uint8_t bad;                 /* it is, but cannot be read */
+    int by;                      /* whose album it is on: another track's artist, see lib_by() */
+    int album_at;                /* and which: g_lib.albums[], -1 while the tags are not known */
     int next;                    /* the next one of the same hash */
 } LibTrack;
+
+/* An album: tracks of one album name by one artist */
+typedef struct {
+    int first;                   /* one of its tracks */
+    int year;                    /* the earliest of theirs */
+    long long added, mtime;      /* the latest */
+} LibAlbum;
 
 typedef struct {
     LibTrack *t;                 /* they keep their places while the player runs */
@@ -33,6 +42,9 @@ typedef struct {
     char **dir;                  /* the library's folders, with all that are in them */
     int dir_n, dir_cap;
     int read_at;                 /* the tracks before this one need no reading */
+    LibAlbum *albums;            /* by artist, then year, then name; those without a name last */
+    int albums_n;
+    uint64_t albums_rev;         /* the rev they are for */
     int sync_due;                /* the folders are to be looked through */
     int first_run;               /* there was no library yet */
     int tags_unsaved, own_unsaved;
@@ -64,6 +76,13 @@ int lib_of_track(const Track *trk);
 /* Does the library show it? What is in its folders, and favourites and tracks that were
  * played wherever they are, once their tags are read */
 int lib_shows(const LibTrack *t);
+/* Put the tracks together to albums, when something changed. Then lib_by() is whose album a
+ * track is on: its album artist, or the artist of most of the album's tracks in its folder,
+ * or "Various Artists"; "" when not known. */
+void lib_index(void);
+const char *lib_by(const LibTrack *t);
+/* The order of two tracks (after lib_index()): by album, disc and track number; then by path */
+int lib_order(int a, int b);
 /* Make a track a favourite, or one no more; returns which */
 int lib_like(int i);
 /* The playing track, dur seconds long, is at pos. 1 at the moment it has been heard for
