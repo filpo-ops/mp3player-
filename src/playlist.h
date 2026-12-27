@@ -30,7 +30,7 @@ typedef struct {
     uint8_t bad;       /* it would not load: playback steps over it */
 } PlItem;
 
-enum { PL_SORT_ARTIST = 0, PL_SORT_TITLE, PL_SORT_DURATION, PL_SORT_FILENAME, PL_SORT_COUNT };
+enum { PL_SORT_ARTIST = 0, PL_SORT_ALBUM, PL_SORT_TITLE, PL_SORT_DURATION, PL_SORT_FILENAME, PL_SORT_COUNT };
 
 /* The list: its items, the playing one, the shuffled order, and the Play Next queue */
 typedef struct {

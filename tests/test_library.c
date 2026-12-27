@@ -325,6 +325,25 @@ static void test_albums(void) {
     read_all();
     CHECK(!strcmp(albums(), WANT), "albums:\n%s\nnot\n%s", albums(), WANT);
     CHECK(g_lib.albums_n == 8, "eight albums: %d", g_lib.albums_n);
+
+    /* The list sorted the same way; what is not read yet goes last */
+    pl_append(in("m/unread.mp3"));
+    pl_append(in("m/x/cd2/a.mp3"));
+    pl_append(in("m/x/cd1/c.mp3"));
+    pl_append(in("m/dj/2.mp3"));
+    pl_append(in("m/x/cd1/a.mp3"));
+    g_pl.cur = 1;
+    pl_sort(PL_SORT_ALBUM);
+    CHECK(!strcmp(g_pl.it[0].label, "Bob - Set 2") && !strcmp(g_pl.it[1].label, "Xa - Two") && !strcmp(g_pl.it[2].label, "Xa feat. Yo - Ten") &&
+          !strcmp(g_pl.it[3].label, "xa - Three") && !strcmp(g_pl.it[4].label, "unread") && g_pl.cur == 3, "a list by album: %s, %s, %s, %s, %s",
+          g_pl.it[0].label, g_pl.it[1].label, g_pl.it[2].label, g_pl.it[3].label, g_pl.it[4].label);
+    pl_clear();
+    PlCue cue = { .sheet = (char *)in("m/y/y.cue"), .number = 2, .start = 75, .end = 150, .title = "Second", .performer = "Yo", .album = "Big" };
+    pl_append_cue(in("m/y/1.mp3"), &cue);
+    cue = (PlCue){ .sheet = cue.sheet, .number = 1, .start = 0, .end = 75, .title = "First", .performer = "Yo", .album = "Big" };
+    pl_append_cue(in("m/y/1.mp3"), &cue);
+    pl_sort(PL_SORT_ALBUM);
+    CHECK(!strcmp(g_pl.it[0].label, "Yo - First"), "a sheet's tracks by album: %s", g_pl.it[0].label);
 }
 
 /* A file of tags that is damaged, or from another version, gives what can be had of it */

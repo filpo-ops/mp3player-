@@ -721,7 +721,7 @@ int main(int argc, char *argv[]) {
                 pl_update_filter();
             } else if (act == ACT_PL_SORT) {
                 static const char *const SORT_OSD[PL_SORT_COUNT] = {
-                    "SORT: ARTIST", "SORT: TITLE", "SORT: DURATION", "SORT: FILENAME"
+                    "SORT: ARTIST", "SORT: ALBUM", "SORT: TITLE", "SORT: DURATION", "SORT: FILENAME"
                 };
                 static int next_sort = 0;
                 int mode = next_sort % PL_SORT_COUNT;

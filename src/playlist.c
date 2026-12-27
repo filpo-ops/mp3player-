@@ -1178,6 +1178,7 @@ void pl_queue_clear(void) {
 typedef struct {
     PlItem it;
     int orig_idx;
+    int track;   /* in the library, -1 when it is not known there */
 } PlSortRow;
 
 static int g_sort_key_mode;
@@ -1207,7 +1208,10 @@ static const char *path_base(const char *path) {
 static int pl_sort_cmp(const void *va, const void *vb) {
     const PlSortRow *a = (const PlSortRow *)va, *b = (const PlSortRow *)vb;
     int c = 0;
-    if (g_sort_key_mode == PL_SORT_DURATION) {
+    if (g_sort_key_mode == PL_SORT_ALBUM) {
+        if (a->track < 0 || b->track < 0) c = (a->track < 0) - (b->track < 0);
+        else c = lib_order(a->track, b->track);
+    } else if (g_sort_key_mode == PL_SORT_DURATION) {
         int sa = (a->it.secs >= 0) ? a->it.secs : INT_MAX;
         int sb = (b->it.secs >= 0) ? b->it.secs : INT_MAX;
         if (sa != sb) return (sa < sb) ? -1 : 1;
@@ -1232,7 +1236,8 @@ static int pl_sort_cmp(const void *va, const void *vb) {
     return c ? c : (a->orig_idx - b->orig_idx);
 }
 
-/* Sort the playlist by artist, title, duration, or filename while preserving cur, shuffle, and queue */
+/* Sort the playlist by artist, album (by artist, year, disc and track number), title, duration,
+ * or filename while preserving cur, shuffle, and queue */
 void pl_sort(int mode) {
     if (mode < 0 || mode >= PL_SORT_COUNT) mode = PL_SORT_FILENAME;
     g_pl.sort_mode = mode;
@@ -1240,7 +1245,15 @@ void pl_sort(int mode) {
     PlSortRow *rows = (PlSortRow *)malloc(sizeof(PlSortRow) * (size_t)g_pl.n);
     int *inv = (int *)malloc(sizeof(int) * (size_t)g_pl.n);
     if (!rows || !inv) { free(rows); free(inv); return; }
-    for (int i = 0; i < g_pl.n; i++) { rows[i].it = g_pl.it[i]; rows[i].orig_idx = i; }
+    if (mode == PL_SORT_ALBUM) {
+        for (int i = 0; i < g_pl.n; i++) if (g_pl.it[i].cue) lib_read(g_pl.it[i].path, g_pl.it[i].cue);   /* (all from the sheet) */
+        lib_index();
+    }
+    for (int i = 0; i < g_pl.n; i++) {
+        rows[i].it = g_pl.it[i];
+        rows[i].orig_idx = i;
+        rows[i].track = mode == PL_SORT_ALBUM ? lib_find(g_pl.it[i].path, g_pl.it[i].cue) : -1;
+    }
     g_sort_key_mode = mode;
     qsort(rows, (size_t)g_pl.n, sizeof(PlSortRow), pl_sort_cmp);
     for (int i = 0; i < g_pl.n; i++) {
