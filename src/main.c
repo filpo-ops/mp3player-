@@ -577,7 +577,7 @@ int main(int argc, char *argv[]) {
         double now = now_seconds();
         int has_unprobed = 0;
         for (int i = 0; i < g_pl.n; i++) if (!g_pl.it[i].probed) { has_unprobed = 1; break; }
-        has_unprobed |= lib_pending();
+        has_unprobed |= g_lib.sync_due || lib_pending();
         int active_ui = !g_eng.paused || need_draw || g_pressed_frames > 0 || g_dnd_over ||
                         g_conv.running || g_pl_filtering || g_eng.sleep_at > 0 || has_unprobed ||
                         (now < g_osd_until);
@@ -970,7 +970,13 @@ int main(int argc, char *argv[]) {
             g_open_uri_path[0] = '\0';
         }
 
-        if (g_lib.sync_due) {
+        /* The library's folders are looked through once the panel is on the screen saying so,
+         * as that can take a moment on a slow disk */
+        static int sync_said;
+        if (g_lib.sync_due && !sync_said) {
+            sync_said = need_draw = 1;
+        } else if (g_lib.sync_due) {
+            sync_said = 0;
             pthread_mutex_unlock(&g_lock);
             lib_sync();
             pthread_mutex_lock(&g_lock);
