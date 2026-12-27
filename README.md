@@ -20,7 +20,7 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
   delay and padding are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders, or open an M3U / M3U8 / PLS playlist. Supports track reordering
-  (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/title/duration/filename,
+  (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/album/title/duration/filename,
   a "Play Next" queue, shuffle, repeat (off / all / one) and search. State, UI
   preferences, and per-file resume positions for long mixes/podcasts are saved
   between runs. SAVE writes out an M3U8 file.
@@ -29,6 +29,13 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
   list, also those that came while the player was not running. Tracks you took out
   stay out, and so do files the converter writes. Renamed files keep their place;
   deleted ones stay listed and are stepped over.
+- **Library:** the music in the folders you give it, by artist, album and track,
+  with search, favourites, the most played and the newest albums. A folder you
+  open or drop on the player joins it; more can be added in the panel. An album's
+  tracks stay together when its songs have guests, when it has several discs, and
+  when it is a compilation. The files' tags are kept on disk, so thousands of
+  tracks have their names at once at the next start. A file that is moved
+  or renamed keeps its plays and its heart. Nothing in your folders is changed.
 - **CUE sheets:** an album ripped to one file plays as its tracks, with their
   names, and runs from one into the next without a seam. A folder's sheet
   stands in for the file it splits, so opening either gives the tracks.
@@ -107,7 +114,10 @@ MP3_PLAYER_SCALE=2 ./mp3_player
 ```
 
 The volume, modes, equalizer, last track and playlist are saved in
-`$XDG_CONFIG_HOME/mp3_player/` (normally `~/.config/mp3_player/`).
+`$XDG_CONFIG_HOME/mp3_player/` (normally `~/.config/mp3_player/`), and so are the
+library's folders, favourites and plays, in the text file `library` there. The
+tags it has read are in `$XDG_CACHE_HOME/mp3_player/tags` (normally under
+`~/.cache/`), which can be deleted: they are read again.
 
 ## Keys
 
@@ -126,6 +136,8 @@ The volume, modes, equalizer, last track and playlist are saved in
 | X | Crossfade between tracks: off, 2, 4, 6 or 8 seconds (kept between runs) |
 | O | Open the file browser |
 | L | Playlist (Alt+Up/Down or drag to reorder, F to sort, U or middle-click for Play Next, Delete removes) |
+| J | Library (Enter goes into a row or plays it, Left goes back, Tab or 1-7 changes the view, / searches it, U plays a row next) |
+| H | Favourite, or no longer: the playing track, or the row selected in the playlist or library |
 | / | Search the playlist (Enter plays the first match, Esc clears) |
 | I | Metadata inspector overlay (tags, year, genre, disc, codec/depth, ReplayGain, cover size, full path) |
 | E | Equalizer (Left / Right pick a band, Up / Down change it, F flattens, 1-4 are the presets, 5-7 your own; S then 5-7 saves one) |
@@ -144,6 +156,12 @@ click its X, to remove it. In the playlist panel, SAVE writes the list to an
 M3U8 file: the tracks in that file's folder are named from it, so the folder
 can be moved with the list. The wheel scrolls lists, changes the volume over the
 volume control and seeks anywhere else. Drag the window by any empty spot.
+
+In the library, playing a track makes the tracks shown around it the playlist.
+ADD ALL puts them at the end of the playlist instead, and a middle click plays a
+row next. A right click goes back. Under FOLDERS, ADD FOLDER opens the browser: go
+to the folder and choose ADD THIS. The X of a folder's row, or Delete, takes it
+out of the library.
 
 In the terminal view the keys are Space, A / D or Left / Right (seek), P / N, + / - or Up / Down, V (mute), G (ReplayGain), L (compact playlist), W (spectrum / VU meters), R, S, Z, B, [ / ], X and Q.
 
@@ -172,6 +190,7 @@ and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
   common symbols, Japanese, Chinese and Korean; other scripts (e.g. Arabic, Thai,
   emoji) render as a placeholder box. Characters that Chinese and Japanese write
   differently have their Japanese shape.
+- The terminal view has no library panel. It counts plays like the window.
 - Folders on network drives are not watched for what other computers put there;
   that shows up the next time the player starts.
 - The MP3 encoder supports CBR and VBR (`V0` to `V9`) with Bark-domain

@@ -14,7 +14,7 @@
  *                bitwriter.c id3.c flacenc.c mp3enc.c writer.c (encoders), convert.c
  *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
  *                audio_out.c
- *   the list     playlist.c, state.c (kept between runs), library.c (tags) over probe.c
+ *   the list     playlist.c, state.c (kept between runs), library.c (all music and its tags) over probe.c
  *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
  *                cover.c, plpanel.c, libpanel.c, browser.c, panels.c, screen.c (the frames),
  *                input.c (what clicks and keys do), x11.c (the protocol)
