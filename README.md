@@ -190,6 +190,8 @@ and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
   common symbols, Japanese, Chinese and Korean; other scripts (e.g. Arabic, Thai,
   emoji) render as a placeholder box. Characters that Chinese and Japanese write
   differently have their Japanese shape.
+- The library's folders are looked through each time its panel is opened. While it
+  is open, only the folders the playlist was made from are watched.
 - The terminal view has no library panel. It counts plays like the window.
 - Folders on network drives are not watched for what other computers put there;
   that shows up the next time the player starts.

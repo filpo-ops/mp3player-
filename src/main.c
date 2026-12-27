@@ -995,7 +995,7 @@ int main(int argc, char *argv[]) {
                 snprintf(note, sizeof(note), "%d NEW TRACK%s", fresh, fresh == 1 ? "" : "S");
                 osd_show(note);
             }
-            if ((unsigned)g_pl.rev != rev) need_draw = 1;
+            if ((unsigned)g_pl.rev != rev) need_draw = g_lib.sync_due = 1;   /* the library has it too */
             if (g_eng.serial == seen_serial && !first_pass) snprintf(prev_track_path, sizeof(prev_track_path), "%s", trk->path);
         }
 
