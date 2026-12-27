@@ -7,6 +7,7 @@
 #include "cover.h"
 #include "engine.h"
 #include "gui.h"
+#include "libpanel.h"
 #include "panels.h"
 #include "playlist.h"
 #include "plpanel.h"
@@ -34,7 +35,7 @@ void input_push(int action) {
 }
 
 static void close_all_panels(void) {
-    g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+    g_pl_open = g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = g_libp.open = 0;
     g_eq_saving = 0;
 }
 
@@ -79,7 +80,7 @@ static void gui_press(const GuiRect *r, int action) {
 
 /* Set while the left button, pressed on a draggable control, is held down */
 static int g_vol_drag, g_seek_drag, g_seek_last_pct = -1;
-static int g_pl_bar_drag, g_fb_bar_drag;
+static int g_pl_bar_drag, g_fb_bar_drag, g_lib_bar_drag;
 static int g_pl_drag_start_y, g_pl_drag_real_idx = -1;
 
 static int seek_pct_at(const GuiRect *r, int mx) {
@@ -96,7 +97,7 @@ static int bar_scroll_at(const GuiRect *r, int my, int count) {
 
 /* Returns 0 when a left click hit no control, so the caller can drag the window instead */
 int handle_mouse_click(int button, int mx, int my) {
-    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = g_lib_bar_drag = 0;
     g_pl_drag_row = -1; g_pl_dragging = 0; g_pl_drag_real_idx = -1;
     g_eq_drag = -1;
     if (button == 4 || button == 5) {
@@ -108,6 +109,11 @@ int handle_mouse_click(int button, int mx, int my) {
         if (!g_bar_mode && g_fbrowse.open && in_rect(&R_FB_PANEL, mx, my)) {
             g_fbrowse.scroll += (button == 4) ? -3 : 3;
             fb_clamp_scroll();
+            return 1;
+        }
+        if (!g_bar_mode && g_libp.open && in_rect(&R_LB_PANEL, mx, my)) {
+            g_libp.scroll += (button == 4) ? -3 : 3;
+            libp_clamp_scroll();
             return 1;
         }
         if (!g_bar_mode && g_lyrics_open && in_rect(&R_LYRICS_PANEL, mx, my)) {
@@ -133,6 +139,7 @@ int handle_mouse_click(int button, int mx, int my) {
             input_push((button == 4) ? 4 : 3);
         return 1;
     }
+    if ((button == 2 || button == 3) && !g_bar_mode && g_libp.open) return libp_click(button, mx, my) || 1;
     if (button == 2 && !g_bar_mode && g_pl_open && in_rect(&R_PL_LIST, mx, my)) {
         int row = (my - R_PL_LIST.y) / PL_ROW_H + g_pl.scroll;
         if (row >= 0 && row < g_pl_matched_n) {
@@ -202,6 +209,7 @@ int handle_mouse_click(int button, int mx, int my) {
             if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
             return 1;
         }
+        if (in_rect(&R_PL_LIBRARY, mx, my)) { close_all_panels(); libp_toggle(); return 1; }
         if (in_rect(&R_PL_SORT, mx, my))  { gui_press(&R_PL_SORT, ACT_PL_SORT); return 1; }
         if (in_rect(&R_PL_CLEAR, mx, my)) { gui_press(&R_PL_CLEAR, ACT_PL_CLEAR); return 1; }
         if (in_rect(&R_PL_SAVE, mx, my))  { gui_press(&R_PL_SAVE, ACT_PL_SAVE); return 1; }
@@ -229,6 +237,14 @@ int handle_mouse_click(int button, int mx, int my) {
             g_pl_bar_drag = 1;
             return 1;
         }
+    }
+    if (g_libp.open) {
+        if (in_rect(&R_LB_BAR, mx, my) && g_libp.n > PL_ROWS) {
+            g_libp.scroll = bar_scroll_at(&R_LB_BAR, my, g_libp.n);
+            g_lib_bar_drag = 1;
+            return 1;
+        }
+        if (libp_click(button, mx, my)) return 1;
     }
     if (g_fbrowse.open) {
         if (in_rect(&R_FB_CLOSE, mx, my)) { g_fbrowse.open = 0; return 1; }
@@ -366,6 +382,11 @@ void handle_drag(int held) {
             g_fbrowse.scroll = bar_scroll_at(&R_FB_BAR, g_mouse_y, g_fbrowse.n);
         else g_fb_bar_drag = 0;
     }
+    if (g_lib_bar_drag) {
+        if (held && g_libp.open && g_libp.n > PL_ROWS)
+            g_libp.scroll = bar_scroll_at(&R_LB_BAR, g_mouse_y, g_libp.n);
+        else g_lib_bar_drag = 0;
+    }
     if (g_eq_drag >= 0 && g_eq_drag < EQ_BANDS) {
         if (held) eq_set_band(g_eq_drag, eq_gain_at(g_mouse_y));
         else      g_eq_drag = -1;
@@ -376,7 +397,7 @@ void handle_drag(int held) {
 void handle_release(void) {
     if (g_pl_drag_row >= 0 && !g_pl_dragging && g_pl_drag_real_idx >= 0 && g_pl_drag_real_idx < g_pl.n)
         input_push(2000 + g_pl_drag_real_idx);
-    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = 0;
+    g_vol_drag = g_seek_drag = g_pl_bar_drag = g_fb_bar_drag = g_lib_bar_drag = 0;
     g_pl_drag_row = -1;
     g_pl_dragging = 0;
     g_pl_drag_real_idx = -1;
@@ -520,6 +541,8 @@ void handle_key(uint32_t key) {
         }
     }
 
+    if (g_libp.open && !bar && libp_key(key)) return;
+
     if (g_fbrowse.open && !bar) {
         if (key == 0xFF1B) { g_fbrowse.open = 0; return; }
         if (key == 0xFF08) { fbrowse_go_parent(); return; }
@@ -640,6 +663,13 @@ void handle_key(uint32_t key) {
         if (!bar && g_albumart.ok) {
             if (!g_albumart.show_big) close_all_panels();
             input_push(ACT_BIG_COVER);
+        }
+        break;
+    case 'j':        /* The library */
+        if (!bar) {
+            int open = g_libp.open;
+            close_all_panels();
+            if (!open) libp_toggle();
         }
         break;
     case 'i':        /* Metadata inspector overlay */

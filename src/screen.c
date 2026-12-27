@@ -9,6 +9,8 @@
 #include "convert.h"
 #include "cover.h"
 #include "gui.h"
+#include "libpanel.h"
+#include "library.h"
 #include "lyrics.h"
 #include "panels.h"
 #include "playlist.h"
@@ -208,6 +210,8 @@ void render_gui_frame(const Mp3Decoder *dec, const Mp3FrameHeader *hdr, const Tr
         gui_lyrics(file_seconds(trk, cur_frame, rate), total_frames > 0 ? (double)cur_frame / total_frames : 0.0);
     } else if (g_conv.open) {
         gui_converter(trk, tick);
+    } else if (g_libp.open) {
+        gui_library(lib_of_track(trk));
     } else if (g_pl_open) {
         gui_playlist(cur_sec);
     } else if (g_fbrowse.open) {

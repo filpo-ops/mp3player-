@@ -42,4 +42,22 @@ void libp_add_all(void);
 /* A row's tracks are to play next */
 void libp_play_next(int i);
 
+/* Open or close the panel; opening it has the folders looked through */
+void libp_toggle(void);
+/* A click in the panel (not the wheel's, nor on the scroll bar), and a key while it is
+ * open: 0 when it means nothing there */
+int libp_click(int button, int mx, int my);
+int libp_key(uint32_t key);
+/* playing: the track that is, in g_lib.t, or -1 */
+void gui_library(int playing);
+
+extern const GuiRect R_LB_PANEL;
+extern const GuiRect R_LB_VIEWS;
+extern const GuiRect R_LB_LIST;
+extern const GuiRect R_LB_BAR;
+extern const GuiRect R_LB_BACK;
+extern const GuiRect R_LB_ADD;
+extern const GuiRect R_LB_PLAY;
+extern const GuiRect R_LB_CLOSE;
+
 #endif

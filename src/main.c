@@ -16,7 +16,7 @@
  *                audio_out.c
  *   the list     playlist.c, state.c (kept between runs), library.c (tags) over probe.c
  *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
- *                cover.c, plpanel.c, browser.c, panels.c, screen.c (the frames),
+ *                cover.c, plpanel.c, libpanel.c, browser.c, panels.c, screen.c (the frames),
  *                input.c (what clicks and keys do), x11.c (the protocol)
  *   the desktop  mpris.c (D-Bus), picker.c (file dialogs)
  */
@@ -31,6 +31,7 @@
 #include "gui.h"
 #include "input.h"
 #include "ipc.h"
+#include "libpanel.h"
 #include "library.h"
 #include "lyrics.h"
 #include "mp3dec.h"
@@ -684,7 +685,7 @@ int main(int argc, char *argv[]) {
             }
             else if (act == 8) {
                 g_conv.open = !g_conv.open;
-                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+                if (g_conv.open) g_pl_open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = g_libp.open = 0;
             }
             else if (act == 9) {
                 if (g_conv.state == CONV_RUNNING)   conv_cancel(&g_conv);
@@ -711,7 +712,7 @@ int main(int argc, char *argv[]) {
             } else if (act == 50) {
                 g_pl_open = !g_pl_open;
                 if (g_pl_open) {
-                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = 0;
+                    g_conv.open = g_eq_open = g_fbrowse.open = g_lyrics_open = g_info_open = g_libp.open = 0;
                     pl_update_filter();
                     pl_select_current();
                     pl_show_current();

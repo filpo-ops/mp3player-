@@ -2,9 +2,11 @@
 #include "test.h"
 #include "song.h"
 #include "engine.h"
+#include "input.h"
 #include "libpanel.h"
 #include "library.h"
 #include "playlist.h"
+#include "plpanel.h"
 
 static char g_top[640];
 
@@ -145,6 +147,78 @@ static void test_play(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void click(int button, const GuiRect *r, int dx, int dy) { handle_mouse_click(button, r->x + dx, r->y + dy); }
+
+static void test_input(void) {
+    pthread_mutex_lock(&g_lock);
+    g_lib.sync_due = 0;
+    g_pl_open = 1;
+    handle_key('j');
+    CHECK(g_libp.open && !g_pl_open && g_lib.sync_due, "J opens it in place of the list, and has the folders looked at");
+    g_lib.sync_due = 0;
+    handle_key('1');
+    handle_key(0xFF54);
+    CHECK(g_libp.sel == 1, "Down");
+    handle_key(0xFF53);
+    CHECK(g_libp.level == 1 && !strcmp(g_libp.artist, "Bob"), "Right goes into an artist");
+    handle_key(0xFF0D);
+    CHECK(g_libp.level == 2 && !strcmp(g_libp.album, "Only"), "Enter into an album");
+    pl_clear();
+    handle_key(0xFF53);
+    CHECK(!g_pl.n, "Right does not play");
+    handle_key('u');
+    CHECK(g_pl.n == 1 && g_pl.queue_n == 1, "U: play next");
+    handle_key(0xFF0D);
+    CHECK(g_pl.n == 2, "Enter plays");
+    handle_key(0xFF51);
+    handle_key(0xFF08);
+    CHECK(g_libp.level == 0 && g_libp.sel == 1 && input_pop() == 0, "Left and Backspace go back, and do not seek");
+    handle_key(' ');
+    CHECK(input_pop() == ACT_PLAY_PAUSE, "Space still plays and pauses");
+    handle_key(0xFF09);
+    CHECK(g_libp.view == LIB_ALBUMS, "Tab");
+    handle_key(0xFE20);
+    handle_key(0xFE20);
+    CHECK(g_libp.view == LIB_FOLDERS, "Shift+Tab");
+
+    click(1, &R_LB_VIEWS, 10, LIB_TRACKS * 14 + 5);
+    CHECK(g_libp.view == LIB_TRACKS, "a click on a view");
+    click(1, &R_LB_VIEWS, 10, 5);
+    click(1, &R_LB_LIST, 50, 5);
+    CHECK(g_libp.level == 1 && !strcmp(g_libp.artist, "Ann"), "on a row");
+    CHECK(handle_mouse_click(1, R_LB_LIST.x + 50, R_LB_LIST.y + 130) == 0, "below the rows the window can be dragged");
+    click(1, &R_LB_BACK, 5, 5);
+    CHECK(g_libp.level == 0, "BACK");
+    click(1, &R_LB_LIST, 50, 5);
+    click(3, &R_LB_LIST, 50, 5);
+    CHECK(g_libp.level == 0, "the right button goes back too");
+    pl_clear();
+    click(1, &R_LB_ADD, 5, 5);
+    CHECK(g_pl.n == g_libp.tracks && g_pl.n > 4, "ADD ALL: %d", g_pl.n);
+    click(1, &R_LB_PLAY, 5, 5);
+    CHECK(g_pl.n == g_libp.tracks, "PLAY ALL: %d", g_pl.n);
+    click(2, &R_LB_LIST, 50, 2 * 14 + 5);   /* (the others are no real music) */
+    CHECK(g_pl.queue_n == 2, "the middle button: play next");
+    click(1, &R_LB_CLOSE, 5, 5);
+    CHECK(!g_libp.open, "closed");
+    g_pl_open = 1;
+    pl_clear();
+    click(1, &R_PL_LIBRARY, 5, 5);
+    CHECK(g_libp.open && !g_pl_open, "opened from the list");
+    handle_key('l');
+    handle_key('e');
+    CHECK(!g_libp.open, "another panel takes its place");
+    handle_key('e');
+    handle_key('j');
+    memset(g_fb, 0, sizeof(g_fb));
+    for (int v = 0; v < LIB_VIEWS; v++) { libp_set_view(v); gui_library(-1); }
+    CHECK(g_fb[(R_LB_LIST.y + 5) * GUI_W + R_LB_LIST.x + 300] != 0, "it is drawn");
+    handle_key(0xFF1B);
+    while (input_pop()) { }
+    CHECK(!g_libp.open, "Esc");
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void test_growing(void) {
     /* The selected row stays selected while others come in before it */
     libp_set_view(LIB_ARTISTS);
@@ -170,6 +244,7 @@ int main(void) {
     make_library();
     test_views();
     test_play();
+    test_input();
     test_growing();
     pthread_mutex_lock(&g_lock);
     track_free(&g_eng.trk);
