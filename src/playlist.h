@@ -65,7 +65,8 @@ extern int g_pl_open;
 
 void pl_clear(void);
 int pl_append(const char *path);
-int name_cmp(const char *a0, const char *b0);
+int name_order(const char *a, const char *b);
+int name_cmp(const char *a, const char *b);
 int url_to_path(const char *url, size_t url_len, char *out, size_t max);
 void pl_absolute(const char *path, char *out, size_t out_max);
 int pl_is_list(const char *path);

@@ -79,10 +79,9 @@ int pl_append(const char *path) {
     return 1;
 }
 
-/* File name order with runs of digits compared as numbers, so "2 b" comes before
- * "10 a"; names equal that way (case, leading zeros) fall back to byte order */
-int name_cmp(const char *a0, const char *b0) {
-    const char *a = a0, *b = b0;
+/* Name order with runs of digits compared as numbers, so "2 b" comes before "10 a".
+ * 0 for names that differ only in the case of their letters or in leading zeros */
+int name_order(const char *a, const char *b) {
     while (*a && *b) {
         if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
             while (*a == '0') a++;
@@ -101,8 +100,13 @@ int name_cmp(const char *a0, const char *b0) {
         a++;
         b++;
     }
-    if (*a || *b) return (unsigned char)*a - (unsigned char)*b;
-    return strcmp(a0, b0);
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+/* The same, with names equal that way in byte order */
+int name_cmp(const char *a, const char *b) {
+    int c = name_order(a, b);
+    return c ? c : strcmp(a, b);
 }
 
 static int name_qsort(const void *a, const void *b) {
