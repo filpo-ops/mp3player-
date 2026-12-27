@@ -25,7 +25,7 @@ build/%.o: src/%.c | build
 test: $(TESTS)
 	@for t in $(TESTS); do $$t || exit 1; done
 
-build/tests/%: tests/%.c tests/test.h $(LIB_OBJS) | build/tests
+build/tests/%: tests/%.c $(wildcard tests/*.h) $(LIB_OBJS) | build/tests
 	$(CC) $(CFLAGS) -pthread -Isrc -o $@ $< $(LIB_OBJS) $(LDLIBS)
 
 # Sanitizer build of the test suite (ASan + UBSan) in its own object directory
@@ -35,7 +35,7 @@ test-san: $(SAN_TESTS)
 build/san/%.o: src/%.c | build/san
 	$(CC) $(SAN_FLAGS) -pthread -MMD -MP -c -o $@ $<
 
-build/san/tests/%: tests/%.c tests/test.h $(SAN_LIB_OBJS) | build/san/tests
+build/san/tests/%: tests/%.c $(wildcard tests/*.h) $(SAN_LIB_OBJS) | build/san/tests
 	$(CC) $(SAN_FLAGS) -pthread -Isrc -o $@ $< $(SAN_LIB_OBJS) $(LDLIBS)
 
 # Fuzzers for the parsers of untrusted files (tests/fuzz/fuzz_*.c), built with
