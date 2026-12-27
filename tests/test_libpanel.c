@@ -1,6 +1,7 @@
 /* The library panel: the rows of its views, going into them and back, and playing from it */
 #include "test.h"
 #include "song.h"
+#include "browser.h"
 #include "engine.h"
 #include "input.h"
 #include "libpanel.h"
@@ -219,6 +220,35 @@ static void test_input(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void test_choose_folder(void) {
+    pthread_mutex_lock(&g_lock);
+    mkdir(in("n"), 0700);
+    mkdir(in("n/deep"), 0700);
+    song(in("n/deep/n.mp3"), (Song){ "N", "Nia", "Nn", NULL, NULL, NULL, NULL, 1 });
+    int before = g_lib.dir_n;
+    g_libp.open = 1;
+    libp_set_view(LIB_ARTISTS);
+    handle_key(0xFFFF);
+    CHECK(g_lib.dir_n == before && !g_lib.t[0].gone, "Delete takes nothing but folders out");
+    snprintf(g_fbrowse.dir, sizeof(g_fbrowse.dir), "%s", in("n"));
+    libp_set_view(LIB_FOLDERS);
+    click(1, &R_LB_FOLDER, 5, 5);
+    CHECK(!g_libp.open && g_fbrowse.open && g_fbrowse.purpose == 2 && g_fbrowse.n == 2, "ADD FOLDER opens the browser: %d", g_fbrowse.n);
+    click(1, &R_FB_ALL, 5, 5);
+    CHECK(g_libp.open && !g_fbrowse.open && g_lib.dir_n == before + 1 && g_lib.sync_due, "ADD THIS");
+    lib_sync();
+    while (lib_read_next()) { }
+    ROWS("m|s|n", "the folders");
+    CHECK(track("n/deep/n.mp3") >= 0 && lib_shows(&g_lib.t[track("n/deep/n.mp3")]), "with all in them");
+    click(1, &R_LB_LIST, R_LB_LIST.w - 8, 2 * 14 + 5);
+    ROWS("m|s", "one taken out");
+    CHECK(!lib_shows(&g_lib.t[track("n/deep/n.mp3")]) && access(in("n/deep/n.mp3"), F_OK) == 0, "its files are still there");
+    handle_key('o');
+    CHECK(g_fbrowse.open && g_fbrowse.purpose == 0 && !g_libp.open, "O opens files again");
+    handle_key('o');
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void test_growing(void) {
     /* The selected row stays selected while others come in before it */
     libp_set_view(LIB_ARTISTS);
@@ -245,6 +275,7 @@ int main(void) {
     test_views();
     test_play();
     test_input();
+    test_choose_folder();
     test_growing();
     pthread_mutex_lock(&g_lock);
     track_free(&g_eng.trk);

@@ -4,6 +4,8 @@
 #include "convert.h"
 #include "engine.h"
 #include "gui.h"
+#include "libpanel.h"
+#include "library.h"
 #include "playlist.h"
 #include "plpanel.h"
 #include "track.h"
@@ -134,11 +136,20 @@ void fbrowse_activate(int idx) {
             char note[64];
             snprintf(note, sizeof(note), added == 1 ? "ADDED 1 TRACK" : "%d ADDED", added);
             osd_show(note);
+        } else {
+            osd_show("PICK A FOLDER, THEN ADD THIS");
         }
     }
 }
 
 void fbrowse_all(void) {
+    if (g_fbrowse.purpose == 2) {   /* the folder shown, with all in it */
+        osd_show(lib_folder_add(g_fbrowse.dir) ? "FOLDER ADDED" : "IT IS IN THE LIBRARY ALREADY");
+        g_fbrowse.open = 0;
+        g_libp.open = 1;
+        libp_set_view(LIB_FOLDERS);
+        return;
+    }
     int count = 0;
     for (int i = 0; i < g_fbrowse.n; i++)
         if (!g_fbrowse.entries[i].is_dir && g_fbrowse.entries[i].format != FB_LIST) count++;
@@ -186,7 +197,7 @@ void gui_file_browser(void) {
     } else {
         snprintf(heading, sizeof(heading), "%s", dir_utf8);
     }
-    gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
+    gui_heading(ox + 24, oy + 140, 400, g_fbrowse.purpose == 2 ? "MUSIC FOLDER" : g_fbrowse.purpose == 1 ? "ADD TRACKS" : "BROWSER", heading);
 
     int push = gui_button(&R_FB_UP, &BTN_DARK);
     gui_text(R_FB_UP.x + 8 + push, R_FB_UP.y + 4 + push, "UP", C_CYAN, 1);
@@ -194,7 +205,7 @@ void gui_file_browser(void) {
     push = gui_button(&R_FB_HOME, &BTN_DARK);
     gui_text(R_FB_HOME.x + 6 + push, R_FB_HOME.y + 4 + push, "HOME", C_ICE, 1);
 
-    const char *all_label = (g_fbrowse.purpose == 1) ? "ADD ALL" : "PLAY ALL";
+    const char *all_label = (g_fbrowse.purpose == 2) ? "ADD THIS" : (g_fbrowse.purpose == 1) ? "ADD ALL" : "PLAY ALL";
     push = gui_button(&R_FB_ALL, &BTN_DARK);
     gui_text(R_FB_ALL.x + (R_FB_ALL.w - TEXT_W(all_label, 1)) / 2 + push, R_FB_ALL.y + 4 + push, all_label, C_YELLOW, 1);
 

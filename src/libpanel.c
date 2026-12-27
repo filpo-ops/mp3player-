@@ -1,5 +1,6 @@
 /* The library panel: artists, their albums, the tracks of these, and other ways to look at the music */
 #include "libpanel.h"
+#include "browser.h"
 #include "controls.h"
 #include "engine.h"
 #include "library.h"
@@ -16,6 +17,7 @@ const GuiRect R_LB_BAR   = PANEL_RECT(682, 160, 12, PL_ROWS * PL_ROW_H);
 const GuiRect R_LB_BACK  = PANEL_RECT(458, 136, 50, 16);
 const GuiRect R_LB_ADD   = PANEL_RECT(514, 136, 74, 16);
 const GuiRect R_LB_PLAY  = PANEL_RECT(594, 136, 76, 16);
+const GuiRect R_LB_FOLDER = PANEL_RECT(572, 136, 98, 16);   /* in their place, among the folders */
 const GuiRect R_LB_CLOSE = PANEL_RECT(676, 136, 24, 16);
 
 /* ============================================================================
@@ -236,6 +238,22 @@ void libp_toggle(void) {
     else libp_update();
 }
 
+/* Choose a folder for the library in the file browser */
+static void choose_folder(void) {
+    g_libp.open = 0;
+    g_fbrowse.open = 1;
+    g_fbrowse.purpose = 2;
+    if (!g_fbrowse.n) fbrowse_scan(g_fbrowse.dir[0] ? g_fbrowse.dir : ".");
+}
+
+/* Take the folder of a row out of the library; its files stay where they are */
+static void drop_folder(int i) {
+    if (i < 0 || i >= g_libp.n || g_libp.row[i].kind != ROW_FOLDER) return;
+    lib_folder_remove(g_libp.row[i].at);
+    libp_update();
+    osd_show("FOLDER TAKEN OUT");
+}
+
 static void press(const GuiRect *r) {
     g_pressed = r;
     g_pressed_frames = 4;
@@ -257,8 +275,10 @@ int libp_click(int button, int mx, int my) {
     if (g_libp.tracks && in_rect(&R_LB_ADD, mx, my))  { press(&R_LB_ADD); libp_add_all(); return 1; }
     if (g_libp.tracks && in_rect(&R_LB_PLAY, mx, my)) { press(&R_LB_PLAY); libp_play_all(); return 1; }
     if (in_rect(&R_LB_VIEWS, mx, my)) { libp_set_view((my - R_LB_VIEWS.y) / PL_ROW_H); return 1; }
+    if (g_libp.view == LIB_FOLDERS && in_rect(&R_LB_FOLDER, mx, my)) { press(&R_LB_FOLDER); choose_folder(); return 1; }
     if (row >= 0) {
         libp_select(row);
+        if (mx >= R_LB_LIST.x + R_LB_LIST.w - 16) drop_folder(row);   /* on its X, if it has one */
         libp_enter(row);
         return 1;
     }
@@ -282,6 +302,8 @@ int libp_key(uint32_t key) {
     case 0xFF09: libp_set_view(g_libp.view + 1); return 1;                 /* Tab */
     case 0xFE20: libp_set_view(g_libp.view - 1); return 1;                 /* Shift+Tab */
     case 'u': case 'U': libp_play_next(g_libp.sel); return 1;
+    case 0xFFFF: drop_folder(g_libp.sel); return 1;                        /* Delete */
+    case '+': if (g_libp.view != LIB_FOLDERS) return 0; choose_folder(); return 1;
     case 0xFF1B: g_libp.open = 0; return 1;                                /* Esc */
     default: break;
     }
@@ -377,6 +399,8 @@ void gui_library(int playing) {
     if (g_libp.view != LIB_FOLDERS) {
         small_button(&R_LB_ADD, "ADD ALL", C_CYAN);
         small_button(&R_LB_PLAY, "PLAY ALL", C_YELLOW);
+    } else {
+        small_button(&R_LB_FOLDER, "ADD FOLDER", C_YELLOW);
     }
     int push = gui_button(&R_LB_CLOSE, &BTN_DARK);
     gui_icon(&ICON_CLOSE, R_LB_CLOSE.x + 7 + push, R_LB_CLOSE.y + 3 + push, C_ICE, 2);
@@ -404,7 +428,8 @@ void gui_library(int playing) {
     if (g_lib.sync_due || left) gui_small(R_LB_VIEWS.x + 4, oy + 286, num, C_YELLOW);
 
     if (!g_libp.n) {
-        const char *hint = g_libp.view == LIB_FOLDERS || !g_lib.dir_n ? "DROP A FOLDER ON THE PLAYER: ITS MUSIC JOINS THE LIBRARY" :
+        const char *hint = g_libp.view == LIB_FOLDERS ? "ADD FOLDER: ALL THE MUSIC IN IT JOINS THE LIBRARY" :
+                           !g_lib.dir_n && !g_libp.level ? "ADD YOUR MUSIC UNDER FOLDERS" :
                            g_libp.view == LIB_LIKED ? "NO FAVOURITES YET" :
                            g_libp.view == LIB_TOP ? "NOTHING PLAYED YET" : left || g_lib.sync_due ? "READING THE MUSIC..." : "NO MUSIC HERE";
         gui_text(R_LB_LIST.x + (R_LB_LIST.w - TEXT_W(hint, 1)) / 2, R_LB_LIST.y + 64, hint, C_MUTED, 1);
@@ -423,7 +448,12 @@ void gui_library(int playing) {
 
         char name[600], more[600], right[600];
         row_text(r, name, more, right, sizeof(name));
-        int x = row.x + 10, end = row.x + row.w - 4 - SMALL_W(right);
+        int x = row.x + 10, end = row.x + row.w - 4;
+        if (here && r->kind == ROW_FOLDER) {
+            gui_icon(&ICON_CLOSE, end - 10, y + 2, C_PINK, 2);
+            end -= 16;
+        }
+        end -= SMALL_W(right);
         gui_small(end, y + 4, right, cur ? C_YELLOW : C_DIM);
         end -= 10;
         if (t && g_libp.level == 2) {

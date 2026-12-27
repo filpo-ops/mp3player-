@@ -58,6 +58,7 @@ extern const GuiRect R_LB_BAR;
 extern const GuiRect R_LB_BACK;
 extern const GuiRect R_LB_ADD;
 extern const GuiRect R_LB_PLAY;
+extern const GuiRect R_LB_FOLDER;
 extern const GuiRect R_LB_CLOSE;
 
 #endif
