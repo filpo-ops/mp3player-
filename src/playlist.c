@@ -2,7 +2,7 @@
 #include "playlist.h"
 #include "convert.h"
 #include "engine.h"
-#include "probe.h"
+#include "library.h"
 #include "sound.h"
 #include "tags.h"
 #include "track.h"
@@ -57,6 +57,23 @@ static void label_from_path(PlItem *it) {
     utf8_copy((const uint8_t *)base, len, it->label, sizeof(it->label));
 }
 
+/* Name an item by its tags; without a title it keeps the name it has */
+static void label_from_tags(PlItem *it, const char *artist, const char *title) {
+    char combined[520], label[sizeof(it->label)];
+    if (!title[0]) return;
+    snprintf(combined, sizeof(combined), "%s%s%s", artist, artist[0] ? " - " : "", title);
+    utf8_copy((const uint8_t *)combined, strlen(combined), label, sizeof(label));
+    if (!strcmp(label, it->label)) return;
+    strcpy(it->label, label);
+    g_pl.rev++;
+}
+
+/* An item's name and length as the library has them */
+static void item_from_lib(PlItem *it, const LibTrack *t) {
+    if (t->secs >= 0) it->secs = t->secs;
+    if (!it->cue) label_from_tags(it, t->artist, t->title);   /* (a sheet names its tracks itself) */
+}
+
 int pl_append(const char *path) {
     if (g_pl.n == g_pl.cap) {
         int cap = g_pl.cap ? g_pl.cap * 2 : 128;
@@ -73,6 +90,8 @@ int pl_append(const char *path) {
     if (!it->path) return 0;
     it->secs = -1;
     label_from_path(it);
+    int known = lib_find(path, NULL);   /* from an earlier run: right away, if not for certain */
+    if (known >= 0 && g_lib.t[known].known) item_from_lib(it, &g_lib.t[known]);
     g_pl.n++;
     g_pl.order_n = 0;
     g_pl.rev++;
@@ -223,8 +242,9 @@ static int list_entry(const char *dir, char *entry, const char *label, int secs,
     int before = g_pl.n, added = pl_add_path(path, 0, count_only, level + 1);
     if (!count_only && added == 1 && g_pl.n == before + 1) {
         PlItem *it = &g_pl.it[before];
-        if (label[0]) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
-        if (secs >= 0) it->secs = secs;
+        int i = lib_find(it->path, it->cue), named = i >= 0 && g_lib.t[i].title[0];   /* they are read already */
+        if (label[0] && !named) utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
+        if (secs >= 0 && it->secs < 0) it->secs = secs;
     }
     return added;
 }
@@ -399,6 +419,8 @@ int pl_append_cue(const char *path, const PlCue *src) {
     utf8_copy((const uint8_t *)label, strlen(label), it->label, sizeof(it->label));
     it->secs = (cue->end >= 0) ? (cue->end - cue->start) / 75 : -1;
     it->probed = (cue->end >= 0);   /* only the last track's length needs the file's */
+    int known = lib_find(path, cue);
+    if (known >= 0 && it->secs < 0) it->secs = g_lib.t[known].secs;
     return 1;
 }
 
@@ -1243,29 +1265,11 @@ void pl_show_current(void) {
     }
 }
 
-/* Name an item by its tags; without a title it keeps the name it has */
-static void label_from_tags(PlItem *it, const char *artist, const char *title) {
-    char combined[520], label[sizeof(it->label)];
-    if (!title[0]) return;
-    snprintf(combined, sizeof(combined), "%s%s%s", artist, artist[0] ? " - " : "", title);
-    utf8_copy((const uint8_t *)combined, strlen(combined), label, sizeof(label));
-    if (!strcmp(label, it->label)) return;
-    strcpy(it->label, label);
-    g_pl.rev++;
-}
-
-/* Fill in an item's tags and length */
+/* Fill in an item's tags and length, reading its file if that is new or has changed */
 void pl_probe(PlItem *it) {
-    TagInfo info;
     it->probed = 1;
-    if (!probe_file(it->path, &info)) return;
-    if (it->cue) {
-        /* the sheet names the track; the file gives only where the last one ends */
-        if (info.secs >= 0 && it->cue->end < 0) it->secs = info.secs - it->cue->start / 75;
-    } else {
-        if (info.secs >= 0) it->secs = info.secs;
-        label_from_tags(it, info.artist, info.title);
-    }
+    int i = lib_read(it->path, it->cue);
+    if (i >= 0) item_from_lib(it, &g_lib.t[i]);
 }
 
 /* Replace the playing track with list item idx. The file is read with the lock

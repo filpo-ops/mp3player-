@@ -14,7 +14,7 @@
  *                bitwriter.c id3.c flacenc.c mp3enc.c writer.c (encoders), convert.c
  *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
  *                audio_out.c
- *   the list     playlist.c, state.c (kept between runs)
+ *   the list     playlist.c, state.c (kept between runs), library.c (tags) over probe.c
  *   the window   gui.c (renderer, layout, widgets), art.c, controls.c, image.c,
  *                cover.c, plpanel.c, browser.c, panels.c, screen.c (the frames),
  *                input.c (what clicks and keys do), x11.c (the protocol)
@@ -31,6 +31,7 @@
 #include "gui.h"
 #include "input.h"
 #include "ipc.h"
+#include "library.h"
 #include "lyrics.h"
 #include "mp3dec.h"
 #include "mpris.h"
@@ -474,6 +475,7 @@ int main(int argc, char *argv[]) {
     double resume_at;
     int resume_item;
     state_load(resume, sizeof(resume), &resume_at, &resume_item);
+    lib_load();
     int resumed = 0;
     struct stat arg_st;
     if (n_files == 1 && !opt_enqueue && stat(file_args[0], &arg_st) == 0 && !S_ISDIR(arg_st.st_mode)) {
@@ -1062,6 +1064,9 @@ int main(int argc, char *argv[]) {
             pl_show_current();
             art_track_changed();
             lyrics_track_changed();
+            pthread_mutex_unlock(&g_lock);
+            lib_save();
+            pthread_mutex_lock(&g_lock);
             if (g_eng.serial != seen_serial) continue;
         }
         if (trk->path[0] && trk->sample_rate > 0 && !strcmp(prev_track_path, trk->path))
@@ -1135,6 +1140,7 @@ int main(int argc, char *argv[]) {
     if (trk->path[0] && duration >= RESUME_MIN_DURATION)
         state_resume_put(trk->path, position, duration);
     state_save(trk, position);
+    lib_save();
     picker_cancel(&picker);
     conv_cancel(&g_conv);
     watch_close();
