@@ -220,6 +220,43 @@ static void test_input(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
+static void type(const char *text) { for (; *text; text++) handle_key((uint8_t)*text); }
+
+static void test_search(void) {
+    pthread_mutex_lock(&g_lock);
+    g_libp.open = 1;
+    libp_set_view(LIB_FOLDERS);
+    handle_key('/');
+    type("bob");
+    ROWS("Beta|beta 2", "by artist");
+    type(" 2");
+    ROWS("beta 2", "and title");
+    handle_key(0xFF08);
+    type("j");
+    ROWS("", "nothing found");
+    CHECK(g_libp.typing && g_libp.open && !input_pop(), "letters are only text");
+    for (int k = 0; k < 9; k++) handle_key(0xFF08);
+    type("ann");
+    ROWS("Mid|Zoo|Apple", "in the order of the albums");
+    handle_key(0xFF54);
+    CHECK(g_libp.sel == 1, "Down while typing");
+    pl_clear();
+    handle_key(0xFF0D);
+    CHECK(g_pl.n == 3 && !g_libp.typing && g_libp.n == 3, "Enter plays from there, and the search stays");
+    handle_key('2');
+    CHECK(g_libp.view == LIB_ALBUMS && !g_libp.filter[0], "another view ends it");
+    handle_key('/');
+    type("ann");
+    handle_key(0xFF1B);
+    CHECK(g_libp.open && !g_libp.filter[0] && !g_libp.typing && g_libp.view == LIB_ALBUMS && g_libp.n > 3, "so does Esc");
+    for (int k = 0; k < 200; k++) handle_key(k ? 'x' : '/');
+    CHECK(strlen(g_libp.filter) == sizeof(g_libp.filter) - 1, "it has an end");
+    handle_key(0xFF1B);
+    handle_key(0xFF1B);
+    CHECK(!g_libp.open, "a second Esc closes the panel");
+    pthread_mutex_unlock(&g_lock);
+}
+
 static void test_choose_folder(void) {
     pthread_mutex_lock(&g_lock);
     mkdir(in("n"), 0700);
@@ -275,6 +312,7 @@ int main(void) {
     test_views();
     test_play();
     test_input();
+    test_search();
     test_choose_folder();
     test_growing();
     pthread_mutex_lock(&g_lock);

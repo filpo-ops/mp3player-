@@ -26,13 +26,26 @@ const GuiRect R_LB_CLOSE = PANEL_RECT(676, 136, 24, 16);
 
 /* The kind of row the view has at this level */
 static int row_kind(void) {
+    if (g_libp.filter[0]) return ROW_TRACK;
     if (g_libp.view == LIB_FOLDERS) return ROW_FOLDER;
     if (g_libp.level) return g_libp.level == 1 ? ROW_ALBUM : ROW_TRACK;
     return g_libp.view == LIB_ARTISTS ? ROW_ARTIST : (g_libp.view == LIB_ALBUMS || g_libp.view == LIB_NEW) ? ROW_ALBUM : ROW_TRACK;
 }
 
+/* Is every word of the search somewhere in the track's names? */
+static int found(const LibTrack *t) {
+    char words[sizeof(g_libp.filter)], *at = NULL;
+    const char *base = strrchr(t->path, '/');
+    snprintf(words, sizeof(words), "%s", g_libp.filter);
+    for (char *w = strtok_r(words, " ", &at); w; w = strtok_r(NULL, " ", &at))
+        if (!strcasestr(t->title, w) && !strcasestr(t->artist, w) && !strcasestr(t->album, w) &&
+            !strcasestr(t->album_artist, w) && !strcasestr(base ? base : t->path, w)) return 0;
+    return 1;
+}
+
 static int is_shown(const LibTrack *t) {
     if (!lib_shows(t)) return 0;
+    if (g_libp.filter[0]) return found(t);
     if (g_libp.level && name_order(lib_by(t), g_libp.artist)) return 0;
     if (g_libp.level == 2 && name_order(t->album, g_libp.album)) return 0;
     if (g_libp.view == LIB_LIKED) return t->liked;
@@ -47,7 +60,7 @@ static int by_text(const char *a, const char *b) {   /* nothing goes last */
 static int track_cmp(const void *va, const void *vb) {
     int ia = *(const int *)va, ib = *(const int *)vb, c = 0;
     const LibTrack *a = &g_lib.t[ia], *b = &g_lib.t[ib];
-    if (!g_libp.level && a->album_at >= 0 && b->album_at >= 0) {
+    if (!g_libp.level && !g_libp.filter[0] && a->album_at >= 0 && b->album_at >= 0) {
         const LibAlbum *la = &g_lib.albums[a->album_at], *lb = &g_lib.albums[b->album_at];
         if (g_libp.view == LIB_ALBUMS)      c = by_text(a->album, b->album);
         else if (g_libp.view == LIB_TRACKS) c = by_text(a->title, b->title);
@@ -131,6 +144,8 @@ void libp_update(void) {
  * ============================================================================ */
 
 static void go_to(int level, int sel, int scroll) {
+    g_libp.filter[0] = '\0';
+    g_libp.typing = 0;
     g_libp.level = level;
     g_libp.stale = 1;
     libp_update();
@@ -232,6 +247,7 @@ void libp_play_next(int i) {
 
 void libp_toggle(void) {
     g_libp.open = !g_libp.open;
+    g_libp.typing = 0;
     if (!g_libp.open) return;
     g_lib.sync_due = 1;
     if (!g_lib.dir_n && !g_lib.n) libp_set_view(LIB_FOLDERS);
@@ -252,6 +268,35 @@ static void drop_folder(int i) {
     lib_folder_remove(g_libp.row[i].at);
     libp_update();
     osd_show("FOLDER TAKEN OUT");
+}
+
+/* The search has another text: show what it finds, over whatever view there was */
+static void search_again(void) {
+    g_libp.level = 0;
+    g_libp.stale = 1;
+    g_libp.sel = g_libp.scroll = 0;
+    libp_update();
+}
+
+/* A key while the search is typed; the others are as always */
+static int search_key(uint32_t key) {
+    size_t n = strlen(g_libp.filter);
+    if (key == 0xFF08) {                                                   /* Backspace */
+        if (n) { g_libp.filter[n - 1] = '\0'; search_again(); }
+        return 1;
+    }
+    if (key == 0xFF0D) {                                                   /* Enter plays the one selected */
+        g_libp.typing = 0;
+        if (g_libp.filter[0]) libp_enter(g_libp.sel);
+        return 1;
+    }
+    if (key < 32 || key > 126) return 0;
+    if (n + 1 < sizeof(g_libp.filter)) {
+        g_libp.filter[n] = (char)key;
+        g_libp.filter[n + 1] = '\0';
+        search_again();
+    }
+    return 1;
 }
 
 static void press(const GuiRect *r) {
@@ -275,7 +320,7 @@ int libp_click(int button, int mx, int my) {
     if (g_libp.tracks && in_rect(&R_LB_ADD, mx, my))  { press(&R_LB_ADD); libp_add_all(); return 1; }
     if (g_libp.tracks && in_rect(&R_LB_PLAY, mx, my)) { press(&R_LB_PLAY); libp_play_all(); return 1; }
     if (in_rect(&R_LB_VIEWS, mx, my)) { libp_set_view((my - R_LB_VIEWS.y) / PL_ROW_H); return 1; }
-    if (g_libp.view == LIB_FOLDERS && in_rect(&R_LB_FOLDER, mx, my)) { press(&R_LB_FOLDER); choose_folder(); return 1; }
+    if (row_kind() == ROW_FOLDER && in_rect(&R_LB_FOLDER, mx, my)) { press(&R_LB_FOLDER); choose_folder(); return 1; }
     if (row >= 0) {
         libp_select(row);
         if (mx >= R_LB_LIST.x + R_LB_LIST.w - 16) drop_folder(row);   /* on its X, if it has one */
@@ -287,7 +332,13 @@ int libp_click(int button, int mx, int my) {
 
 int libp_key(uint32_t key) {
     libp_update();
+    if (g_libp.typing && search_key(key)) return 1;
     switch (key) {
+    case '/':
+        g_libp.filter[0] = '\0';
+        search_again();
+        g_libp.typing = 1;
+        return 1;
     case 0xFF52: libp_select(g_libp.sel - 1); return 1;                    /* Up */
     case 0xFF54: libp_select(g_libp.sel + 1); return 1;                    /* Down */
     case 0xFF55: libp_select(g_libp.sel - PL_ROWS); return 1;              /* PageUp */
@@ -303,8 +354,11 @@ int libp_key(uint32_t key) {
     case 0xFE20: libp_set_view(g_libp.view - 1); return 1;                 /* Shift+Tab */
     case 'u': case 'U': libp_play_next(g_libp.sel); return 1;
     case 0xFFFF: drop_folder(g_libp.sel); return 1;                        /* Delete */
-    case '+': if (g_libp.view != LIB_FOLDERS) return 0; choose_folder(); return 1;
-    case 0xFF1B: g_libp.open = 0; return 1;                                /* Esc */
+    case '+': if (row_kind() != ROW_FOLDER) return 0; choose_folder(); return 1;
+    case 0xFF1B:                                                           /* Esc: out of the search first */
+        if (g_libp.typing || g_libp.filter[0]) libp_set_view(g_libp.view);
+        else g_libp.open = 0;
+        return 1;
     default: break;
     }
     if (key >= '1' && key < '1' + LIB_VIEWS) { libp_set_view((int)key - '1'); return 1; }
@@ -390,13 +444,15 @@ void gui_library(int playing) {
 
     /* Where we are: an artist, an album; or how much there is */
     const char *by = g_libp.artist[0] ? g_libp.artist : "UNKNOWN ARTIST";
-    if (g_libp.level == 2)      snprintf(sub, sizeof(sub), "%s / %s", by, g_libp.album[0] ? g_libp.album : "NO ALBUM");
+    if (g_libp.typing || g_libp.filter[0])
+        snprintf(sub, sizeof(sub), "FIND: %s%s (%d)", g_libp.filter, g_libp.typing ? "_" : "", g_libp.filter[0] ? g_libp.n : 0);
+    else if (g_libp.level == 2) snprintf(sub, sizeof(sub), "%s / %s", by, g_libp.album[0] ? g_libp.album : "NO ALBUM");
     else if (g_libp.level == 1) snprintf(sub, sizeof(sub), "%s", by);
     else                        snprintf(sub, sizeof(sub), "%d %s%s", g_libp.n, COUNT[g_libp.view], plural(g_libp.n, "", "S"));
     sub[gui_fit(sub, 330, 0)] = '\0';
     gui_heading(ox + 24, oy + 140, g_libp.level ? 424 : 480, "LIBRARY", sub);
     if (g_libp.level) small_button(&R_LB_BACK, "BACK", C_ICE);
-    if (g_libp.view != LIB_FOLDERS) {
+    if (row_kind() != ROW_FOLDER) {
         small_button(&R_LB_ADD, "ADD ALL", C_CYAN);
         small_button(&R_LB_PLAY, "PLAY ALL", C_YELLOW);
     } else {
@@ -428,7 +484,8 @@ void gui_library(int playing) {
     if (g_lib.sync_due || left) gui_small(R_LB_VIEWS.x + 4, oy + 286, num, C_YELLOW);
 
     if (!g_libp.n) {
-        const char *hint = g_libp.view == LIB_FOLDERS ? "ADD FOLDER: ALL THE MUSIC IN IT JOINS THE LIBRARY" :
+        const char *hint = g_libp.filter[0] ? "NOTHING FOUND" :
+                           g_libp.view == LIB_FOLDERS ? "ADD FOLDER: ALL THE MUSIC IN IT JOINS THE LIBRARY" :
                            !g_lib.dir_n && !g_libp.level ? "ADD YOUR MUSIC UNDER FOLDERS" :
                            g_libp.view == LIB_LIKED ? "NO FAVOURITES YET" :
                            g_libp.view == LIB_TOP ? "NOTHING PLAYED YET" : left || g_lib.sync_due ? "READING THE MUSIC..." : "NO MUSIC HERE";

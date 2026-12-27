@@ -542,7 +542,7 @@ void gui_help(void) {
         { { NULL, "PANELS & VIEW" },
           { "O L", "BROWSER / PLAYLIST" },
           { "J", "LIBRARY" },
-          { "/ I", "SEARCH LIST / TRACK INFO" },
+          { "/ I", "SEARCH / TRACK INFO" },
           { "E C", "EQUALIZER / CONVERTER" },
           { "A Y", "BIG COVER / LYRICS" },
           { "T W", "THEME / VISUALIZER MODE" },

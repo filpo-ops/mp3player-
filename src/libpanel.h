@@ -16,6 +16,8 @@ typedef struct {
     int view;                          /* LIB_* */
     int level;                         /* 0: the view, 1: an artist's albums, 2: an album's tracks */
     char artist[256], album[256];      /* those gone into */
+    char filter[64];                   /* searching: the tracks with all of its words */
+    int typing;                        /* keys go into it */
     int *track;                        /* the tracks shown, in order: indexes into g_lib.t */
     int tracks;
     LibRow *row;
