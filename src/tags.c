@@ -187,6 +187,10 @@ static const char *const GENRES[192] = {
     "Podcast", "Indie Rock", "G-Funk", "Dubstep", "Garage Rock", "Psybient"
 };
 
+const char *genre_number(int v) {
+    return (v >= 0 && v < (int)(sizeof(GENRES) / sizeof(GENRES[0]))) ? GENRES[v] : "";
+}
+
 /* What the len bytes at s stand for in an ID3 genre: a number, RX or CR; NULL when
  * they are no code, "" for a number without a name */
 static const char *genre_code(const char *s, size_t len) {
@@ -198,7 +202,7 @@ static const char *genre_code(const char *s, size_t len) {
         if (s[i] < '0' || s[i] > '9') return NULL;
         v = v * 10 + (s[i] - '0');
     }
-    return v < (int)(sizeof(GENRES) / sizeof(GENRES[0])) ? GENRES[v] : "";
+    return genre_number(v);
 }
 
 /* Whether the NUL-terminated text s is UTF-8 */
@@ -663,7 +667,7 @@ int parse_id3v1(const uint8_t *data, size_t size, char *artist, size_t artist_ma
                 ascii_end(x->year, n);
             }
         }
-        if (!x->genre[0] && t[127] < sizeof(GENRES) / sizeof(GENRES[0])) genre_add(x->genre, sizeof(x->genre), GENRES[t[127]]);
+        if (!x->genre[0]) genre_add(x->genre, sizeof(x->genre), genre_number(t[127]));
         if (x->track_no == 0 && t[125] == 0 && t[126] != 0) x->track_no = t[126];
     }
     return 1;

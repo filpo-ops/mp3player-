@@ -1,5 +1,5 @@
 /* MP4 files: the packets are found, in order and with their times, however the file
- * is laid out; edit lists; files cut short, and ones that make no sense */
+ * is laid out; edit lists; tags; files cut short, and ones that make no sense */
 #include "test.h"
 #include "m4a.h"
 #include "mp4.h"
@@ -138,6 +138,105 @@ static void units(void) {
     free(b.p);
 }
 
+/* An item of iTunes' list with one value; kind 1: UTF-8, 13: JPEG, 14: PNG, 0: bytes */
+static void item(Buf *b, const char *type, uint32_t kind, const void *value, size_t len) {
+    size_t at = box_begin(b, type), d = box_begin(b, "data");
+    buf_u32(b, kind);
+    buf_u32(b, 0);
+    buf_put(b, value, len);
+    box_end(b, d);
+    box_end(b, at);
+}
+
+static void item_text(Buf *b, const char *type, const char *text) { item(b, type, 1, text, strlen(text)); }
+
+static void item_named(Buf *b, const char *name, const char *text) {
+    size_t at = box_begin(b, "----"), x = box_begin(b, "mean");
+    buf_u32(b, 0);
+    buf_put(b, "com.apple.iTunes", 16);
+    box_end(b, x);
+    x = box_begin(b, "name");
+    buf_u32(b, 0);
+    buf_put(b, name, strlen(name));
+    box_end(b, x);
+    x = box_begin(b, "data");
+    buf_u32(b, 1);
+    buf_u32(b, 0);
+    buf_put(b, text, strlen(text));
+    box_end(b, x);
+    box_end(b, at);
+}
+
+static void tags(void) {
+    static const uint8_t COVER[40] = "\x89PNG and the rest of a picture";
+    Buf list = { NULL, 0, 0 }, b;
+    item_text(&list, "\251nam", "T\303\255tulo");
+    item_text(&list, "\251ART", "The Artist");
+    item_text(&list, "\251alb", "The Album");
+    item_text(&list, "aART", "Album's Artist");
+    item_text(&list, "\251day", "2011-07-06T07:00:00Z");
+    item(&list, "gnre", 0, "\0\22", 2);                 /* 18: Rock, 17 in ID3v1 */
+    item_text(&list, "\251gen", "Dream Pop");
+    item(&list, "trkn", 0, "\0\0\0\3\0\14\0\0", 8);
+    item(&list, "disk", 0, "\0\0\0\2\0\2", 6);
+    item_text(&list, "\251lyr", "First line\rSecond line");
+    item(&list, "covr", 14, COVER, sizeof(COVER));
+    item(&list, "covr", 13, "back", 4);
+    item_named(&list, "replaygain_track_gain", "-6.50 dB");
+    item_named(&list, "REPLAYGAIN_ALBUM_PEAK", "0.987");
+    item_named(&list, "iTunNORM", " 00000A2B 00000A2B");
+    item_named(&list, "iTunSMPB", " 00000000 00000840 000001CA 0000000000009000 00000000 00000000");
+    M4aSpec s = base_spec();
+    s.ilst = &list;
+    for (int k = 0; k < 2; k++) {
+        s.plain_meta = k;
+        Mp4 *m = open_spec(&s, &b);
+        CHECK(m != NULL, "a file with tags opens");
+        if (!m) break;
+        ExtraTags x;
+        memset(&x, 0, sizeof(x));
+        char *lyrics = NULL;
+        mp4_tags(m, &x, &lyrics);
+        CHECK(!strcmp(x.title, "T\303\255tulo") && !strcmp(x.artist, "The Artist"), "'%s' by '%s'", x.title, x.artist);
+        CHECK(!strcmp(x.album, "The Album") && !strcmp(x.album_artist, "Album's Artist"), "on '%s' by '%s'", x.album, x.album_artist);
+        CHECK(!strcmp(x.year, "2011-07-06"), "year '%s'", x.year);
+        CHECK(!strcmp(x.genre, "Rock; Dream Pop"), "genre '%s'", x.genre);
+        CHECK(x.track_no == 3 && x.track_total == 12 && x.disc_no == 2 && x.disc_total == 2, "track %d/%d, disc %d/%d",
+              x.track_no, x.track_total, x.disc_no, x.disc_total);
+        CHECK(lyrics && !strcmp(lyrics, "First line\rSecond line"), "lyrics '%s'", lyrics ? lyrics : "");
+        CHECK(x.art_len == sizeof(COVER) && !memcmp(x.art, COVER, sizeof(COVER)) && x.art_front, "the first cover");
+        CHECK(x.has_replay_gain && fabsf(x.replay_gain + 6.5f) < 1e-4f && !x.has_replay_peak &&
+              x.has_album_peak && fabsf(x.album_peak - 0.987f) < 1e-4f && !x.has_album_gain, "ReplayGain");
+        CHECK(m->start == 2112 && m->len == 0x9000, "iTunes' gapless field: %llu from %llu",
+              (unsigned long long)m->len, (unsigned long long)m->start);
+        free(lyrics);
+        mp4_close(m);
+        free(b.p);
+    }
+    /* the list cut at every length, and each byte wrong */
+    size_t whole = list.len;
+    uint8_t *copy = (uint8_t *)malloc(whole);
+    memcpy(copy, list.p, whole);
+    for (size_t n = 0; n < whole * 2; n++) {
+        memcpy(list.p, copy, whole);
+        if (n < whole) list.len = n;
+        else { list.len = whole; list.p[n - whole] ^= 0xFF; }
+        Mp4 *m = open_spec(&s, &b);
+        CHECK(m && m->n == PACKETS, "damaged tags do not keep a file from playing");
+        ExtraTags x;
+        memset(&x, 0, sizeof(x));
+        char *lyrics = NULL;
+        if (m) mp4_tags(m, &x, &lyrics);
+        CHECK(!x.art || (x.art >= b.p && x.art + x.art_len <= b.p + b.len), "a cover outside of the file");
+        CHECK(utf8_ok(x.title) && utf8_ok(x.artist) && utf8_ok(x.genre), "text that is not UTF-8");
+        free(lyrics);
+        mp4_close(m);
+        free(b.p);
+    }
+    free(copy);
+    free(list.p);
+}
+
 static void broken(void) {
     M4aSpec s = base_spec();
     s.moov_first = 1;
@@ -185,6 +284,7 @@ int main(void) {
     layouts();
     edits();
     units();
+    tags();
     broken();
     return test_done("mp4");
 }

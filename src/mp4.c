@@ -188,6 +188,113 @@ static int sound_track(Mp4 *m, const Box *trak, uint32_t movie_scale) {
     return m->len > 0;
 }
 
+/* ============================================================================
+ * TAGS: iTunes' list, an item for each field with its values in "data" boxes
+ * ============================================================================ */
+
+/* The next value of an item: its kind (1: UTF-8, 13: JPEG, 14: PNG) and its bytes */
+static int item_value(const Box *item, size_t *pos, uint32_t *kind, Box *v) {
+    while (box_next(item->p, item->len, pos, v)) {
+        if (v->type != MP4_4CC('d', 'a', 't', 'a') || v->len < 8) continue;
+        *kind = be32(v->p) & 0xFFFFFF;
+        v->p += 8;    /* past the kind and the country */
+        v->len -= 8;
+        return 1;
+    }
+    return 0;
+}
+
+/* A field iTunes has no box of its own for is an item "----" with a name in it */
+static int item_name(const Box *item, Box *name) {
+    if (item->type != MP4_4CC('-', '-', '-', '-') || !box_find(item->p, item->len, MP4_4CC('n', 'a', 'm', 'e'), name) ||
+        name->len < 4) return 0;
+    name->p += 4;
+    name->len -= 4;
+    return 1;
+}
+
+/* "a of b" as two 16-bit numbers after two bytes: a track's or a disc's */
+static void item_number(const Box *v, int *no, int *total) {
+    if (v->len < 4) return;
+    if (be16(v->p + 2)) *no = (int)be16(v->p + 2);
+    if (v->len >= 6 && be16(v->p + 4)) *total = (int)be16(v->p + 4);
+}
+
+void mp4_tags(const Mp4 *m, ExtraTags *x, char **lyrics) {
+    Box item, v, name;
+    for (size_t pos = 0; box_next(m->ilst, m->ilst_len, &pos, &item); ) {
+        size_t at = 0;
+        uint32_t kind;
+        if (!item_value(&item, &at, &kind, &v)) continue;
+        char text[128];
+        switch (item.type) {
+        case MP4_4CC(0xA9, 'n', 'a', 'm'): utf8_copy(v.p, v.len, x->title, sizeof(x->title)); break;
+        case MP4_4CC(0xA9, 'A', 'R', 'T'): utf8_copy(v.p, v.len, x->artist, sizeof(x->artist)); break;
+        case MP4_4CC(0xA9, 'a', 'l', 'b'): utf8_copy(v.p, v.len, x->album, sizeof(x->album)); break;
+        case MP4_4CC('a', 'A', 'R', 'T'):  utf8_copy(v.p, v.len, x->album_artist, sizeof(x->album_artist)); break;
+        case MP4_4CC(0xA9, 'd', 'a', 'y'): {
+            text_utf8(v.p, v.len, text, sizeof(text));
+            snprintf(x->year, sizeof(x->year), "%.*s", (int)strcspn(text, "T"), text);   /* the shop's have a time */
+            break;
+        }
+        case MP4_4CC(0xA9, 'g', 'e', 'n'):
+            do {
+                utf8_copy(v.p, v.len, text, sizeof(text));
+                genre_add(x->genre, sizeof(x->genre), text);
+            } while (item_value(&item, &at, &kind, &v));
+            break;
+        case MP4_4CC('g', 'n', 'r', 'e'):   /* ID3v1's number, from 1 */
+            if (v.len >= 2) genre_add(x->genre, sizeof(x->genre), genre_number((int)be16(v.p) - 1));
+            break;
+        case MP4_4CC('t', 'r', 'k', 'n'): item_number(&v, &x->track_no, &x->track_total); break;
+        case MP4_4CC('d', 'i', 's', 'k'): item_number(&v, &x->disc_no, &x->disc_total); break;
+        case MP4_4CC('c', 'o', 'v', 'r'):   /* the first of them is the front */
+            if (v.len > 0 && !x->art) { x->art = v.p; x->art_len = v.len; x->art_front = 1; }
+            break;
+        case MP4_4CC(0xA9, 'l', 'y', 'r'):
+            if (lyrics && !*lyrics && v.len > 0 && (*lyrics = (char *)malloc(v.len + 1)) != NULL)
+                utf8_copy(v.p, v.len, *lyrics, v.len + 1);
+            break;
+        default:
+            if (!item_name(&item, &name)) break;
+            text_utf8(v.p, v.len, text, sizeof(text));
+            tag_replay_gain(x, (const char *)name.p, name.len, text);
+        }
+    }
+}
+
+/* iTunes has the gapless information in a field of its own, hexadecimal numbers: a
+ * zero, the samples before the sound and after it, and its length */
+static void itunes_gapless(Mp4 *m) {
+    Box item, v, name;
+    for (size_t pos = 0; box_next(m->ilst, m->ilst_len, &pos, &item); ) {
+        size_t at = 0;
+        uint32_t kind;
+        char text[128];
+        unsigned long before, after;
+        unsigned long long len;
+        if (!item_name(&item, &name) || name.len != 8 || memcmp(name.p, "iTunSMPB", 8) || !item_value(&item, &at, &kind, &v)) continue;
+        text_utf8(v.p, v.len, text, sizeof(text));
+        if (sscanf(text, " %*x %lx %lx %llx", &before, &after, &len) != 3 || len == 0 ||
+            before >= m->total || len > m->total - before) return;
+        m->start = before;
+        m->len = len;
+        return;
+    }
+}
+
+/* Where the tags are: moov/udta/meta/ilst, or without the udta */
+static void find_tags(Mp4 *m, const Box *moov) {
+    Box b, list;
+    if (!(box_find(moov->p, moov->len, MP4_4CC('u', 'd', 't', 'a'), &b) && box_find(b.p, b.len, MP4_4CC('m', 'e', 't', 'a'), &b)) &&
+        !box_find(moov->p, moov->len, MP4_4CC('m', 'e', 't', 'a'), &b)) return;
+    /* meta has a version before its boxes, but not in QuickTime files */
+    size_t skip = (b.len >= 8 && !memcmp(b.p + 4, "hdlr", 4)) ? 0 : 4;
+    if (b.len < skip || !box_find(b.p + skip, b.len - skip, MP4_4CC('i', 'l', 's', 't'), &list)) return;
+    m->ilst = list.p;
+    m->ilst_len = list.len;
+}
+
 Mp4 *mp4_open(const uint8_t *buf, size_t size) {
     Box moov, b;
     if (!mp4_is(buf, size) || !box_find(buf, size, MP4_4CC('m', 'o', 'o', 'v'), &moov)) return NULL;
@@ -201,7 +308,10 @@ Mp4 *mp4_open(const uint8_t *buf, size_t size) {
         memset(m, 0, sizeof(*m));
         m->buf = buf;
         m->size = size;
-        if (sound_track(m, &b, movie_scale)) return m;
+        if (!sound_track(m, &b, movie_scale)) continue;
+        find_tags(m, &moov);
+        itunes_gapless(m);
+        return m;
     }
     mp4_close(m);
     return NULL;

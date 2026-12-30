@@ -52,6 +52,8 @@ void tag_number(const char *s, int *no, int *total);
 int tag_replay_gain(ExtraTags *x, const char *name, size_t len, const char *value);
 /* Add a genre to those in out, unless it is there already or does not fit */
 void genre_add(char *out, size_t out_max, const char *genre);
+/* The genre ID3v1 has this number for, or "" */
+const char *genre_number(int v);
 int utf8_ok(const char *s);
 int latin1_utf8(const char *in, char *out, size_t max);
 size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist_max, char *title, size_t title_max, ExtraTags *x);
