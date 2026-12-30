@@ -476,17 +476,10 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         comment_number(d + p, cl, "DISCNUMBER=", &t->tags.disc_no, &t->tags.disc_total);
         comment_number(d + p, cl, "DISCTOTAL=", &t->tags.disc_total, &unused);
         comment_number(d + p, cl, "TOTALDISCS=", &t->tags.disc_total, &unused);
-        if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
-                        !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
-            char num[32], *endp = NULL;
+        if (cl > 22 && c[21] == '=') {
+            char num[32];
             text_utf8(d + p + 22, cl - 22, num, sizeof(num));
-            float v = strtof(num, &endp);
-            if (endp != num && isfinite(v)) {
-                if (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22))       { t->tags.replay_gain = v; t->tags.has_replay_gain = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) && v > 0) { t->tags.replay_peak = v; t->tags.has_replay_peak = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22))  { t->tags.album_gain = v;  t->tags.has_album_gain = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22) && v > 0) { t->tags.album_peak = v;  t->tags.has_album_peak = 1; }
-            }
+            tag_replay_gain(&t->tags, c, 21, num);
         }
         /* RFC 7845 Ogg Opus ReplayGain tags: Q7.8 dB relative to -23 LUFS (+5 dB -> ReplayGain -18 LUFS) */
         if (cl > 16 && (!strncasecmp(c, "R128_TRACK_GAIN=", 16) || !strncasecmp(c, "R128_ALBUM_GAIN=", 16))) {
