@@ -3,6 +3,7 @@
 #include "convert.h"
 #include "filemap.h"
 #include "mp3dec.h"
+#include "mp4.h"
 #include "opus.h"
 #include "tags.h"
 #include "track.h"
@@ -27,7 +28,14 @@ int probe_file(const char *path, TagInfo *out) {
     const uint8_t *b = t.buf;
     size_t size = t.size;
     long seconds = -1;
-    if (wav_open(&t) || aiff_open(&t)) {
+    if (mp4_is(b, size)) {
+        Mp4 *m = mp4_open(b, size);
+        if (m) {
+            seconds = (long)(m->len / m->scale);
+            mp4_tags(m, &t.tags, NULL);
+            mp4_close(m);
+        }
+    } else if (wav_open(&t) || aiff_open(&t)) {
         seconds = t.total_samples / t.sample_rate;
     } else {
         size_t pos = 0;

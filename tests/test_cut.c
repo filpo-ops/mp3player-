@@ -197,6 +197,7 @@ int main(void) {
     format_cut("tests/data/tones_22.mp3");
     format_cut("tests/data/tones_vorbis.ogg");
     format_cut("tests/data/tones_opus.opus");
+    format_cut("tests/data/alac_24.m4a");
     convert_cut(tone);
     engine_cut(tone);
     return test_done("cut");

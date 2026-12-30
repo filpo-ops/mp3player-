@@ -18,6 +18,7 @@ int format_from_path(const char *path) {
     if (!strcasecmp(dot, ".flac")) return FMT_FLAC;
     if (!strcasecmp(dot, ".ogg") || !strcasecmp(dot, ".oga")) return FMT_OGG;
     if (!strcasecmp(dot, ".opus")) return FMT_OPUS;
+    if (!strcasecmp(dot, ".m4a") || !strcasecmp(dot, ".m4b")) return FMT_M4A;
     return -1;
 }
 

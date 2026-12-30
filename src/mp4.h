@@ -16,7 +16,7 @@ typedef struct {
 } Mp4Packet;
 
 /* Times are in units of 1 / scale seconds, which nearly always are samples */
-typedef struct {
+typedef struct Mp4 {
     const uint8_t *buf;
     size_t size;
     uint32_t codec;              /* MP4_ALAC */

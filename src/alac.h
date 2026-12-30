@@ -4,7 +4,7 @@
 
 #include "common.h"
 
-typedef struct {
+typedef struct AlacDec {
     int frame;          /* the most samples per channel in a packet */
     int bits, channels, rate;
     /* what the bitstream leaves to the setup: the residual coder's start and limits */
