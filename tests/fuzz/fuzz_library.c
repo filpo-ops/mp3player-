@@ -26,7 +26,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     /* the tags up to an empty line, then the folders and plays */
     const uint8_t *cut = size ? memmem(data, size, "\n\n", 2) : NULL;
     size_t mid = cut ? (size_t)(cut - data) + 1 : size;
-    put(tags, data, mid, "mp3_player tags 1\n");
+    put(tags, data, mid, TAGS_HEAD "\n");
     put(own, data + mid, size - mid, "");
     lib_load();
     /* (what is damaged is left out, so there is little to see without a folder around it) */

@@ -3,10 +3,6 @@
 #include "probe.h"
 #include "state.h"
 
-/* The first line of the file of tags. The number goes up when what is read from the music
- * changes, so that all of it is read again. */
-#define TAGS_HEAD "mp3_player tags 1"
-
 Library g_lib;
 
 static char EMPTY[1] = "";
