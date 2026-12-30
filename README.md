@@ -2,7 +2,7 @@
 
 A music player and audio converter for Linux written from scratch in plain C. It
 has no third-party libraries: it uses only libc, libm and pthreads. The MP3,
-Ogg Vorbis, Ogg Opus, and ALAC decoders, the MP3 / FLAC / WAV / AIFF encoders, the
+Ogg Vorbis, Ogg Opus, ALAC, and AAC decoders, the MP3 / FLAC / WAV / AIFF encoders, the
 JPEG and PNG decoders, the Wayland and X11 clients, and the D-Bus client are all
 in `src/`.
 
@@ -16,9 +16,10 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
 - **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), Ogg Vorbis,
   Ogg Opus (RFC 6716 / RFC 7845 SILK, CELT, and Hybrid modes, mono/stereo and
   multistream surround downmix, pre-skip, output gain, and `R128_*_GAIN` tags),
-  FLAC, ALAC in M4A files (16 to 32 bits, up to 7.1, also files made for
-  streaming), WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder
-  delay and padding, and an M4A's edit list or iTunSMPB field, are trimmed).
+  M4A files with AAC-LC (8 to 96 kHz) or ALAC (16 to 32 bits), both up to 7.1 and
+  also in files made for streaming, FLAC, WAV and AIFF, with gapless joins between
+  tracks (LAME / Lavc encoder delay and padding, and an M4A's edit list or iTunSMPB
+  field, are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders, or open an M3U / M3U8 / PLS playlist. Supports track reordering
   (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/album/title/duration/filename,
@@ -185,8 +186,12 @@ and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
 
 - MP3 means Layer III: Layer I and II files are not supported. The converter
   reads Ogg Vorbis, Ogg Opus and M4A but does not write them.
-- M4A files play when they hold ALAC. Those with AAC, which are most of them, do not
-  play yet: they are listed, and stepped over. Films (`.mp4`) are not listed.
+- Of HE-AAC, which low-bitrate M4A files and streams use, only the AAC-LC part in it is
+  played: right in pitch and length, but without the highs (nothing above some 8 to
+  11 kHz), and in mono where the stereo is stored apart (version 2). The panel says
+  HE-AAC (CORE) when the file does. M4A files with other kinds of AAC (Main, LTP,
+  xHE-AAC) are listed, and stepped over, as are protected ones. Films (`.mp4`) and bare
+  `.aac` files are not listed.
 - Tags other than those listed under Converter (composer, comments and the like)
   are not carried over. Several genres become one, joined with "; ".
 - The bitmap pixel fonts cover ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
