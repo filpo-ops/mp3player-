@@ -2,7 +2,7 @@
 
 A music player and audio converter for Linux written from scratch in plain C. It
 has no third-party libraries: it uses only libc, libm and pthreads. The MP3,
-Ogg Vorbis, and Ogg Opus decoders, the MP3 / FLAC / WAV / AIFF encoders, the
+Ogg Vorbis, Ogg Opus, and ALAC decoders, the MP3 / FLAC / WAV / AIFF encoders, the
 JPEG and PNG decoders, the Wayland and X11 clients, and the D-Bus client are all
 in `src/`.
 
@@ -16,8 +16,9 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
 - **Playback:** MP3 (MPEG-1, 2 and 2.5 Layer III, 8 to 48 kHz), Ogg Vorbis,
   Ogg Opus (RFC 6716 / RFC 7845 SILK, CELT, and Hybrid modes, mono/stereo and
   multistream surround downmix, pre-skip, output gain, and `R128_*_GAIN` tags),
-  FLAC, WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder
-  delay and padding are trimmed).
+  FLAC, ALAC in M4A files (16 to 32 bits, up to 7.1, also files made for
+  streaming), WAV and AIFF, with gapless joins between tracks (LAME / Lavc encoder
+  delay and padding, and an M4A's edit list or iTunSMPB field, are trimmed).
 - **Playlist:** open a file and its folder becomes the list, or pass several files
   and folders, or open an M3U / M3U8 / PLS playlist. Supports track reordering
   (`Alt+Up`/`Alt+Down` or mouse drag), sorting by artist/album/title/duration/filename,
@@ -53,10 +54,10 @@ clock, bitmap fonts that include Japanese, Chinese and Korean, and procedurally 
   curve, ReplayGain, a 10-band equalizer with four presets and three of your own,
   and a short fade-in after seeks. A sound device that only takes 16 bits gets
   TPDF dither.
-- **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE) or a `cover.jpg` /
+- **Covers:** embedded pictures (ID3 APIC, FLAC PICTURE, MP4 `covr`) or a `cover.jpg` /
   `folder.png` beside the track, redrawn as pixel art in the theme's palette.
 - **Lyrics:** synced (LRC) or plain, from a `song.lrc` beside `song.mp3` or from
-  the tags (ID3 USLT and SYLT, Vorbis `LYRICS`). Synced lyrics keep the line
+  the tags (ID3 USLT and SYLT, Vorbis `LYRICS`, MP4 `©lyr`). Synced lyrics keep the line
   being sung in the middle of the panel; plain ones scroll through the song.
 - **Desktop integration:** single-instance CLI forwarding (`--enqueue`,
   `--new-instance`), native Wayland (`wl_shm` + `xdg_shell` + fractional scale)
@@ -183,7 +184,9 @@ and those of the fonts it is made from are in `licenses/fusion-pixel-font/`.
 ## Limitations
 
 - MP3 means Layer III: Layer I and II files are not supported. The converter
-  reads Ogg Vorbis and Ogg Opus but does not write them.
+  reads Ogg Vorbis, Ogg Opus and M4A but does not write them.
+- M4A files play when they hold ALAC. Those with AAC, which are most of them, do not
+  play yet: they are listed, and stepped over. Films (`.mp4`) are not listed.
 - Tags other than those listed under Converter (composer, comments and the like)
   are not carried over. Several genres become one, joined with "; ".
 - The bitmap pixel fonts cover ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic,
