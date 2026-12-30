@@ -52,9 +52,10 @@ typedef struct {
     /* Ogg Vorbis / Opus: the decoders */
     struct VorbisDec *vorbis;
     struct OpusDec *opus;
-    /* M4A: where its packets are, shared like buf; and the decoder */
+    /* M4A: where its packets are, shared like buf; and one of the decoders */
     struct Mp4 *mp4;
     struct AlacDec *alac;
+    struct AacDec *aac;
     uint8_t *art_buf;            /* a cover decoded out of an Ogg comment */
     /* the lyrics in the tags, UTF-8 (LRC when synced); shared like buf */
     char *lyrics;

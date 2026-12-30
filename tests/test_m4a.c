@@ -1,6 +1,7 @@
 /* M4A files as tracks: tags, every sample in its place wherever reading starts, the part
  * the file says is to be heard, damaged packets, sharing, probing, and conversion */
 #include "test.h"
+#include "aac.h"
 #include "convert.h"
 #include "m4a.h"
 #include "mp3dec.h"
@@ -174,6 +175,94 @@ static void other_codecs(void) {
     CHECK(!track_from_memory("other.m4a", file, size + mp3_size, &t), "another codec does not load");
 }
 
+/* What went into the AAC test files, but for a train of clicks from 0.4 to 0.7 s */
+static double aac_source(int c, double t) {
+    return 0.2 * sin(2 * M_PI * (300 + 110 * c) * t) + 0.08 * sin(2 * M_PI * (1700 + 230 * c) * t);
+}
+
+/* AAC: the sound is where it was, and as long, and the same wherever reading starts */
+static void aac_files(void) {
+    static const struct { const char *name, *kind; int rate, channels, in_file; long n; } FILES[4] = {
+        { "aac_stereo", "AAC LC", 44100, 2, 2, 44100 },
+        { "aac_mono", "AAC LC", 22050, 1, 1, 22050 },
+        { "aac_51", "AAC LC", 48000, 2, 6, 24000 },
+        { "aac_he", "HE-AAC (CORE)", 22050, 2, 2, 23552 },   /* faac does not say what to leave out */
+    };
+    static int32_t blk[1152 * 2], blk2[1152 * 2];
+    for (int k = 0; k < 4; k++) {
+        char path[64];
+        Track t, s;
+        memset(&t, 0, sizeof(t));
+        memset(&s, 0, sizeof(s));
+        snprintf(path, sizeof(path), "tests/data/%s.m4a", FILES[k].name);
+        CHECK(load_track(path, &t), "%s loads", path);
+        if (!t.buf) continue;
+        CHECK(t.format == FMT_M4A && !strcmp(t.kind, FILES[k].kind) && t.bits == 24 && t.sample_rate == FILES[k].rate &&
+              t.channels == FILES[k].channels && t.file_channels == FILES[k].in_file && t.total_samples == FILES[k].n,
+              "%s: '%s', %d Hz, %d of %d channels, %ld samples", path, t.kind, t.sample_rate, t.channels, t.file_channels, t.total_samples);
+        int nch = t.channels;
+        size_t one = sizeof(int32_t) * (size_t)nch;   /* a sample of all channels */
+        int32_t *all = (int32_t *)calloc((size_t)t.total_samples + 1152, one);
+        long at = 0;
+        for (int f = 0; f < t.total_frames; f++) {
+            int got = track_read_block(&t, &g_dec, f, blk);
+            memcpy(all + at * nch, blk, one * (size_t)got);
+            at += got;
+        }
+        CHECK(at == t.total_samples, "%s: %ld samples read", path, at);
+        double sound = 0.0, wrong = 0.0;
+        for (long i = 2000; i < (long)(0.38 * t.sample_rate) && k < 3; i++)
+            for (int c = 0; c < nch; c++) {
+                double sec = (double)i / t.sample_rate, want = aac_source(c, sec);
+                if (k == 2) want = (want + 0.70710678 * aac_source(2, sec) + 0.70710678 * aac_source(4 + c, sec)) / (1 + 2 * 0.70710678);
+                double off = want - all[i * nch + c] / 8388608.0;
+                sound += want * want;
+                wrong += off * off;
+            }
+        if (k < 3) CHECK(10 * log10(sound / wrong) > 25.0, "%s: %.1f dB from what went in", path, 10 * log10(sound / wrong));
+        CHECK(track_share(&t, &s), "share it");
+        uint32_t seed = 7;
+        int ok = 1;
+        for (int i = 0; i < 80; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            int f = (int)((seed >> 8) % (uint32_t)t.total_frames), g = (int)((seed >> 20) % (uint32_t)t.total_frames);
+            int a = track_read_block(&t, &g_dec, f, blk), b = track_read_block(&s, &g_dec, g, blk2);
+            ok &= a > 0 && b > 0 && !memcmp(blk, all + (long)f * 1152 * nch, one * (size_t)a) &&
+                  !memcmp(blk2, all + (long)g * 1152 * nch, one * (size_t)b);
+        }
+        CHECK(ok, "%s: blocks in any order, from two at once", path);
+        track_free(&s);
+
+        /* a packet that cannot be read is silence, and all after the next one is as before */
+        int bad = 5;
+        long from = (long)(t.mp4->packets[bad].first - t.mp4->start), next = from + 2 * AAC_FRAME;
+        uint8_t *mine = (uint8_t *)malloc(t.size + 16);
+        memcpy(mine, t.buf, t.size);
+        memset(mine + t.mp4->packets[bad].offset, 0x40, t.mp4->packets[bad].len);
+        Track d;
+        memset(&d, 0, sizeof(d));
+        CHECK(track_from_memory("damaged.m4a", mine, t.size, &d), "it loads with a damaged packet");
+        ok = 1;
+        at = 0;
+        for (int f = 0; f < d.total_frames; f++) {
+            int got = track_read_block(&d, &g_dec, f, blk);
+            for (int i = 0; i < got; i++, at++)
+                for (int c = 0; c < nch; c++) {
+                    if (at < from || at >= next) ok &= blk[i * nch + c] == all[at * nch + c];
+                    else if (at < from + AAC_FRAME) ok &= blk[i * nch + c] == 0;
+                }
+        }
+        CHECK(ok && at == t.total_samples, "%s: damage stays where it is", path);
+        track_free(&d);
+        track_free(&t);
+        free(all);
+    }
+
+    TagInfo info;
+    CHECK(probe_file("tests/data/aac_stereo.m4a", &info) && info.secs == 1 && !strcmp(info.title, "Aac Title") &&
+          !strcmp(info.artist, "Aac Artist") && info.track_no == 4, "probe: '%s' by '%s', %d s", info.title, info.artist, info.secs);
+}
+
 static void conversions(void) {
     static int32_t blk[1152 * 2];
     static const char *const OUT[3] = { "from_alac.wav", "from_alac.flac", "from_alac.aiff" };
@@ -206,6 +295,7 @@ int main(void) {
     surround();
     parts_and_damage();
     other_codecs();
+    aac_files();
     conversions();
     return test_done("m4a");
 }

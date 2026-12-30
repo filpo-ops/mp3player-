@@ -283,8 +283,9 @@ static void convert_metadata(void) {
 /* Ogg Vorbis, Opus and M4A files, which can only be read, converted to each format: what
  * their tags say comes along */
 static void convert_read_only_metadata(void) {
-    static const char *const SRC[3] = { "tests/data/tones_vorbis.ogg", "tests/data/tones_opus.opus", "tests/data/alac_16.m4a" };
-    for (int s = 0; s < 3; s++) {
+    static const char *const SRC[4] = { "tests/data/tones_vorbis.ogg", "tests/data/tones_opus.opus", "tests/data/alac_16.m4a",
+                                         "tests/data/aac_stereo.m4a" };
+    for (int s = 0; s < 4; s++) {
         Track t;
         memset(&t, 0, sizeof(t));
         CHECK(load_track(SRC[s], &t), "load %s", SRC[s]);

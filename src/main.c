@@ -1,6 +1,6 @@
 /*
  * MP3 Player: a music player and converter written from scratch in plain C.
- * Plays MP3, Ogg Vorbis, Ogg Opus, M4A (ALAC), FLAC, WAV and AIFF (converts to MP3/FLAC/WAV/AIFF),
+ * Plays MP3, Ogg Vorbis, Ogg Opus, M4A (ALAC, AAC), FLAC, WAV and AIFF (converts to MP3/FLAC/WAV/AIFF),
  * opens M3U and PLS playlists, and draws its own pixel-art window over native Wayland or raw X11.
  *
  * Build:   make
@@ -10,7 +10,7 @@
  * Test:    ./mp3_player --decode in.mp3 out.raw   (headless, raw s16le PCM)
  *
  * This file is the main loop. The rest, by layer:
- *   audio files  tags.c mp3dec.c ogg.c vorbis.c opus.c opus_celt.c opus_silk.c mp4.c alac.c track.c (readers), lyrics.c, filterbank.c
+ *   audio files  tags.c mp3dec.c ogg.c vorbis.c opus.c opus_celt.c opus_silk.c mp4.c alac.c aac.c track.c (readers), lyrics.c, filterbank.c
  *                bitwriter.c id3.c flacenc.c mp3enc.c writer.c (encoders), convert.c
  *   playback     engine.c (its own thread), sound.c (volume, EQ), tempo.c (speed),
  *                audio_out.c

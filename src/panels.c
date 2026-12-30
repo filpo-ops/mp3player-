@@ -728,7 +728,7 @@ void gui_info_panel(const Track *trk, const Mp3FrameHeader *hdr) {
     /* Right column: codec, audio format, file size, lyrics, cover art */
     info_row(rx, y0, rw, "CODEC", trk->kind, C_WHITE);
     char depth[32];
-    if (trk->format == FMT_MP3 || trk->format == FMT_OGG || trk->format == FMT_OPUS) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
+    if (trk->format == FMT_MP3 || trk->format == FMT_OGG || trk->format == FMT_OPUS || trk->aac) snprintf(depth, sizeof(depth), "LOSSY (FLOAT DSP)");
     else if (trk->is_float) snprintf(depth, sizeof(depth), "32-BIT FLOAT");
     else snprintf(depth, sizeof(depth), "%d-BIT PCM", trk->bits ? trk->bits : 16);
     info_row(rx, y0 + step, rw, "FORMAT", depth, C_CYAN);

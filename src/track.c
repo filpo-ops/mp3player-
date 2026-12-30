@@ -1,5 +1,6 @@
 /* Audio files: the WAV, AIFF, FLAC, M4A and MP3 readers, and the Track every format becomes */
 #include "track.h"
+#include "aac.h"
 #include "alac.h"
 #include "filemap.h"
 #include "filterbank.h"
@@ -671,29 +672,47 @@ static int opus_open_track(Track *t) {
     return 1;
 }
 
-/* ---- M4A: packets of ALAC in an MP4 file ---- */
+/* ---- M4A: packets of ALAC or AAC in an MP4 file ---- */
 
-/* The decoder, and room for a packet of all channels and for the two that are played */
-static int m4a_decoder(Track *t, int *frame) {
-    t->alac = alac_open(t->mp4->config, t->mp4->config_len);
-    if (!t->alac) return 0;
-    *frame = t->alac->frame;
+/* What the packets are, when the file is opened */
+typedef struct { int rate, channels, bits, frame, he; } M4aKind;
+
+/* The decoder, and room for a packet: of ALAC all channels, and the two that are played */
+static int m4a_decoder(Track *t, M4aKind *is) {
+    const Mp4 *m = t->mp4;
+    memset(is, 0, sizeof(*is));
+    if (m->codec == MP4_AAC) {
+        t->aac = aac_open(m->config, m->config_len, &is->rate, &is->channels, &is->he);
+        if (!t->aac) return 0;
+        is->bits = 24;
+        is->frame = AAC_FRAME;
+    } else {
+        t->alac = alac_open(m->config, m->config_len);
+        if (!t->alac) return 0;
+        is->rate = t->alac->rate;
+        is->channels = t->alac->channels;
+        is->bits = t->alac->bits;
+        is->frame = t->alac->frame;
+        t->work = (int32_t *)malloc(sizeof(int32_t) * (size_t)is->frame * (size_t)is->channels);
+        if (!t->work) return 0;
+    }
     t->cached_frame = -1;
-    t->work = (int32_t *)malloc(sizeof(int32_t) * (size_t)*frame * (size_t)t->alac->channels);
-    t->cache = (int32_t *)malloc(sizeof(int32_t) * (size_t)*frame * 2);
-    return t->work && t->cache;
+    t->cache = (int32_t *)malloc(sizeof(int32_t) * (size_t)is->frame * 2);
+    return t->cache != NULL;
 }
 
 static int m4a_open(Track *t) {
-    int frame;
+    M4aKind is;
     t->mp4 = mp4_open(t->buf, t->size);
-    if (!t->mp4 || !m4a_decoder(t, &frame)) return 0;
+    if (!t->mp4 || !m4a_decoder(t, &is)) return 0;
     Mp4 *m = t->mp4;
     t->format = FMT_M4A;
-    t->sample_rate = t->alac->rate;
-    t->file_channels = t->alac->channels;
-    t->bits = t->alac->bits;
-    mp4_in_samples(m, t->sample_rate, frame);
+    t->sample_rate = is.rate;
+    t->file_channels = is.channels;
+    t->bits = is.bits;
+    if (t->alac) snprintf(t->kind, sizeof(t->kind), "ALAC %d-BIT", is.bits);
+    else         snprintf(t->kind, sizeof(t->kind), is.he ? "HE-AAC (CORE)" : "AAC LC");
+    mp4_in_samples(m, is.rate, is.frame);
     if (m->len == 0 || m->len > (uint64_t)INT_MAX * 1152) return 0;
     t->total_samples = (long)m->len;
     double bytes = 0.0;   /* of sound: the cover can be bigger than a short song */
@@ -704,18 +723,22 @@ static int m4a_open(Track *t) {
 }
 
 /* Decode packet k into t->cache. A damaged one is silence as long as it was, so what
- * comes after it stays in its place. */
+ * comes after it stays in its place. AAC's overlap: the one before has to come first. */
 static void m4a_decode(Track *t, int k) {
     if (t->cached_frame == k) return;
     const Mp4 *m = t->mp4;
     const Mp4Packet *p = &m->packets[k];
-    int nch = t->file_channels, lasts = (int)((k + 1 < m->n ? p[1].first : m->total) - p->first);
-    int n = alac_decode(t->alac, t->buf + p->offset, p->len, t->work);
-    if (n > lasts) n = lasts;
-    if (nch <= 2) {
-        memcpy(t->cache, t->work, sizeof(int32_t) * (size_t)n * (size_t)nch);
+    int nch = t->file_channels, lasts = (int)((k + 1 < m->n ? p[1].first : m->total) - p->first), n;
+    if (t->aac) {   /* straight into the cache: it mixes down by itself */
+        if (k == 0 || t->cached_frame != k - 1) aac_reset(t->aac);
+        if (k > 0 && t->cached_frame != k - 1) aac_decode(t->aac, t->buf + p[-1].offset, p[-1].len, t->cache);
+        n = aac_decode(t->aac, t->buf + p->offset, p->len, t->cache);
+        if (n > lasts) n = lasts;
     } else {
-        for (int i = 0; i < n; i++) downmix_smpte(t->work + (size_t)i * nch, nch, t->cache + (size_t)i * 2);
+        n = alac_decode(t->alac, t->buf + p->offset, p->len, t->work);
+        if (n > lasts) n = lasts;
+        if (nch <= 2) memcpy(t->cache, t->work, sizeof(int32_t) * (size_t)n * (size_t)nch);
+        for (int i = 0; i < n && nch > 2; i++) downmix_smpte(t->work + (size_t)i * nch, nch, t->cache + (size_t)i * 2);
     }
     memset(t->cache + (size_t)n * t->channels, 0, sizeof(int32_t) * (size_t)(lasts - n) * t->channels);
     t->cached_frame = k;
@@ -867,6 +890,7 @@ void track_free(Track *t) {
     vorbis_close(t->vorbis);
     opus_close(t->opus);
     alac_close(t->alac);
+    aac_close(t->aac);
     free(t->work);
     free(t->cache);
     if (!t->shares || --*t->shares == 0) {
@@ -903,6 +927,7 @@ int track_share(Track *src, Track *out) {
     t.vorbis = NULL;
     t.opus = NULL;
     t.alac = NULL;
+    t.aac = NULL;
     t.cached_frame = -1;
     t.cached_len = 0;
     if (t.format == FMT_FLAC) {
@@ -924,8 +949,8 @@ int track_share(Track *src, Track *out) {
         t.opus = opus_open(t.buf, t.size, &rate, &channels, &total, &comments, &comments_len);
         if (!t.opus) return 0;
     } else if (t.format == FMT_M4A) {
-        int frame;
-        if (!m4a_decoder(&t, &frame)) { alac_close(t.alac); free(t.work); free(t.cache); return 0; }
+        M4aKind is;
+        if (!m4a_decoder(&t, &is)) { alac_close(t.alac); aac_close(t.aac); free(t.work); free(t.cache); return 0; }
     }
     (*src->shares)++;
     t.base = 0;
@@ -975,7 +1000,7 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
         t.first_hdr.bitrate = t.kbps * 1000;
         if (t.format == FMT_OGG) snprintf(t.kind, sizeof(t.kind), "OGG VORBIS");
         else if (t.format == FMT_OPUS) snprintf(t.kind, sizeof(t.kind), "OPUS");
-        else if (t.format == FMT_M4A) snprintf(t.kind, sizeof(t.kind), "ALAC %d-BIT", t.bits);
+        else if (t.format == FMT_M4A) { }   /* m4a_open() knows */
         else if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {
