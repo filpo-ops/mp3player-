@@ -280,11 +280,12 @@ static void convert_metadata(void) {
     free(in);
 }
 
-/* Ogg Vorbis and Opus files, which can only be read, converted to each format: what
- * their comments say comes along */
-static void convert_ogg_metadata(void) {
-    static const char *const SRC[2] = { "tests/data/tones_vorbis.ogg", "tests/data/tones_opus.opus" };
-    for (int s = 0; s < 2; s++) {
+/* Ogg Vorbis, Opus and M4A files, which can only be read, converted to each format: what
+ * their tags say comes along */
+static void convert_read_only_metadata(void) {
+    static const char *const SRC[4] = { "tests/data/tones_vorbis.ogg", "tests/data/tones_opus.opus", "tests/data/alac_16.m4a",
+                                         "tests/data/aac_stereo.m4a" };
+    for (int s = 0; s < 4; s++) {
         Track t;
         memset(&t, 0, sizeof(t));
         CHECK(load_track(SRC[s], &t), "load %s", SRC[s]);
@@ -300,7 +301,7 @@ static void convert_ogg_metadata(void) {
         };
         for (int to = 0; to < 4; to++) {
             char dst[640], what[96], err[96] = "";
-            snprintf(what, sizeof(what), "ogg_%d.%s", s, EXT[to]);
+            snprintf(what, sizeof(what), "read_only_%d.%s", s, EXT[to]);
             snprintf(dst, sizeof(dst), "%s", test_tmp(what));
             CHECK(convert_file(SRC[s], dst, to, 128, -1, err, sizeof(err)), "%s: %s", what, err);
             same_tags(what, dst, &want);
@@ -512,7 +513,7 @@ int main(void) {
     mp3_low_bitrate();
     conversions();
     convert_metadata();
-    convert_ogg_metadata();
+    convert_read_only_metadata();
     mmap_page_boundary();
     return test_done("codecs");
 }

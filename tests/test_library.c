@@ -331,7 +331,7 @@ static void test_damage(void) {
         "1\t2\t3\t-1\t5\t6\t7\t10\t20\tT\tA\tAl\tAA\t/a.cue\t/ok.mp3" };
     for (int head = 0; head < 2; head++) {
         FILE *f = fopen(test_tmp("cache/mp3_player/tags"), "w");
-        fputs(head ? "mp3_player tags 1\n" : "mp3_player tags 0\n", f);
+        fputs(head ? TAGS_HEAD "\n" : "mp3_player tags 1\n", f);
         for (size_t k = 0; k < sizeof(LINES) / sizeof(LINES[0]); k++) fputs(LINES[k], f);
         fclose(f);
         lib_load();

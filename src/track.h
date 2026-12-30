@@ -1,4 +1,4 @@
-/* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
+/* Audio files: the WAV, AIFF, FLAC, M4A and MP3 readers, and the Track every format becomes */
 #ifndef TRACK_H
 #define TRACK_H
 
@@ -6,8 +6,8 @@
 #include "mp3dec.h"
 #include "tags.h"
 
-/* FMT_COUNT counts the formats the converter can write; Ogg Vorbis and Opus are read-only */
-enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT, FMT_OGG = FMT_COUNT, FMT_OPUS, FMT_KINDS };
+/* FMT_COUNT counts the formats the converter can write; Ogg Vorbis, Opus and M4A are read-only */
+enum { FMT_MP3, FMT_WAV, FMT_AIFF, FMT_FLAC, FMT_COUNT, FMT_OGG = FMT_COUNT, FMT_OPUS, FMT_M4A, FMT_KINDS };
 
 /* One FLAC frame in the seek index */
 typedef struct { size_t offset; uint64_t first; } FlacSeek;
@@ -33,7 +33,7 @@ typedef struct {
     /* WAV / AIFF: interleaved samples inside buf */
     size_t data_off;
     int file_channels, sample_bytes, big_endian, is_float, unsigned8;
-    /* FLAC: frame index and the most recently decoded frame */
+    /* FLAC: frame index and the most recently decoded frame (M4A: packet) */
     int flac_bits, flac_frames, cached_frame, cached_len;
     FlacSeek *seek;
     int32_t *work;               /* every channel of one frame */
@@ -49,10 +49,14 @@ typedef struct {
     int whole_frames;
     /* buf and the indexes, when held with other tracks (a CUE sheet's), and by how many */
     int *shares;
-    /* Ogg Vorbis / Opus: the decoders; and a cover decoded out of a comment */
+    /* Ogg Vorbis / Opus: the decoders */
     struct VorbisDec *vorbis;
     struct OpusDec *opus;
-    uint8_t *art_buf;
+    /* M4A: where its packets are, shared like buf; and one of the decoders */
+    struct Mp4 *mp4;
+    struct AlacDec *alac;
+    struct AacDec *aac;
+    uint8_t *art_buf;            /* a cover decoded out of an Ogg comment */
     /* the lyrics in the tags, UTF-8 (LRC when synced); shared like buf */
     char *lyrics;
     float replay_gain;

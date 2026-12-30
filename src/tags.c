@@ -126,6 +126,26 @@ void tag_number(const char *s, int *no, int *total) {
     if (of) *total = of;
 }
 
+/* Which of the four ReplayGain fields the len bytes at name are, from 1; 0: none of them */
+static int is_replay_gain(const char *name, size_t len) {
+    static const char *const NAMES[4] = { "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK",
+                                          "REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK" };
+    for (int i = 0; i < 4; i++) if (len == 21 && !strncasecmp(name, NAMES[i], 21)) return i + 1;
+    return 0;
+}
+
+int tag_replay_gain(ExtraTags *x, const char *name, size_t len, const char *value) {
+    int which = is_replay_gain(name, len);
+    char *end = NULL;
+    float v = which ? strtof(value, &end) : 0.0f;
+    if (!which || end == value || !isfinite(v)) return which != 0;
+    if (which == 1)               { x->replay_gain = v; x->has_replay_gain = 1; }
+    else if (which == 2 && v > 0) { x->replay_peak = v; x->has_replay_peak = 1; }
+    else if (which == 3)          { x->album_gain = v;  x->has_album_gain = 1; }
+    else if (which == 4 && v > 0) { x->album_peak = v;  x->has_album_peak = 1; }
+    return 1;
+}
+
 void genre_add(char *out, size_t out_max, const char *genre) {
     while (*genre == ' ') genre++;
     size_t len = strlen(genre), n = strlen(out);
@@ -167,6 +187,10 @@ static const char *const GENRES[192] = {
     "Podcast", "Indie Rock", "G-Funk", "Dubstep", "Garage Rock", "Psybient"
 };
 
+const char *genre_number(int v) {
+    return (v >= 0 && v < (int)(sizeof(GENRES) / sizeof(GENRES[0]))) ? GENRES[v] : "";
+}
+
 /* What the len bytes at s stand for in an ID3 genre: a number, RX or CR; NULL when
  * they are no code, "" for a number without a name */
 static const char *genre_code(const char *s, size_t len) {
@@ -178,7 +202,7 @@ static const char *genre_code(const char *s, size_t len) {
         if (s[i] < '0' || s[i] > '9') return NULL;
         v = v * 10 + (s[i] - '0');
     }
-    return v < (int)(sizeof(GENRES) / sizeof(GENRES[0])) ? GENRES[v] : "";
+    return genre_number(v);
 }
 
 /* Whether the NUL-terminated text s is UTF-8 */
@@ -536,20 +560,9 @@ size_t parse_id3v2(const uint8_t *data, size_t size, char *artist, size_t artist
                     char desc[64], val[64];
                     size_t dn = 0, vn = 0;
                     id3_string(enc, body + 1, dlen, desc, &dn, sizeof(desc));
-                    int is_tg = !strcasecmp(desc, "replaygain_track_gain");
-                    int is_tp = !strcasecmp(desc, "replaygain_track_peak");
-                    int is_ag = !strcasecmp(desc, "replaygain_album_gain");
-                    int is_ap = !strcasecmp(desc, "replaygain_album_peak");
-                    if (is_tg || is_tp || is_ag || is_ap) {
+                    if (is_replay_gain(desc, dn)) {
                         id3_string(enc, body + 1 + dlen, blen - 1 - dlen, val, &vn, sizeof(val));
-                        char *endp = NULL;
-                        float v = strtof(val, &endp);
-                        if (endp != val && isfinite(v)) {
-                            if (is_tg)                { x->replay_gain = v; x->has_replay_gain = 1; }
-                            else if (is_tp && v > 0)  { x->replay_peak = v; x->has_replay_peak = 1; }
-                            else if (is_ag)           { x->album_gain = v;  x->has_album_gain = 1; }
-                            else if (is_ap && v > 0)  { x->album_peak = v;  x->has_album_peak = 1; }
-                        }
+                        tag_replay_gain(x, desc, dn, val);
                     }
                 }
             }
@@ -654,7 +667,7 @@ int parse_id3v1(const uint8_t *data, size_t size, char *artist, size_t artist_ma
                 ascii_end(x->year, n);
             }
         }
-        if (!x->genre[0] && t[127] < sizeof(GENRES) / sizeof(GENRES[0])) genre_add(x->genre, sizeof(x->genre), GENRES[t[127]]);
+        if (!x->genre[0]) genre_add(x->genre, sizeof(x->genre), genre_number(t[127]));
         if (x->track_no == 0 && t[125] == 0 && t[126] != 0) x->track_no = t[126];
     }
     return 1;

@@ -6,6 +6,10 @@
 #include "common.h"
 #include "playlist.h"
 
+/* The first line of the file of tags. The number goes up when what is read from the music
+ * changes, so that all of it is read again. */
+#define TAGS_HEAD "mp3_player tags 2"
+
 /* One track: a file, or one of a CUE sheet's stretches of a file. The strings are UTF-8 and
  * never NULL, "" when not known; the numbers are 0 then, and secs is -1. */
 typedef struct {

@@ -1,16 +1,19 @@
-/* Audio files: the WAV, AIFF, FLAC and MP3 readers, and the Track every format becomes */
+/* Audio files: the WAV, AIFF, FLAC, M4A and MP3 readers, and the Track every format becomes */
 #include "track.h"
+#include "aac.h"
+#include "alac.h"
 #include "filemap.h"
 #include "filterbank.h"
 #include "lyrics.h"
+#include "mp4.h"
 #include "vorbis.h"
 #include "opus.h"
 
 /* ============================================================================
  * AUDIO FILES: WAV, AIFF & FLAC READERS, AND THE TRACK EVERY FORMAT BECOMES
  * ============================================================================ */
-const char *const FMT_NAME[FMT_KINDS] = { "MP3", "WAV", "AIFF", "FLAC", "OGG", "OPUS" };
-const char *const FMT_EXT[FMT_KINDS]  = { ".mp3", ".wav", ".aiff", ".flac", ".ogg", ".opus" };
+const char *const FMT_NAME[FMT_KINDS] = { "MP3", "WAV", "AIFF", "FLAC", "OGG", "OPUS", "M4A" };
+const char *const FMT_EXT[FMT_KINDS]  = { ".mp3", ".wav", ".aiff", ".flac", ".ogg", ".opus", ".m4a" };
 
 /* What a playable PCM stream can be: rates from 1 kHz to 768 kHz, up to 64 channels */
 static int pcm_params_ok(long rate, long channels) {
@@ -476,17 +479,10 @@ void flac_comments(Track *t, const uint8_t *d, size_t len) {
         comment_number(d + p, cl, "DISCNUMBER=", &t->tags.disc_no, &t->tags.disc_total);
         comment_number(d + p, cl, "DISCTOTAL=", &t->tags.disc_total, &unused);
         comment_number(d + p, cl, "TOTALDISCS=", &t->tags.disc_total, &unused);
-        if (cl > 22 && (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) ||
-                        !strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22) || !strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22))) {
-            char num[32], *endp = NULL;
+        if (cl > 22 && c[21] == '=') {
+            char num[32];
             text_utf8(d + p + 22, cl - 22, num, sizeof(num));
-            float v = strtof(num, &endp);
-            if (endp != num && isfinite(v)) {
-                if (!strncasecmp(c, "REPLAYGAIN_TRACK_GAIN=", 22))       { t->tags.replay_gain = v; t->tags.has_replay_gain = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_TRACK_PEAK=", 22) && v > 0) { t->tags.replay_peak = v; t->tags.has_replay_peak = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_GAIN=", 22))  { t->tags.album_gain = v;  t->tags.has_album_gain = 1; }
-                else if (!strncasecmp(c, "REPLAYGAIN_ALBUM_PEAK=", 22) && v > 0) { t->tags.album_peak = v;  t->tags.has_album_peak = 1; }
-            }
+            tag_replay_gain(&t->tags, c, 21, num);
         }
         /* RFC 7845 Ogg Opus ReplayGain tags: Q7.8 dB relative to -23 LUFS (+5 dB -> ReplayGain -18 LUFS) */
         if (cl > 16 && (!strncasecmp(c, "R128_TRACK_GAIN=", 16) || !strncasecmp(c, "R128_ALBUM_GAIN=", 16))) {
@@ -676,6 +672,94 @@ static int opus_open_track(Track *t) {
     return 1;
 }
 
+/* ---- M4A: packets of ALAC or AAC in an MP4 file ---- */
+
+/* What the packets are, when the file is opened */
+typedef struct { int rate, channels, bits, frame, he; } M4aKind;
+
+/* The decoder, and room for a packet: of ALAC all channels, and the two that are played */
+static int m4a_decoder(Track *t, M4aKind *is) {
+    const Mp4 *m = t->mp4;
+    memset(is, 0, sizeof(*is));
+    if (m->codec == MP4_AAC) {
+        t->aac = aac_open(m->config, m->config_len, &is->rate, &is->channels, &is->he);
+        if (!t->aac) return 0;
+        is->bits = 24;
+        is->frame = AAC_FRAME;
+    } else {
+        t->alac = alac_open(m->config, m->config_len);
+        if (!t->alac) return 0;
+        is->rate = t->alac->rate;
+        is->channels = t->alac->channels;
+        is->bits = t->alac->bits;
+        is->frame = t->alac->frame;
+        t->work = (int32_t *)malloc(sizeof(int32_t) * (size_t)is->frame * (size_t)is->channels);
+        if (!t->work) return 0;
+    }
+    t->cached_frame = -1;
+    t->cache = (int32_t *)malloc(sizeof(int32_t) * (size_t)is->frame * 2);
+    return t->cache != NULL;
+}
+
+static int m4a_open(Track *t) {
+    M4aKind is;
+    t->mp4 = mp4_open(t->buf, t->size);
+    if (!t->mp4 || !m4a_decoder(t, &is)) return 0;
+    Mp4 *m = t->mp4;
+    t->format = FMT_M4A;
+    t->sample_rate = is.rate;
+    t->file_channels = is.channels;
+    t->bits = is.bits;
+    if (t->alac) snprintf(t->kind, sizeof(t->kind), "ALAC %d-BIT", is.bits);
+    else         snprintf(t->kind, sizeof(t->kind), is.he ? "HE-AAC (CORE)" : "AAC LC");
+    mp4_in_samples(m, is.rate, is.frame);
+    if (m->len == 0 || m->len > (uint64_t)INT_MAX * 1152) return 0;
+    t->total_samples = (long)m->len;
+    double bytes = 0.0;   /* of sound: the cover can be bigger than a short song */
+    for (int i = 0; i < m->n; i++) bytes += m->packets[i].len;
+    t->kbps = (int)(bytes * 8.0 * t->sample_rate / (double)m->total / 1000.0 + 0.5);
+    mp4_tags(m, &t->tags, &t->lyrics);
+    return 1;
+}
+
+/* Decode packet k into t->cache. A damaged one is silence as long as it was, so what
+ * comes after it stays in its place. AAC's overlap: the one before has to come first. */
+static void m4a_decode(Track *t, int k) {
+    if (t->cached_frame == k) return;
+    const Mp4 *m = t->mp4;
+    const Mp4Packet *p = &m->packets[k];
+    int nch = t->file_channels, lasts = (int)((k + 1 < m->n ? p[1].first : m->total) - p->first), n;
+    if (t->aac) {   /* straight into the cache: it mixes down by itself */
+        if (k == 0 || t->cached_frame != k - 1) aac_reset(t->aac);
+        if (k > 0 && t->cached_frame != k - 1) aac_decode(t->aac, t->buf + p[-1].offset, p[-1].len, t->cache);
+        n = aac_decode(t->aac, t->buf + p->offset, p->len, t->cache);
+        if (n > lasts) n = lasts;
+    } else {
+        n = alac_decode(t->alac, t->buf + p->offset, p->len, t->work);
+        if (n > lasts) n = lasts;
+        if (nch <= 2) memcpy(t->cache, t->work, sizeof(int32_t) * (size_t)n * (size_t)nch);
+        for (int i = 0; i < n && nch > 2; i++) downmix_smpte(t->work + (size_t)i * nch, nch, t->cache + (size_t)i * 2);
+    }
+    memset(t->cache + (size_t)n * t->channels, 0, sizeof(int32_t) * (size_t)(lasts - n) * t->channels);
+    t->cached_frame = k;
+    t->cached_len = lasts;
+}
+
+static int m4a_block(Track *t, long first, int n, int32_t *out) {
+    int got = 0, ch = t->channels;
+    while (got < n) {
+        uint64_t at = t->mp4->start + (uint64_t)(first + got);
+        int k = mp4_find(t->mp4, at, t->cached_frame);
+        m4a_decode(t, k);
+        int off = (int)(at - t->mp4->packets[k].first), take = t->cached_len - off;
+        if (take <= 0) break;
+        if (take > n - got) take = n - got;
+        memcpy(out + (size_t)got * ch, t->cache + (size_t)off * ch, sizeof(int32_t) * (size_t)take * ch);
+        got += take;
+    }
+    return got;
+}
+
 static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     long left = t->total_samples - (long)idx * 1152, first = t->base + (long)idx * 1152;
     if (left <= 0) return 0;
@@ -683,6 +767,7 @@ static int pcm_block(Track *t, int idx, int32_t out[1152 * 2]) {
     if (t->format == FMT_FLAC) return flac_block(t, first, n, out);
     if (t->format == FMT_OGG) return vorbis_read(t->vorbis, first, n, out);
     if (t->format == FMT_OPUS) return opus_read(t->opus, first, n, out);
+    if (t->format == FMT_M4A) return m4a_block(t, first, n, out);
     size_t stride = (size_t)t->sample_bytes * t->file_channels;
     const uint8_t *p = t->buf + t->data_off + (size_t)first * stride;
     if (t->file_channels <= 2) {
@@ -804,6 +889,8 @@ static int mp3_open(Track *t) {
 void track_free(Track *t) {
     vorbis_close(t->vorbis);
     opus_close(t->opus);
+    alac_close(t->alac);
+    aac_close(t->aac);
     free(t->work);
     free(t->cache);
     if (!t->shares || --*t->shares == 0) {
@@ -814,6 +901,7 @@ void track_free(Track *t) {
         else           free(t->buf);
         free(t->offsets);
         free(t->seek);
+        mp4_close(t->mp4);
         free(t->shares);
     }
     memset(t, 0, sizeof(*t));
@@ -838,6 +926,8 @@ int track_share(Track *src, Track *out) {
     t.work = t.cache = NULL;
     t.vorbis = NULL;
     t.opus = NULL;
+    t.alac = NULL;
+    t.aac = NULL;
     t.cached_frame = -1;
     t.cached_len = 0;
     if (t.format == FMT_FLAC) {
@@ -858,6 +948,9 @@ int track_share(Track *src, Track *out) {
         size_t comments_len;
         t.opus = opus_open(t.buf, t.size, &rate, &channels, &total, &comments, &comments_len);
         if (!t.opus) return 0;
+    } else if (t.format == FMT_M4A) {
+        M4aKind is;
+        if (!m4a_decoder(&t, &is)) { alac_close(t.alac); aac_close(t.aac); free(t.work); free(t.cache); return 0; }
     }
     (*src->shares)++;
     t.base = 0;
@@ -883,8 +976,11 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
     t.mapped = mapped;
     snprintf(t.path, sizeof(t.path), "%s", path);
 
-    if (!(wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || opus_open_track(&t) || mp3_open(&t)) || t.total_samples <= 0 ||
-        track_cut(&t)) {
+    /* An MP4 that does not play is not for the others to try: the MP3 reader would find
+     * something like frames in it, and play noise */
+    int ok = mp4_is(buf, size) ? m4a_open(&t) :
+             wav_open(&t) || aiff_open(&t) || flac_open(&t) || ogg_open(&t) || opus_open_track(&t) || mp3_open(&t);
+    if (!ok || t.total_samples <= 0 || track_cut(&t)) {
         track_free(&t);
         return 0;
     }
@@ -894,7 +990,7 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
         t.total_frames = (int)((t.total_samples + 1151) / 1152);
         if (t.format == FMT_FLAC || t.format == FMT_OGG || t.format == FMT_OPUS)
             t.kbps = (int)(t.size * 8.0 * t.sample_rate / t.total_samples / 1000.0);
-        else
+        else if (t.format != FMT_M4A)
             t.kbps = t.sample_rate * t.file_channels * t.bits / 1000;
         /* The stream description the GUI shows until the first block plays */
         t.first_hdr.valid = 1;
@@ -904,6 +1000,7 @@ static int track_init(const char *path, uint8_t *buf, size_t size, int mapped, T
         t.first_hdr.bitrate = t.kbps * 1000;
         if (t.format == FMT_OGG) snprintf(t.kind, sizeof(t.kind), "OGG VORBIS");
         else if (t.format == FMT_OPUS) snprintf(t.kind, sizeof(t.kind), "OPUS");
+        else if (t.format == FMT_M4A) { }   /* m4a_open() knows */
         else if (t.is_float) snprintf(t.kind, sizeof(t.kind), "%s FLOAT", FMT_NAME[t.format]);
         else            snprintf(t.kind, sizeof(t.kind), "%s %d-BIT", FMT_NAME[t.format], t.bits);
     } else {
