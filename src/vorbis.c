@@ -2,6 +2,7 @@
  * residues 0 to 2, channel coupling, the windowed IMDCT), with seeking.
  * Written from the Vorbis I specification (Xiph.Org) and RFC 3533 (Ogg). */
 #include "vorbis.h"
+#include "imdct.h"
 #include "ogg.h"
 
 #define MAX_CH 8   /* 7.1 at most; more channels are refused */
@@ -362,10 +363,8 @@ struct VorbisDec {
     OggPos audio_start;          /* the first audio packet */
     int audio_page;
     OggPos at;
-    /* the windows' rising halves for both block sizes, and IMDCT tables */
-    float *slope[2];
-    float *twiddle[2], *fft_tw[2];
-    int *bitrev[2];
+    float *slope[2];             /* the windows' rising halves for both block sizes */
+    Imdct mdct[2];
     /* per channel */
     float *spec[MAX_CH], *curve[MAX_CH], *prev[MAX_CH], *block;
     float *work;
@@ -391,76 +390,15 @@ static int packet_blocksize(const VorbisDec *v) {
     return v->bs[v->modes[mode].blockflag];
 }
 
-/* ============================================================================
- * THE IMDCT: a DCT-IV of n/2 points through a complex FFT of n/8, then unfolded
- * ============================================================================ */
-
-static int mdct_init(VorbisDec *v, int k) {
-    int n = v->bs[k], m = n / 2, h = m / 2;   /* DCT-IV of m points via an FFT of h */
-    v->twiddle[k] = (float *)malloc(sizeof(float) * (size_t)h * 4);
-    v->fft_tw[k] = (float *)malloc(sizeof(float) * (size_t)h);
-    v->bitrev[k] = (int *)malloc(sizeof(int) * (size_t)h);
-    v->slope[k] = (float *)malloc(sizeof(float) * (size_t)m);
-    if (!v->twiddle[k] || !v->fft_tw[k] || !v->bitrev[k] || !v->slope[k]) return 0;
-    for (int i = 0; i < h; i++) {
-        double pre = -M_PI * (i + 0.25) / m, post = -M_PI * i / m;
-        v->twiddle[k][i * 4 + 0] = (float)cos(pre);
-        v->twiddle[k][i * 4 + 1] = (float)sin(pre);
-        v->twiddle[k][i * 4 + 2] = (float)cos(post);
-        v->twiddle[k][i * 4 + 3] = (float)sin(post);
-    }
-    for (int i = 0; i < h / 2; i++) {
-        v->fft_tw[k][i * 2] = (float)cos(-2.0 * M_PI * i / h);
-        v->fft_tw[k][i * 2 + 1] = (float)sin(-2.0 * M_PI * i / h);
-    }
-    int bits = ilog((uint32_t)h) - 1;
-    for (int i = 0; i < h; i++) {
-        int r = 0;
-        for (int b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b);
-        v->bitrev[k][i] = r;
-    }
-    /* the window's rise over m points: sin(pi/2 sin^2((i + 1/2) / m * pi/2)) */
-    for (int i = 0; i < m; i++) {
+/* The windows' rise over half a block of n: sin(pi/2 sin^2((i + 1/2) / m * pi/2)) */
+static float *slope_new(int n) {
+    int m = n / 2;
+    float *slope = (float *)malloc(sizeof(float) * (size_t)m);
+    for (int i = 0; slope && i < m; i++) {
         double s = sin((i + 0.5) / m * M_PI / 2);
-        v->slope[k][i] = (float)sin(M_PI / 2 * s * s);
+        slope[i] = (float)sin(M_PI / 2 * s * s);
     }
-    return 1;
-}
-
-/* In place: the n/2 spectral lines in x become n time samples in out */
-static void imdct(VorbisDec *v, int k, const float *x, float *out) {
-    int n = v->bs[k], m = n / 2, h = m / 2;
-    float *z = v->work;   /* h complex values */
-    const float *tw = v->twiddle[k];
-    for (int i = 0; i < h; i++) {
-        float re = x[2 * i], im = x[m - 1 - 2 * i];
-        int j = v->bitrev[k][i];
-        z[j * 2] = re * tw[i * 4] - im * tw[i * 4 + 1];
-        z[j * 2 + 1] = re * tw[i * 4 + 1] + im * tw[i * 4];
-    }
-    for (int len = 2; len <= h; len <<= 1) {
-        int step = h / len;
-        for (int s = 0; s < h; s += len)
-            for (int j = 0; j < len / 2; j++) {
-                float wr = v->fft_tw[k][j * step * 2], wi = v->fft_tw[k][j * step * 2 + 1];
-                float *a = &z[(s + j) * 2], *b = &z[(s + j + len / 2) * 2];
-                float tr = b[0] * wr - b[1] * wi, ti = b[0] * wi + b[1] * wr;
-                b[0] = a[0] - tr; b[1] = a[1] - ti;
-                a[0] += tr; a[1] += ti;
-            }
-    }
-    /* the DCT-IV u: u[2i] = Re, u[m - 1 - 2i] = -Im, after the post-twiddle */
-    float *u = z + 2 * h;
-    for (int i = 0; i < h; i++) {
-        float re = z[i * 2] * tw[i * 4 + 2] - z[i * 2 + 1] * tw[i * 4 + 3];
-        float im = z[i * 2] * tw[i * 4 + 3] + z[i * 2 + 1] * tw[i * 4 + 2];
-        u[2 * i] = re;
-        u[m - 1 - 2 * i] = -im;
-    }
-    /* unfold the m points into n */
-    for (int i = 0; i < m / 2; i++) out[i] = u[m / 2 + i];
-    for (int i = m / 2; i < 3 * m / 2; i++) out[i] = -u[3 * m / 2 - 1 - i];
-    for (int i = 3 * m / 2; i < 2 * m; i++) out[i] = -u[i - 3 * m / 2];
+    return slope;
 }
 
 /* ============================================================================
@@ -770,7 +708,7 @@ static void decode_packet(VorbisDec *v) {
     for (int c = 0; c < v->channels; c++) {
         if (!used[c]) memset(v->spec[c], 0, sizeof(float) * (size_t)half);
         else floor_apply(v, &v->floors[map->floor[map->mux[c]]], c, v->spec[c], half);
-        imdct(v, big, v->spec[c], cur);
+        imdct(&v->mdct[big], v->spec[c], cur, v->work);
         for (int i = 0; i < n; i++) {
             float w = (i < ls) ? 0.0f : (i < ls + ln) ? lslope[i - ls] : (i < rs) ? 1.0f :
                       (i < rs + rn) ? rslope[rn - 1 - (i - rs)] : 0.0f;
@@ -897,7 +835,7 @@ void vorbis_close(VorbisDec *v) {
     free(v->residues);
     free(v->mappings);
     ogg_stream_free(&v->ogg);
-    for (int k = 0; k < 2; k++) { free(v->slope[k]); free(v->twiddle[k]); free(v->fft_tw[k]); free(v->bitrev[k]); }
+    for (int k = 0; k < 2; k++) { free(v->slope[k]); imdct_free(&v->mdct[k]); }
     for (int c = 0; c < MAX_CH; c++) { free(v->spec[c]); free(v->curve[c]); free(v->prev[c]); }
     free(v->block);
     free(v->work);
@@ -973,7 +911,7 @@ VorbisDec *vorbis_open(const uint8_t *buf, size_t size, int *rate, int *channels
     v->audio_start = at;
     v->audio_page = at.pg < v->ogg.npages ? at.pg : v->ogg.npages - 1;
 
-    for (int k = 0; k < 2; k++) if (!mdct_init(v, k)) goto fail;
+    for (int k = 0; k < 2; k++) if (!imdct_init(&v->mdct[k], v->bs[k]) || !(v->slope[k] = slope_new(v->bs[k]))) goto fail;
     v->block = (float *)malloc(sizeof(float) * (size_t)v->bs[1] * (v->channels > 2 ? v->channels : 2));
     v->work = (float *)malloc(sizeof(float) * (size_t)v->bs[1] * 2);
     v->cls = (uint8_t *)malloc((size_t)MAX_CH * 32768);
