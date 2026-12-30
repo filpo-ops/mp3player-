@@ -6,33 +6,7 @@
  * stored as a mix and a difference. All arithmetic wraps at 32 bits, as it does in
  * the encoder. */
 #include "alac.h"
-
-/* ---- bits, most significant first; zeros past the end ---- */
-typedef struct { const uint8_t *p; size_t len, pos; } AlacBits;   /* pos in bits */
-
-static uint64_t peek(const AlacBits *b) {   /* at least 57 valid bits, at the top */
-    size_t i = b->pos >> 3;
-    uint64_t v = 0;
-    if (i + 8 <= b->len) {
-        v = (uint64_t)be32(b->p + i) << 32 | be32(b->p + i + 4);
-    } else {
-        for (size_t k = 0; k < 8; k++) v = v << 8 | (i + k < b->len ? b->p[i + k] : 0);
-    }
-    return v << (b->pos & 7);
-}
-
-static uint32_t bits(AlacBits *b, int n) {
-    if (n == 0) return 0;
-    uint32_t v = (uint32_t)(peek(b) >> (64 - n));
-    b->pos += (size_t)n;
-    return v;
-}
-
-static int32_t sbits(AlacBits *b, int n) {
-    int32_t v = (int32_t)((int64_t)peek(b) >> (64 - n));
-    b->pos += (size_t)n;
-    return v;
-}
+#include "bitreader.h"
 
 /* The low n bits of v as a signed number */
 static int32_t extend(uint32_t v, int n) {
@@ -46,12 +20,12 @@ static int32_t extend(uint32_t v, int n) {
 
 /* A number in the Golomb code of parameter k, in which the divisor is 2^k - 1 (or 2^limit
  * - 1, if that is less); raw is how many bits it has when it is stored as it is */
-static uint32_t rice(AlacBits *b, int k, int limit, int raw) {
-    uint64_t v = peek(b);
+static uint32_t rice(BitReader *b, int k, int limit, int raw) {
+    uint64_t v = br_peek(b);
     int ones = (~v) ? __builtin_clzll(~v) : 64;
     if (ones >= RICE_ONES) {
         b->pos += RICE_ONES;
-        return bits(b, raw);
+        return br_bits(b, raw);
     }
     b->pos += (size_t)ones + 1;
     if (k == 1) return (uint32_t)ones;
@@ -66,7 +40,7 @@ static uint32_t rice(AlacBits *b, int k, int limit, int raw) {
 
 /* n numbers of up to size bits. mean follows how big they are, in 1/512, and with it
  * the parameter; when they are close to zero, runs of zeros are stored as a length. */
-static int residual(const AlacDec *a, AlacBits *b, int mult, int size, int n, int32_t *out) {
+static int residual(const AlacDec *a, BitReader *b, int mult, int size, int n, int32_t *out) {
     uint32_t mean = (uint32_t)a->rice_start;
     int plus = 0;   /* after a run of zeros the next number is not zero: it is stored less 1 */
     for (int i = 0; i < n; ) {
@@ -86,7 +60,7 @@ static int residual(const AlacDec *a, AlacBits *b, int mult, int size, int n, in
         plus = zeros < 0xFFFF;
         mean = 0;
     }
-    return b->pos <= b->len * 8;
+    return !br_over(b);
 }
 
 /* ============================================================================
@@ -94,12 +68,12 @@ static int residual(const AlacDec *a, AlacBits *b, int mult, int size, int n, in
  * ============================================================================ */
 typedef struct { int mode, shift, mult, order; int16_t coef[32]; } AlacFilter;
 
-static void read_filter(AlacBits *b, AlacFilter *f) {
-    f->mode = (int)bits(b, 4);
-    f->shift = (int)bits(b, 4);
-    f->mult = (int)bits(b, 3);
-    f->order = (int)bits(b, 5);
-    for (int i = 0; i < f->order; i++) f->coef[i] = (int16_t)bits(b, 16);
+static void read_filter(BitReader *b, AlacFilter *f) {
+    f->mode = (int)br_bits(b, 4);
+    f->shift = (int)br_bits(b, 4);
+    f->mult = (int)br_bits(b, 3);
+    f->order = (int)br_bits(b, 5);
+    for (int i = 0; i < f->order; i++) f->coef[i] = (int16_t)br_bits(b, 16);
 }
 
 /* Each sample is the one before it plus what in has */
@@ -145,29 +119,29 @@ static void predict(AlacFilter *f, const int32_t *in, int n, int size, int32_t *
  * ============================================================================ */
 
 /* One element: a channel, or a pair of them, into a->sample; its samples per channel */
-static int element(AlacDec *a, AlacBits *b, int pair) {
+static int element(AlacDec *a, BitReader *b, int pair) {
     int ch = pair ? 2 : 1, n = a->frame;
-    bits(b, 4 + 12);   /* its number, and nothing */
-    int has_length = (int)bits(b, 1), low = (int)bits(b, 2) * 8, plain = (int)bits(b, 1);
+    br_bits(b, 4 + 12);   /* its number, and nothing */
+    int has_length = (int)br_bits(b, 1), low = (int)br_bits(b, 2) * 8, plain = (int)br_bits(b, 1);
     if (has_length) {
-        uint32_t len = bits(b, 32);
+        uint32_t len = br_bits(b, 32);
         if (len == 0 || len > (uint32_t)a->frame) return 0;
         n = (int)len;
     }
     if (plain) {
         if ((size_t)n * (size_t)ch * (size_t)a->bits > b->len * 8 - (b->pos < b->len * 8 ? b->pos : b->len * 8)) return 0;
         for (int i = 0; i < n; i++)
-            for (int c = 0; c < ch; c++) a->sample[c][i] = sbits(b, a->bits);
+            for (int c = 0; c < ch; c++) a->sample[c][i] = br_sbits(b, a->bits);
         return n;
     }
     /* The difference of a pair needs one more bit */
     int size = a->bits - low + (pair ? 1 : 0);
     if (low > 16 || size < 1 || size > 32) return 0;
-    int mix_shift = (int)bits(b, 8), mix = extend(bits(b, 8), 8);
+    int mix_shift = (int)br_bits(b, 8), mix = extend(br_bits(b, 8), 8);
     if (mix_shift > 31) return 0;
     AlacFilter f[2];
     for (int c = 0; c < ch; c++) read_filter(b, &f[c]);
-    AlacBits lows = *b;
+    BitReader lows = *b;
     b->pos += (size_t)low * (size_t)n * (size_t)ch;
     for (int c = 0; c < ch; c++) {
         if (!residual(a, b, a->rice_mult * f[c].mult / 4, size, n, a->residual)) return 0;
@@ -185,7 +159,7 @@ static int element(AlacDec *a, AlacBits *b, int pair) {
     }
     if (low) {
         for (int i = 0; i < n; i++)
-            for (int c = 0; c < ch; c++) a->sample[c][i] = (int32_t)((uint32_t)a->sample[c][i] << low | bits(&lows, low));
+            for (int c = 0; c < ch; c++) a->sample[c][i] = (int32_t)((uint32_t)a->sample[c][i] << low | br_bits(&lows, low));
     }
     return n;
 }
@@ -198,11 +172,11 @@ static const uint8_t PLACE[8][8] = {
 };
 
 int alac_decode(AlacDec *a, const uint8_t *p, size_t len, int32_t *out) {
-    AlacBits b = { p, len, 0 };
+    BitReader b = { p, len, 0 };
     int done = 0, n = 0, nch = a->channels;
     int32_t top = (int32_t)((1u << (a->bits - 1)) - 1);
     while (done < nch && b.pos + 3 <= len * 8) {
-        uint32_t type = bits(&b, 3), skip = 0;
+        uint32_t type = br_bits(&b, 3), skip = 0;
         if (type == 0 || type == 1 || type == 3) {   /* a channel, a pair, a bass channel */
             int ch = (type == 1) ? 2 : 1;
             if (done + ch > nch) return 0;
@@ -220,14 +194,14 @@ int alac_decode(AlacDec *a, const uint8_t *p, size_t len, int32_t *out) {
             }
             done += ch;
         } else if (type == 4) {                      /* data */
-            bits(&b, 4);
-            uint32_t align = bits(&b, 1);
-            skip = bits(&b, 8);
-            if (skip == 255) skip += bits(&b, 8);
+            br_bits(&b, 4);
+            uint32_t align = br_bits(&b, 1);
+            skip = br_bits(&b, 8);
+            if (skip == 255) skip += br_bits(&b, 8);
             if (align) b.pos = (b.pos + 7) & ~(size_t)7;
         } else if (type == 6) {                      /* filling */
-            skip = bits(&b, 4);
-            if (skip == 15) skip += bits(&b, 8) - 1;
+            skip = br_bits(&b, 4);
+            if (skip == 15) skip += br_bits(&b, 8) - 1;
         } else {
             break;                                   /* the end, or nothing an encoder writes */
         }
