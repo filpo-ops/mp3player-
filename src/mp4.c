@@ -170,8 +170,66 @@ static void edit_list(Mp4 *m, const Box *trak, uint32_t movie_scale) {
     }
 }
 
-static int sound_track(Mp4 *m, const Box *trak, uint32_t movie_scale) {
+/* A run of packets, one after another from *at on. What an entry does not say is dur and
+ * len, those of its fragment. Returns 0 when the file ends before the run does. */
+static int packet_run(Mp4 *m, int *cap, const Box *b, size_t moof, uint64_t *at, uint32_t dur, uint32_t len) {
+    if (b->len < 8) return 1;
+    uint32_t flags = be24(b->p + 1), n = be32(b->p + 4);
+    size_t pos = 8 + (flags & 1 ? 4 : 0) + (flags & 4 ? 4 : 0);
+    size_t entry = (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0) + (flags & 0x800 ? 4 : 0);
+    if (pos > b->len) return 1;
+    if (flags & 1) *at = (uint64_t)((int64_t)moof + (int32_t)be32(b->p + 8));
+    if (entry && n > (b->len - pos) / entry) n = (uint32_t)((b->len - pos) / entry);
+    for (; n > 0; n--, pos += entry) {
+        const uint8_t *e = b->p + pos;
+        if (flags & 0x100) { dur = be32(e); e += 4; }
+        if (flags & 0x200) len = be32(e);
+        if (*at > m->size || len > m->size - *at || (len == 0 && !entry)) return 0;
+        if (!add_packet(m, cap, (size_t)*at, len, m->total)) return 0;
+        *at += len;
+        m->total += dur;
+    }
+    return 1;
+}
+
+/* Files made for streaming have no tables in front, but a "moof" before each few seconds
+ * of sound with the lengths and sizes of the packets in it. moov has what holds for all. */
+static void fragments(Mp4 *m, const Box *moov, uint32_t track) {
+    Box b, x, traf;
+    uint32_t dur = 0, len = 0;
+    if (!box_find(moov->p, moov->len, MP4_4CC('m', 'v', 'e', 'x'), &b)) return;
+    for (size_t pos = 0; box_next(b.p, b.len, &pos, &x); )
+        if (x.type == MP4_4CC('t', 'r', 'e', 'x') && x.len >= 20 && be32(x.p + 4) == track) { dur = be32(x.p + 12); len = be32(x.p + 16); }
+    int cap = m->n;
+    for (size_t pos = 0, moof = 0; box_next(m->buf, m->size, &pos, &b); moof = pos) {
+        if (b.type != MP4_4CC('m', 'o', 'o', 'f')) continue;
+        for (size_t p = 0; box_next(b.p, b.len, &p, &traf); ) {
+            if (traf.type != MP4_4CC('t', 'r', 'a', 'f') || !box_find(traf.p, traf.len, MP4_4CC('t', 'f', 'h', 'd'), &x) ||
+                x.len < 8 || be32(x.p + 4) != track) continue;
+            uint32_t flags = be24(x.p + 1), its_dur = dur, its_len = len;
+            size_t need = 8 + (flags & 1 ? 8 : 0) + (flags & 2 ? 4 : 0) + (flags & 8 ? 4 : 0) + (flags & 16 ? 4 : 0);
+            if (x.len < need) continue;
+            const uint8_t *e = x.p + 8;
+            uint64_t at = moof;
+            if (flags & 1)  { at = be64(e); e += 8; }   /* where offsets count from */
+            if (flags & 2)  e += 4;
+            if (flags & 8)  { its_dur = be32(e); e += 4; }
+            if (flags & 16) its_len = be32(e);
+            if (at > m->size) return;
+            size_t from = (size_t)at;
+            for (size_t q = 0; box_next(traf.p, traf.len, &q, &x); )
+                if (x.type == MP4_4CC('t', 'r', 'u', 'n') && !packet_run(m, &cap, &x, from, &at, its_dur, its_len)) return;
+        }
+    }
+}
+
+static int sound_track(Mp4 *m, const Box *moov, const Box *trak, uint32_t movie_scale) {
     Box mdia, b, stbl, entry;
+    uint32_t track = 0;
+    if (box_find(trak->p, trak->len, MP4_4CC('t', 'k', 'h', 'd'), &b)) {
+        size_t at = (b.len > 0 && b.p[0] == 1) ? 20 : 12;
+        if (b.len >= at + 4) track = be32(b.p + at);
+    }
     if (!box_find(trak->p, trak->len, MP4_4CC('m', 'd', 'i', 'a'), &mdia) ||
         !box_find(mdia.p, mdia.len, MP4_4CC('m', 'd', 'h', 'd'), &b)) return 0;
     m->scale = time_scale(&b);
@@ -183,6 +241,7 @@ static int sound_track(Mp4 *m, const Box *trak, uint32_t movie_scale) {
     while (!found && box_next(b.p, b.len, &pos, &entry)) found = sample_entry(m, &entry);
     if (!found) return 0;
     sample_table(m, &stbl);
+    fragments(m, moov, track);
     if (m->n == 0 || m->total == 0) return 0;
     edit_list(m, trak, movie_scale);
     return m->len > 0;
@@ -308,7 +367,7 @@ Mp4 *mp4_open(const uint8_t *buf, size_t size) {
         memset(m, 0, sizeof(*m));
         m->buf = buf;
         m->size = size;
-        if (!sound_track(m, &b, movie_scale)) continue;
+        if (!sound_track(m, &moov, &b, movie_scale)) continue;
         find_tags(m, &moov);
         itunes_gapless(m);
         return m;

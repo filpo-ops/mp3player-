@@ -72,6 +72,46 @@ static void layouts(void) {
     s.same_size = 1;        check_layout("one size", &s);
 }
 
+/* Files made for streaming: the packets are listed in fragments */
+static void streamed(void) {
+    M4aSpec s = base_spec();
+    for (int style = 0; style < 3; style++)
+        for (s.fragment = 1; s.fragment <= PACKETS + 1; s.fragment += 3) {
+            char name[64];
+            snprintf(name, sizeof(name), "fragments of %d, style %d", s.fragment, style);
+            s.fragment_style = style;
+            check_layout(name, &s);
+        }
+    s.fragment = 2;
+    s.fragment_style = 2;
+    Buf b = m4a_build(&s);
+    int last = PACKETS + 1, ok = 1;
+    for (size_t n = b.len; n-- > 0; ) {   /* cut at every length: ever fewer packets */
+        uint8_t *part = (uint8_t *)malloc(n ? n : 1);
+        memcpy(part, b.p, n);
+        Mp4 *m = mp4_open(part, n);
+        int have = m ? m->n : 0;
+        ok &= have <= last;
+        for (int i = 0; i < have; i++) ok &= m->packets[i].offset + m->packets[i].len <= n;
+        last = have;
+        mp4_close(m);
+        free(part);
+    }
+    CHECK(ok && last == 0, "a streamed file cut short");
+    uint8_t *bad = (uint8_t *)malloc(b.len);
+    for (size_t i = 0; i < b.len; i++)
+        for (int k = 0; k < 3; k++) {
+            memcpy(bad, b.p, b.len);
+            bad[i] = (uint8_t)(k == 0 ? 0 : k == 1 ? 0xFF : bad[i] ^ 0x80);
+            Mp4 *m = mp4_open(bad, b.len);
+            for (int p = 0; m && p < m->n; p++) ok &= m->packets[p].offset <= b.len && m->packets[p].len <= b.len - m->packets[p].offset;
+            mp4_close(m);
+        }
+    CHECK(ok, "a byte of a streamed file wrong: packets outside of the file");
+    free(bad);
+    free(b.p);
+}
+
 static Mp4 *open_spec(const M4aSpec *s, Buf *b) {
     *b = m4a_build(s);
     return mp4_open(b->p, b->len);
@@ -282,6 +322,7 @@ int main(void) {
     }
     for (int i = 0; i < PACKETS; i++) g_sizes[i] = (uint32_t)(40 + 19 * i);
     layouts();
+    streamed();
     edits();
     units();
     tags();

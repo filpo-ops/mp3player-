@@ -46,6 +46,8 @@ typedef struct {
     int64_t edit_start;
     uint32_t edit_len;
     const Buf *ilst;             /* tags: what goes into the ilst box */
+    int fragment;                /* packets in each fragment; 0: tables in front */
+    int fragment_style;          /* 1: sizes for each run, offsets from the file's start; 2: two runs in each */
     int plain_meta;              /* a meta box without a version, as in QuickTime files */
 } M4aSpec;
 
@@ -118,6 +120,11 @@ static inline void m4a_moov(Buf *b, const M4aSpec *s, size_t data_at) {
         box_end(b, trak);
     }
     size_t trak = box_begin(b, "trak");
+    at = box_begin(b, "tkhd");
+    buf_zero(b, 12);
+    buf_u32(b, 7);                   /* the track's number */
+    buf_zero(b, 68);
+    box_end(b, at);
     if (s->edit) {
         size_t edts = box_begin(b, "edts");
         at = box_begin(b, "elst");
@@ -148,7 +155,7 @@ static inline void m4a_moov(Buf *b, const M4aSpec *s, size_t data_at) {
     buf_u32(b, 1);
     buf_u32(b, last);
     box_end(b, at);
-    int chunks = (s->n + per_chunk - 1) / per_chunk, in_last = s->n - (chunks - 1) * per_chunk;
+    int chunks = s->n ? (s->n + per_chunk - 1) / per_chunk : 1, in_last = s->n - (chunks - 1) * per_chunk;
     at = box_begin(b, "stsc");
     buf_u32(b, 0);
     buf_u32(b, in_last != per_chunk && chunks > 1 ? 2 : 1);
@@ -181,6 +188,17 @@ static inline void m4a_moov(Buf *b, const M4aSpec *s, size_t data_at) {
     box_end(b, minf);
     box_end(b, mdia);
     box_end(b, trak);
+    if (s->fragment) {
+        size_t mvex = box_begin(b, "mvex");
+        at = box_begin(b, "trex");
+        buf_u32(b, 0);
+        buf_u32(b, 7);
+        buf_u32(b, 1);
+        buf_u32(b, (uint32_t)s->frame);
+        buf_zero(b, 8);
+        box_end(b, at);
+        box_end(b, mvex);
+    }
     if (s->ilst) {
         size_t udta = box_begin(b, "udta"), meta = box_begin(b, "meta");
         if (!s->plain_meta) buf_u32(b, 0);
@@ -198,6 +216,44 @@ static inline void m4a_moov(Buf *b, const M4aSpec *s, size_t data_at) {
     box_end(b, moov);
 }
 
+/* One fragment: the packets from first on, n of them */
+static inline void m4a_fragment(Buf *b, const M4aSpec *s, int first, int n) {
+    size_t from = b->len, offsets[2] = { 0, 0 }, bytes[2] = { 0, 0 }, skip = 0;
+    int runs = (s->fragment_style == 2 && n > 1) ? 2 : 1, half = runs == 2 ? n / 2 : n;
+    for (int i = 0; i < first; i++) skip += s->sizes[i];
+    size_t moof = box_begin(b, "moof"), at = box_begin(b, "mfhd");
+    buf_zero(b, 8);
+    box_end(b, at);
+    for (int other = 1; other >= 0; other--) {   /* first another track's, not to be read */
+        size_t traf = box_begin(b, "traf");
+        at = box_begin(b, "tfhd");
+        buf_u32(b, s->fragment_style == 1 ? 0x000009 : 0x020000);
+        buf_u32(b, other ? 9 : 7);
+        if (s->fragment_style == 1) { buf_u32(b, 0); buf_u32(b, (uint32_t)from); buf_u32(b, (uint32_t)s->frame); }
+        box_end(b, at);
+        for (int r = 0, i = first; r < runs; r++) {
+            int end = r ? first + n : first + half, last = (end == s->n && s->last);
+            at = box_begin(b, "trun");
+            buf_u32(b, 0x000201u | (last ? 0x100 : 0));   /* where, sizes; lengths only when one is shorter */
+            buf_u32(b, (uint32_t)(end - i));
+            if (!other) offsets[r] = b->len;
+            buf_u32(b, 0);
+            for (; i < end; i++) {
+                if (last) buf_u32(b, i == s->n - 1 ? s->last : (uint32_t)s->frame);
+                buf_u32(b, s->sizes[i]);
+                if (!other) bytes[r] += s->sizes[i];
+            }
+            box_end(b, at);
+        }
+        box_end(b, traf);
+    }
+    box_end(b, moof);
+    for (int r = 0; r < runs; r++) put_be32(b->p + offsets[r], (uint32_t)(b->len + 8 - from + (r ? bytes[0] : 0)));
+    buf_u32(b, (uint32_t)(8 + bytes[0] + bytes[1]));
+    buf_put(b, "mdat", 4);
+    buf_put(b, s->data + skip, bytes[0] + bytes[1]);
+}
+
 /* The whole file; the caller frees .p */
 static inline Buf m4a_build(const M4aSpec *s) {
     Buf b = { NULL, 0, 0 };
@@ -205,6 +261,13 @@ static inline Buf m4a_build(const M4aSpec *s) {
     for (int i = 0; i < s->n; i++) bytes += s->sizes[i];
     buf_put(&b, "M4A \0\0\2\0M4A mp42isom", 20);
     box_end(&b, at);
+    if (s->fragment) {
+        M4aSpec none = *s;
+        none.n = 0;
+        m4a_moov(&b, &none, 0);
+        for (int i = 0; i < s->n; i += s->fragment) m4a_fragment(&b, s, i, s->n - i < s->fragment ? s->n - i : s->fragment);
+        return b;
+    }
     if (s->moov_first) {   /* once to know how long it is, once with where things are */
         size_t from = b.len;
         m4a_moov(&b, s, 0);
