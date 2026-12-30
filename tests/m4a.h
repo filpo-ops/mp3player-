@@ -45,6 +45,8 @@ typedef struct {
     int edit;                    /* an edit list: from edit_start on, edit_len movie units */
     int64_t edit_start;
     uint32_t edit_len;
+    const uint8_t *asc;          /* AAC, with this AudioSpecificConfig; NULL: ALAC */
+    int asc_len, object;         /* the kind in the esds box; 0: MPEG-4 audio */
     const Buf *ilst;             /* tags: what goes into the ilst box */
     int fragment;                /* packets in each fragment; 0: tables in front */
     int fragment_style;          /* 1: sizes for each run, offsets from the file's start; 2: two runs in each */
@@ -61,7 +63,7 @@ static inline void m4a_header(Buf *b, const char *type, uint32_t scale, uint32_t
 }
 
 static inline void m4a_sample_entry(Buf *b, const M4aSpec *s) {
-    size_t e = box_begin(b, "alac"), wave = 0;
+    size_t e = box_begin(b, s->asc ? "mp4a" : "alac"), wave = 0;
     buf_zero(b, 6);
     buf_u16(b, 1);
     buf_u16(b, s->quicktime ? 1 : 0);   /* version */
@@ -74,8 +76,23 @@ static inline void m4a_sample_entry(Buf *b, const M4aSpec *s) {
         buf_zero(b, 16);
         wave = box_begin(b, "wave");
         size_t f = box_begin(b, "frma");
-        buf_put(b, "alac", 4);
+        buf_put(b, s->asc ? "mp4a" : "alac", 4);
         box_end(b, f);
+    }
+    if (s->asc) {
+        size_t d = box_begin(b, "esds");
+        buf_u32(b, 0);
+        static const uint8_t LONG[3] = { 0x80, 0x80, 0x80 };   /* ffmpeg writes every length in four bytes */
+        buf_u8(b, 3); buf_put(b, LONG, 3); buf_u8(b, (uint32_t)(3 + 5 + 13 + 5 + s->asc_len + 6));
+        buf_u16(b, 1); buf_u8(b, 0);
+        buf_u8(b, 4); buf_put(b, LONG, 3); buf_u8(b, (uint32_t)(13 + 5 + s->asc_len));
+        buf_u8(b, s->object ? (uint32_t)s->object : 0x40); buf_u8(b, 0x15); buf_zero(b, 11);
+        buf_u8(b, 5); buf_put(b, LONG, 3); buf_u8(b, (uint32_t)s->asc_len); buf_put(b, s->asc, (size_t)s->asc_len);
+        buf_u8(b, 6); buf_put(b, LONG, 3); buf_u8(b, 1); buf_u8(b, 2);
+        box_end(b, d);
+        if (s->quicktime) box_end(b, wave);
+        box_end(b, e);
+        return;
     }
     size_t c = box_begin(b, "alac");
     buf_u32(b, 0);

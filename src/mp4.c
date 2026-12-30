@@ -53,10 +53,51 @@ static uint32_t time_scale(const Box *b) {
     return (b->len >= at + 4) ? be32(b->p + at) : 0;
 }
 
+/* The next descriptor of the len bytes at p from *pos on: like a box, but with a number for
+ * a name, and seven bits of its length in each byte */
+static int descriptor(const uint8_t *p, size_t len, size_t *pos, Box *d) {
+    if (*pos >= len) return 0;
+    size_t size = 0;
+    d->type = p[(*pos)++];
+    for (int i = 0; i < 4 && *pos < len; i++) {
+        uint8_t c = p[(*pos)++];
+        size = size << 7 | (c & 127);
+        if (!(c & 128)) break;
+    }
+    if (size > len - *pos) size = len - *pos;
+    d->p = p + *pos;
+    d->len = size;
+    *pos += size;
+    return 1;
+}
+
+/* An esds box: in its descriptor of the stream (3) there is one of the decoder (4), and in
+ * that its setup (5). Not everything called mp4a is AAC; MP3 can be, for one. */
+static int stream_setup(Mp4 *m, const Box *esds) {
+    Box d;
+    size_t pos = 4;
+    if (!descriptor(esds->p, esds->len, &pos, &d) || d.type != 3 || d.len < 3) return 0;
+    uint8_t flags = d.p[2];
+    pos = 3 + (size_t)(flags & 0x80 ? 2 : 0);
+    if ((flags & 0x40) && pos < d.len) pos += (size_t)1 + d.p[pos];
+    pos += (flags & 0x20) ? 2 : 0;
+    Box s = d;
+    if (!descriptor(s.p, s.len, &pos, &d) || d.type != 4 || d.len < 13) return 0;
+    if (d.p[0] != 0x40 && d.p[0] != 0x67) return 0;   /* MPEG-4 audio, or MPEG-2's AAC-LC */
+    s = d;
+    for (pos = 13; descriptor(s.p, s.len, &pos, &d); ) {
+        if (d.type != 5) continue;
+        m->config = d.p;
+        m->config_len = d.len;
+        return 1;
+    }
+    return 0;
+}
+
 /* A sample entry: the codec, and the box in it that sets up the decoder. In QuickTime
  * files the entry can be longer, and that box inside another, "wave". */
 static int sample_entry(Mp4 *m, const Box *e) {
-    if (e->type != MP4_ALAC || e->len < 28) return 0;
+    if ((e->type != MP4_ALAC && e->type != MP4_AAC) || e->len < 28) return 0;
     uint32_t version = be16(e->p + 8);
     size_t at = 28 + (version == 1 ? 16 : version == 2 ? 36 : 0);
     if (at > e->len) return 0;
@@ -64,8 +105,9 @@ static int sample_entry(Mp4 *m, const Box *e) {
     size_t len = e->len - at;
     Box b;
     if (box_find(p, len, MP4_4CC('w', 'a', 'v', 'e'), &b)) { p = b.p; len = b.len; }
-    if (!box_find(p, len, MP4_ALAC, &b) || b.len < 4) return 0;
     m->codec = e->type;
+    if (m->codec == MP4_AAC) return box_find(p, len, MP4_4CC('e', 's', 'd', 's'), &b) && stream_setup(m, &b);
+    if (!box_find(p, len, MP4_ALAC, &b) || b.len < 4) return 0;
     m->config = b.p + 4;   /* after a version and flags */
     m->config_len = b.len - 4;
     return 1;

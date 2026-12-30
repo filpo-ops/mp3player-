@@ -7,6 +7,7 @@
 
 #define MP4_4CC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 #define MP4_ALAC MP4_4CC('a', 'l', 'a', 'c')
+#define MP4_AAC MP4_4CC('m', 'p', '4', 'a')
 
 /* One packet: its bytes in the file, and the time it starts at */
 typedef struct {
@@ -19,8 +20,8 @@ typedef struct {
 typedef struct Mp4 {
     const uint8_t *buf;
     size_t size;
-    uint32_t codec;              /* MP4_ALAC */
-    const uint8_t *config;       /* what the decoder is set up with: an ALACSpecificConfig */
+    uint32_t codec;              /* one of these */
+    const uint8_t *config;       /* what the decoder is set up with: an ALACSpecificConfig or AudioSpecificConfig */
     size_t config_len;
     uint32_t scale;
     Mp4Packet *packets;

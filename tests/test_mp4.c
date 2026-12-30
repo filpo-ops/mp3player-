@@ -117,6 +117,38 @@ static Mp4 *open_spec(const M4aSpec *s, Buf *b) {
     return mp4_open(b->p, b->len);
 }
 
+/* AAC: the setup is in descriptors inside a box */
+static void aac_entry(void) {
+    static const uint8_t ASC[5] = { 0x12, 0x10, 0x56, 0xE5, 0x00 };
+    for (int k = 0; k < 4; k++) {
+        M4aSpec s = base_spec();
+        Buf b;
+        s.asc = ASC;
+        s.asc_len = 5;
+        s.quicktime = (k == 1);
+        s.object = k == 2 ? 0x67 : k == 3 ? 0x6B : 0;   /* MPEG-2's AAC-LC; MP3 */
+        Mp4 *m = open_spec(&s, &b);
+        if (k == 3) CHECK(!m, "MP3 in an MP4 is not taken for AAC");
+        else CHECK(m && m->codec == MP4_AAC && m->n == PACKETS && m->config_len == 5 && !memcmp(m->config, ASC, 5), "AAC's setup, kind %d", k);
+        mp4_close(m);
+        /* any byte of the setup wrong */
+        for (size_t i = 0; i + 60 < b.len; i++) {
+            if (memcmp(b.p + i, "esds", 4)) continue;
+            for (size_t j = 0; j < 56; j++) {
+                uint8_t was = b.p[i + j];
+                for (int v = 0; v < 256; v += 17) {
+                    b.p[i + j] = (uint8_t)v;
+                    m = mp4_open(b.p, b.len);
+                    CHECK(!m || (m->config >= b.p && m->config + m->config_len <= b.p + b.len), "a setup outside of the file");
+                    mp4_close(m);
+                }
+                b.p[i + j] = was;
+            }
+        }
+        free(b.p);
+    }
+}
+
 static void edits(void) {
     const uint64_t total = (PACKETS - 1) * FRAME + 1000;
     M4aSpec s = base_spec();
@@ -159,6 +191,18 @@ static void units(void) {
         CHECK(ok && m->scale == 44100, "are counted in samples");
         CHECK(llabs((long long)m->total - ((PACKETS - 1) * FRAME + 1014)) < 60, "%llu samples", (unsigned long long)m->total);
         CHECK(m->start == 0 && m->len == m->total, "all of it is heard");
+        mp4_close(m);
+    }
+    free(b.p);
+
+    s = base_spec();   /* HE-AAC counts in samples with the highs: twice as many */
+    s.scale = 88200;
+    s.last = 3000;
+    m = open_spec(&s, &b);
+    if (m) {
+        mp4_in_samples(m, 44100, FRAME);
+        CHECK(m->n == PACKETS && m->packets[2].first == 2 * FRAME && m->total == (PACKETS - 1) * FRAME + 1500 && m->len == m->total,
+              "times at twice the rate: %llu samples", (unsigned long long)m->total);
         mp4_close(m);
     }
     free(b.p);
@@ -325,6 +369,7 @@ int main(void) {
     streamed();
     edits();
     units();
+    aac_entry();
     tags();
     broken();
     return test_done("mp4");
